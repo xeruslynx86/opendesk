@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitions xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" revision="1.0" schemaVersion="1.0" xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <policyNamespaces>
+    <target prefix="opendesk" namespace="OpenDesk.Policies" />
+  </policyNamespaces>
+  <resources minRequiredRevision="1.0" />
+  <categories>
+    <category name="OpenDeskCat" displayName="$(string.OpenDeskCat)" />
+  </categories>
+  <policies>
+    <policy name="EnforceACL" class="Machine" displayName="$(string.EnforceACL)" explainText="$(string.EnforceACL_Help)" key="Software\Policies\OpenDesk" valueName="AclEnabled">
+      <parentCategory ref="OpenDeskCat" />
+      <supportedOn ref="windows:SUPPORTED_Windows10" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+    <policy name="LockOnDisconnect" class="Machine" displayName="$(string.LockOnDisconnect)" explainText="$(string.LockOnDisconnect_Help)" key="Software\Policies\OpenDesk" valueName="LockOnDisconnect">
+      <parentCategory ref="OpenDeskCat" />
+      <supportedOn ref="windows:SUPPORTED_Windows10" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+    <policy name="AutoRecordIncoming" class="Machine" displayName="$(string.AutoRecordIncoming)" explainText="$(string.AutoRecordIncoming_Help)" key="Software\Policies\OpenDesk" valueName="AutoRecordIncoming">
+      <parentCategory ref="OpenDeskCat" />
+      <supportedOn ref="windows:SUPPORTED_Windows10" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+  </policies>
+</policyDefinitions>

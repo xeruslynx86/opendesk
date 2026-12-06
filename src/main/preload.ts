@@ -1,0 +1,160 @@
+import { contextBridge, ipcRenderer } from 'electron';
+import {
+  AclRule,
+  AddressBookEntry,
+  AppSettings,
+  CapabilityFlags,
+  ConnectRequest,
+  KeyInputEvent,
+  MouseInputEvent,
+  OpenDeskShortcut,
+  PermissionProfile,
+  QualityPreset,
+  SpecialKeyAction,
+  WhiteboardStroke,
+} from '../domain/types';
+
+const api = {
+  // Bootstrap & Identity
+  getBootstrap: () => ipcRenderer.invoke('opendesk:bootstrap'),
+  updateAlias: (alias: string) => ipcRenderer.invoke('opendesk:update-alias', alias),
+  updateSettings: (patch: Partial<AppSettings>) => ipcRenderer.invoke('opendesk:update-settings', patch),
+  getServiceStatus: () => ipcRenderer.invoke('opendesk:service-status'),
+  getLocalSysInfo: () => ipcRenderer.invoke('opendesk:local-sysinfo'),
+
+  // Security: Profiles, Passwords, TOTP, ACL, Trusted Keys
+  upsertProfile: (profile: PermissionProfile, newPlainPassword?: string) =>
+    ipcRenderer.invoke('opendesk:upsert-profile', profile, newPlainPassword),
+  deleteProfile: (id: string) => ipcRenderer.invoke('opendesk:delete-profile', id),
+  upsertAclRule: (rule: Omit<AclRule, 'id'> & { id?: string }) => ipcRenderer.invoke('opendesk:upsert-acl', rule),
+  deleteAclRule: (id: string) => ipcRenderer.invoke('opendesk:delete-acl', id),
+  revokeTrustedPeer: (fingerprint: string) => ipcRenderer.invoke('opendesk:revoke-trusted', fingerprint),
+  generateTotpSetup: () => ipcRenderer.invoke('opendesk:totp-setup'),
+  verifyAndEnableTotp: (code: string, enabled: boolean) =>
+    ipcRenderer.invoke('opendesk:totp-toggle', code, enabled),
+
+  // Address Book, LAN Discovery, Tailscale, WoL, Shortcuts
+  upsertAddressBook: (entry: Omit<AddressBookEntry, 'id' | 'workspaceId'> & { id?: string }) =>
+    ipcRenderer.invoke('opendesk:upsert-address-book', entry),
+  deleteAddressBook: (id: string) => ipcRenderer.invoke('opendesk:delete-address-book', id),
+  probePeer: (host: string, port: number) => ipcRenderer.invoke('opendesk:probe-peer', host, port),
+  refreshTailscale: () => ipcRenderer.invoke('opendesk:refresh-tailscale'),
+  restrictAclToTailscale: () => ipcRenderer.invoke('opendesk:restrict-acl-tailscale'),
+  sendWol: (macAddress: string, broadcastAddress?: string) =>
+    ipcRenderer.invoke('opendesk:send-wol', macAddress, broadcastAddress),
+  createShortcutFile: (shortcut: OpenDeskShortcut) => ipcRenderer.invoke('opendesk:create-shortcut', shortcut),
+  copyText: (text: string) => ipcRenderer.invoke('opendesk:copy-text', text),
+
+  // Sessions
+  connect: (req: ConnectRequest) => ipcRenderer.invoke('opendesk:connect', req),
+  connectTargetString: (target: string, extra?: Partial<ConnectRequest>) =>
+    ipcRenderer.invoke('opendesk:connect-target', target, extra),
+  disconnect: (sessionId: string) => ipcRenderer.invoke('opendesk:disconnect', sessionId),
+  resolveConsent: (requestId: string, accepted: boolean, capabilities?: CapabilityFlags, trustPeer?: boolean) =>
+    ipcRenderer.invoke('opendesk:resolve-consent', requestId, accepted, capabilities, trustPeer),
+  updateSessionCapabilities: (sessionId: string, capabilities: CapabilityFlags) =>
+    ipcRenderer.invoke('opendesk:update-session-caps', sessionId, capabilities),
+  saveSessionComment: (auditLogId: string, comment: string, tags: string[]) =>
+    ipcRenderer.invoke('opendesk:save-session-comment', auditLogId, comment, tags),
+
+  // Display, Input & Controls
+  sendMouse: (sessionId: string, ev: MouseInputEvent) => ipcRenderer.send('opendesk:mouse', sessionId, ev),
+  sendKey: (sessionId: string, ev: KeyInputEvent) => ipcRenderer.send('opendesk:key', sessionId, ev),
+  sendSpecialKey: (sessionId: string, action: SpecialKeyAction) =>
+    ipcRenderer.invoke('opendesk:special-key', sessionId, action),
+  selectDisplay: (sessionId: string, displayIndex: number) =>
+    ipcRenderer.invoke('opendesk:select-display', sessionId, displayIndex),
+  openMonitorPopout: (sessionId: string, displayIndex: number) =>
+    ipcRenderer.invoke('opendesk:open-monitor-popout', sessionId, displayIndex),
+  setQuality: (sessionId: string, qualityPreset: QualityPreset, colorDepth: number, grayscale: boolean) =>
+    ipcRenderer.invoke('opendesk:set-quality', sessionId, qualityPreset, colorDepth, grayscale),
+  setAudioEnabled: (sessionId: string, enabled: boolean) =>
+    ipcRenderer.invoke('opendesk:set-audio', sessionId, enabled),
+  setRemoteInputLock: (sessionId: string, locked: boolean) =>
+    ipcRenderer.invoke('opendesk:set-input-lock', sessionId, locked),
+  setPrivacyMode: (sessionId: string, enabled: boolean) =>
+    ipcRenderer.invoke('opendesk:set-privacy-mode', sessionId, enabled),
+  switchSides: (sessionId: string) => ipcRenderer.invoke('opendesk:switch-sides', sessionId),
+  saveScreenshot: (dataUrl: string, defaultName: string) =>
+    ipcRenderer.invoke('opendesk:save-screenshot', dataUrl, defaultName),
+
+  // Collaboration & Diagnostics
+  sendChat: (sessionId: string, text: string) => ipcRenderer.invoke('opendesk:send-chat', sessionId, text),
+  sendWhiteboardStroke: (sessionId: string, stroke: WhiteboardStroke) =>
+    ipcRenderer.send('opendesk:wb-stroke', sessionId, stroke),
+  clearWhiteboard: (sessionId: string) => ipcRenderer.invoke('opendesk:wb-clear', sessionId),
+  undoWhiteboard: (sessionId: string) => ipcRenderer.invoke('opendesk:wb-undo', sessionId),
+  requestSysInfo: (sessionId: string) => ipcRenderer.invoke('opendesk:request-sysinfo', sessionId),
+  sendPowerAction: (sessionId: string, action: 'restart' | 'restart-safemode') =>
+    ipcRenderer.invoke('opendesk:power-action', sessionId, action),
+  requestElevation: (sessionId: string) => ipcRenderer.invoke('opendesk:request-elevation', sessionId),
+  relayWol: (sessionId: string, macAddress: string) => ipcRenderer.invoke('opendesk:relay-wol', sessionId, macAddress),
+  sendRemotePrint: (sessionId: string) => ipcRenderer.invoke('opendesk:send-remote-print', sessionId),
+
+  // Headless Remote Terminal
+  startTerminal: (sessionId: string) => ipcRenderer.invoke('opendesk:term-start', sessionId),
+  sendTerminalInput: (sessionId: string, data: string) => ipcRenderer.send('opendesk:term-input', sessionId, data),
+  stopTerminal: (sessionId: string) => ipcRenderer.invoke('opendesk:term-stop', sessionId),
+
+  // File Manager
+  listLocalFiles: (dirPath: string) => ipcRenderer.invoke('opendesk:local-files', dirPath),
+  localMkdir: (dirPath: string) => ipcRenderer.invoke('opendesk:local-mkdir', dirPath),
+  localRename: (oldPath: string, newPath: string) => ipcRenderer.invoke('opendesk:local-rename', oldPath, newPath),
+  localDelete: (targetPath: string) => ipcRenderer.invoke('opendesk:local-delete', targetPath),
+  requestRemoteFiles: (sessionId: string, dirPath: string) =>
+    ipcRenderer.invoke('opendesk:remote-files', sessionId, dirPath),
+  remoteMkdir: (sessionId: string, dirPath: string) => ipcRenderer.invoke('opendesk:remote-mkdir', sessionId, dirPath),
+  remoteRename: (sessionId: string, oldPath: string, newPath: string) =>
+    ipcRenderer.invoke('opendesk:remote-rename', sessionId, oldPath, newPath),
+  remoteDelete: (sessionId: string, targetPath: string) =>
+    ipcRenderer.invoke('opendesk:remote-delete', sessionId, targetPath),
+  uploadFile: (sessionId: string, localPath: string, remoteTargetDir: string) =>
+    ipcRenderer.invoke('opendesk:upload-file', sessionId, localPath, remoteTargetDir),
+  downloadFile: (sessionId: string, remoteFilePath: string, localTargetDir: string) =>
+    ipcRenderer.invoke('opendesk:download-file', sessionId, remoteFilePath, localTargetDir),
+
+  // TCP Tunnels
+  addForwardTunnel: (
+    sessionId: string,
+    localHost: string,
+    localPort: number,
+    remoteHost: string,
+    remotePort: number
+  ) => ipcRenderer.invoke('opendesk:tunnel-forward', sessionId, localHost, localPort, remoteHost, remotePort),
+  addReverseTunnel: (
+    sessionId: string,
+    remoteBindPort: number,
+    localTargetHost: string,
+    localTargetPort: number
+  ) => ipcRenderer.invoke('opendesk:tunnel-reverse', sessionId, remoteBindPort, localTargetHost, localTargetPort),
+  removeTunnel: (sessionId: string, ruleId: string) => ipcRenderer.invoke('opendesk:tunnel-remove', sessionId, ruleId),
+  getTunnels: (sessionId: string) => ipcRenderer.invoke('opendesk:tunnel-list', sessionId),
+
+  // Recordings & Audit
+  toggleRecording: (sessionId: string, enabled: boolean) =>
+    ipcRenderer.invoke('opendesk:toggle-recording', sessionId, enabled),
+  listRecordings: () => ipcRenderer.invoke('opendesk:list-recordings'),
+  loadRecording: (filePath: string) => ipcRenderer.invoke('opendesk:load-recording', filePath),
+  deleteRecording: (filePath: string) => ipcRenderer.invoke('opendesk:delete-recording', filePath),
+  getAuditLogs: () => ipcRenderer.invoke('opendesk:audit-logs'),
+  exportAuditCsv: () => ipcRenderer.invoke('opendesk:export-audit-csv'),
+  openDeployFolder: () => ipcRenderer.invoke('opendesk:open-deploy-folder'),
+
+  // Capture Worker Channels
+  getCaptureSources: () => ipcRenderer.invoke('opendesk:capture-sources'),
+  pushCapturedFrame: (header: unknown, bytes: Uint8Array) =>
+    ipcRenderer.send('opendesk:captured-frame', header, bytes),
+  pushCapturedAudio: (header: unknown, bytes: Uint8Array) =>
+    ipcRenderer.send('opendesk:captured-audio', header, bytes),
+
+  // Event Subscriptions
+  on: (channel: string, listener: (...args: unknown[]) => void) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, ...args: unknown[]) => listener(...args);
+    ipcRenderer.on(channel, wrapped);
+    return () => ipcRenderer.removeListener(channel, wrapped);
+  },
+};
+
+contextBridge.exposeInMainWorld('opendesk', api);
+
+export type OpenDeskPreloadApi = typeof api;

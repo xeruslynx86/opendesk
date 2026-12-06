@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitionResources xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" revision="1.0" schemaVersion="1.0" xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <displayName>OpenDesk Group Policy Templates</displayName>
+  <description>Fleet governance policy definitions for open-source OpenDesk endpoints.</description>
+  <resources>
+    <stringTable>
+      <string id="OpenDeskCat">OpenDesk Remote Desktop</string>
+      <string id="EnforceACL">Enforce Access Control List (ACL) Allowlist</string>
+      <string id="EnforceACL_Help">Drops incoming connections from peers not matching configured Ed25519 fingerprints, IDs, or IP/CIDR rules.</string>
+      <string id="LockOnDisconnect">Lock Remote Workstation on Disconnect</string>
+      <string id="LockOnDisconnect_Help">Automatically invokes Windows LockWorkStation whenever an incoming OpenDesk session closes.</string>
+      <string id="AutoRecordIncoming">Mandatory Session Recording (Incoming)</string>
+      <string id="AutoRecordIncoming_Help">Automatically records all incoming sessions to local .odrec audit archives.</string>
+    </stringTable>
+  </resources>
+</policyDefinitionResources>

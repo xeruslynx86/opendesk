@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>PayloadContent</key>
+  <array>
+    <dict>
+      <key>PayloadDescription</key>
+      <string>Pre-approves macOS TCC Accessibility, PostEvent, and Full Disk Access for OpenDesk via MDM.</string>
+      <key>PayloadDisplayName</key>
+      <string>OpenDesk Privacy Preferences (PPPC)</string>
+      <key>PayloadIdentifier</key>
+      <string>org.opendesk.desktop.pppc</string>
+      <key>PayloadType</key>
+      <string>com.apple.TCC.configuration-profile-policy</string>
+      <key>PayloadUUID</key>
+      <string>6F55B0A1-8E3A-4E91-B2A3-9C4D0B2A7F01</string>
+      <key>PayloadVersion</key>
+      <integer>1</integer>
+      <key>Services</key>
+      <dict>
+        <key>Accessibility</key>
+        <array>
+          <dict>
+            <key>Allowed</key>
+            <true/>
+            <key>Identifier</key>
+            <string>org.opendesk.desktop</string>
+            <key>IdentifierType</key>
+            <string>bundleID</string>
+          </dict>
+        </array>
+        <key>SystemPolicyAllFiles</key>
+        <array>
+          <dict>
+            <key>Allowed</key>
+            <true/>
+            <key>Identifier</key>
+            <string>org.opendesk.desktop</string>
+            <key>IdentifierType</key>
+            <string>bundleID</string>
+          </dict>
+        </array>
+        <key>ScreenCapture</key>
+        <array>
+          <dict>
+            <key>Authorization</key>
+            <string>AllowStandardUserToSetSystemService</string>
+            <key>Identifier</key>
+            <string>org.opendesk.desktop</string>
+            <key>IdentifierType</key>
+            <string>bundleID</string>
+          </dict>
+        </array>
+      </dict>
+    </dict>
+  </array>
+  <key>PayloadDisplayName</key>
+  <string>OpenDesk macOS Governance Profile</string>
+  <key>PayloadIdentifier</key>
+  <string>org.opendesk.desktop.mdm</string>
+  <key>PayloadType</key>
+  <string>Configuration</string>
+  <key>PayloadUUID</key>
+  <string>7B91C22E-1122-4B6A-8D13-22A4E89B5C02</string>
+  <key>PayloadVersion</key>
+  <integer>1</integer>
+</dict>
+</plist>

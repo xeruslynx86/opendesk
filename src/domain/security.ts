@@ -1,0 +1,206 @@
+import { AclRule, CapabilityFlags, PermissionProfile } from './types';
+
+export function fullCapabilities(): CapabilityFlags {
+  return {
+    hearAudio: true,
+    controlInput: true,
+    accessClipboard: true,
+    useFileManager: true,
+    lockRemoteInput: true,
+    triggerRestart: true,
+    useWhiteboard: true,
+    createTcpTunnels: true,
+    enablePrivacyMode: true,
+    recordSession: true,
+    showOperatorCursor: true,
+    querySysInfo: true,
+    useRemotePrint: true,
+  };
+}
+
+export function screenSharingCapabilities(): CapabilityFlags {
+  return {
+    hearAudio: true,
+    controlInput: false,
+    accessClipboard: false,
+    useFileManager: false,
+    lockRemoteInput: false,
+    triggerRestart: false,
+    useWhiteboard: true,
+    createTcpTunnels: false,
+    enablePrivacyMode: false,
+    recordSession: false,
+    showOperatorCursor: true,
+    querySysInfo: false,
+    useRemotePrint: false,
+  };
+}
+
+export function defaultInteractiveCapabilities(): CapabilityFlags {
+  return {
+    hearAudio: true,
+    controlInput: true,
+    accessClipboard: true,
+    useFileManager: true,
+    lockRemoteInput: false,
+    triggerRestart: false,
+    useWhiteboard: true,
+    createTcpTunnels: false,
+    enablePrivacyMode: false,
+    recordSession: true,
+    showOperatorCursor: true,
+    querySysInfo: true,
+    useRemotePrint: false,
+  };
+}
+
+export function createBuiltInProfiles(): PermissionProfile[] {
+  return [
+    {
+      id: 'default',
+      name: 'Default',
+      builtIn: true,
+      allowUnattended: false,
+      requireTotp: false,
+      capabilities: defaultInteractiveCapabilities(),
+    },
+    {
+      id: 'full-access',
+      name: 'Full Access',
+      builtIn: true,
+      allowUnattended: false,
+      requireTotp: false,
+      capabilities: fullCapabilities(),
+    },
+    {
+      id: 'screen-sharing',
+      name: 'Screen Sharing (View Only)',
+      builtIn: true,
+      allowUnattended: false,
+      requireTotp: false,
+      capabilities: screenSharingCapabilities(),
+    },
+    {
+      id: 'unattended',
+      name: 'Unattended Access',
+      builtIn: true,
+      allowUnattended: false, // Becomes active once user sets an unattended password
+      requireTotp: false,
+      capabilities: fullCapabilities(),
+    },
+  ];
+}
+
+function wildcardToRegex(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+  return new RegExp(`^${escaped}$`, 'i');
+}
+
+function ipv4ToUint32(ip: string): number | null {
+  const clean = ip.replace(/^::ffff:/i, '');
+  const parts = clean.split('.');
+  if (parts.length !== 4) return null;
+  let acc = 0;
+  for (const p of parts) {
+    const n = Number(p);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    acc = (acc << 8) | n;
+  }
+  return acc >>> 0;
+}
+
+function matchCidr(ip: string, cidr: string): boolean {
+  const [net, prefixStr] = cidr.split('/');
+  const prefix = Number(prefixStr);
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) return false;
+  const ipNum = ipv4ToUint32(ip);
+  const netNum = ipv4ToUint32(net);
+  if (ipNum === null || netNum === null) return false;
+  if (prefix === 0) return true;
+  const mask = (~0 << (32 - prefix)) >>> 0;
+  return (ipNum & mask) === (netNum & mask);
+}
+
+export interface PeerIdentityContext {
+  numericId: string;
+  alias: string;
+  fingerprint: string;
+  remoteIp: string;
+}
+
+export function matchesAclPattern(pattern: string, peer: PeerIdentityContext): boolean {
+  const trimmed = pattern.trim();
+  if (!trimmed) return false;
+
+  const cleanIp = peer.remoteIp.replace(/^::ffff:/i, '');
+
+  // CIDR notation check
+  if (trimmed.includes('/')) {
+    return matchCidr(cleanIp, trimmed);
+  }
+
+  // Fingerprint exact or prefix match (normalized without colons)
+  const normPat = trimmed.replace(/:/g, '').toUpperCase();
+  const normFp = peer.fingerprint.replace(/:/g, '').toUpperCase();
+  if (/^[0-9A-F]{12,64}$/.test(normPat) && normFp.startsWith(normPat)) {
+    return true;
+  }
+
+  // Exact IP match
+  if (trimmed === cleanIp) {
+    return true;
+  }
+
+  // Wildcard match against numeric ID or alias
+  const re = wildcardToRegex(trimmed);
+  return re.test(peer.numericId) || re.test(peer.alias);
+}
+
+/**
+ * Evaluates ACL rules.
+ * - If ACL is disabled, all peers are allowed.
+ * - Explicit deny rules take precedence over allow rules.
+ * - When ACL is enabled, at least one allow rule must match.
+ */
+export function evaluateAcl(
+  aclEnabled: boolean,
+  rules: AclRule[],
+  peer: PeerIdentityContext
+): { allowed: boolean; reason?: string } {
+  if (!aclEnabled) {
+    return { allowed: true };
+  }
+
+  const activeRules = rules.filter((r) => r.enabled);
+  for (const rule of activeRules) {
+    if (rule.action === 'deny' && matchesAclPattern(rule.pattern, peer)) {
+      return { allowed: false, reason: `Blocked by ACL rule "${rule.label}" (${rule.pattern})` };
+    }
+  }
+
+  for (const rule of activeRules) {
+    if (rule.action === 'allow' && matchesAclPattern(rule.pattern, peer)) {
+      return { allowed: true };
+    }
+  }
+
+  return { allowed: false, reason: 'Peer not present in ACL allowlist' };
+}
+
+export function intersectCapabilities(a: CapabilityFlags, b: CapabilityFlags): CapabilityFlags {
+  return {
+    hearAudio: a.hearAudio && b.hearAudio,
+    controlInput: a.controlInput && b.controlInput,
+    accessClipboard: a.accessClipboard && b.accessClipboard,
+    useFileManager: a.useFileManager && b.useFileManager,
+    lockRemoteInput: a.lockRemoteInput && b.lockRemoteInput,
+    triggerRestart: a.triggerRestart && b.triggerRestart,
+    useWhiteboard: a.useWhiteboard && b.useWhiteboard,
+    createTcpTunnels: a.createTcpTunnels && b.createTcpTunnels,
+    enablePrivacyMode: a.enablePrivacyMode && b.enablePrivacyMode,
+    recordSession: a.recordSession && b.recordSession,
+    showOperatorCursor: a.showOperatorCursor && b.showOperatorCursor,
+    querySysInfo: a.querySysInfo && b.querySysInfo,
+    useRemotePrint: a.useRemotePrint && b.useRemotePrint,
+  };
+}

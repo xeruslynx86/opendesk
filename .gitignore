@@ -1,0 +1,11 @@
+node_modules/
+dist/
+release/
+build-resources/icon.ico
+build-resources/icon.icns
+build-resources/icon.png
+*.log
+.env
+.env.*
+opendesk-data/
+SOLVED_ISSUES.md

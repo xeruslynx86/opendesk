@@ -1,0 +1,50 @@
+name: Build Windows & macOS Installers
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: node node_modules/electron/install.js
+      - run: npm test
+      - run: npm run pack:win
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opendesk-windows
+          path: |
+            release/*.exe
+            release/*.blockmap
+
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: node node_modules/electron/install.js
+      - name: Compile Universal macOS Input Helper (arm64 + x86_64)
+        run: |
+          swiftc -O -target arm64-apple-macos12 deploy/macos/opendesk-helper.swift -o deploy/macos/opendesk-helper-arm64
+          swiftc -O -target x86_64-apple-macos12 deploy/macos/opendesk-helper.swift -o deploy/macos/opendesk-helper-x64
+          lipo -create deploy/macos/opendesk-helper-arm64 deploy/macos/opendesk-helper-x64 -output deploy/macos/opendesk-helper
+          rm -f deploy/macos/opendesk-helper-arm64 deploy/macos/opendesk-helper-x64
+      - run: npm test
+      - run: npm run pack:mac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opendesk-macos-universal
+          path: |
+            release/*.dmg
+            release/*.zip

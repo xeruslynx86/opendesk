@@ -1,0 +1,145 @@
+{
+  "name": "opendesk",
+  "productName": "OpenDesk",
+  "version": "1.0.0",
+  "description": "Open-source, zero-vendor-server, low-latency remote desktop, remote support, and remote system administration platform for Windows and macOS.",
+  "license": "MIT",
+  "main": "dist/main/main.js",
+  "scripts": {
+    "build:main": "tsc -p tsconfig.main.json",
+    "build:renderer": "node scripts/build-renderer.mjs",
+    "build:relay": "tsc -p tsconfig.relay.json",
+    "build:icons": "node scripts/generate-icons.mjs",
+    "build": "npm run build:icons && npm run build:main && npm run build:renderer && npm run build:relay",
+    "start": "npm run build && electron .",
+    "start:portable": "npm run build && electron . --portable",
+    "relay:start": "npm run build:relay && node dist/relay/server.js",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.main.json && tsc --noEmit -p tsconfig.renderer.json && tsc --noEmit -p tsconfig.relay.json",
+    "pack:win": "npm run build && electron-builder --win nsis portable",
+    "pack:mac": "npm run build && electron-builder --mac dmg zip",
+    "pack:mac:cross": "npm run build && node scripts/pack-mac-from-win.mjs",
+    "pack:all": "npm run pack:win && node scripts/pack-mac-from-win.mjs",
+    "pack:dir": "npm run build && electron-builder --dir"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "electron": "^35.1.5",
+    "electron-builder": "^26.0.12",
+    "esbuild": "^0.25.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  },
+  "build": {
+    "appId": "org.opendesk.desktop",
+    "productName": "OpenDesk",
+    "copyright": "Copyright (c) 2026 OpenDesk Contributors",
+    "directories": {
+      "output": "release",
+      "buildResources": "build-resources"
+    },
+    "files": [
+      "dist/**/*",
+      "deploy/**/*",
+      "package.json",
+      "!dist/relay/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "deploy",
+        "to": "deploy"
+      },
+      {
+        "from": "build-resources/icon.png",
+        "to": "icon.png"
+      }
+    ],
+    "protocols": [
+      {
+        "name": "OpenDesk Remote Protocol",
+        "schemes": [
+          "opendesk"
+        ]
+      }
+    ],
+    "fileAssociations": [
+      {
+        "ext": "opendesk",
+        "name": "OpenDesk Connection Shortcut",
+        "role": "Viewer"
+      },
+      {
+        "ext": "odrec",
+        "name": "OpenDesk Session Recording",
+        "role": "Viewer"
+      }
+    ],
+    "win": {
+      "icon": "build-resources/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "requestedExecutionLevel": "asInvoker"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "OpenDesk",
+      "perMachine": false
+    },
+    "portable": {
+      "artifactName": "OpenDesk-${version}-Portable-${arch}.exe"
+    },
+    "mac": {
+      "category": "public.app-category.utilities",
+      "icon": "build-resources/icon.icns",
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "deploy/macos/entitlements.mac.plist",
+      "entitlementsInherit": "deploy/macos/entitlements.mac.plist",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "universal"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "universal"
+          ]
+        }
+      ]
+    },
+    "dmg": {
+      "title": "OpenDesk ${version}",
+      "contents": [
+        {
+          "x": 130,
+          "y": 220
+        },
+        {
+          "x": 410,
+          "y": 220,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ]
+    }
+  }
+}

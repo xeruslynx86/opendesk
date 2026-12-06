@@ -1,0 +1,21 @@
+[Unit]
+Description=OpenDesk Zero-Trust Self-Hosted Rendezvous & Relay Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/opendesk
+Environment=OPENDESK_RELAY_HOST=0.0.0.0
+Environment=OPENDESK_RELAY_PORT=47691
+# Set OPENDESK_RELAY_SECRET in /etc/opendesk-relay.env (chmod 600)
+EnvironmentFile=-/etc/opendesk-relay.env
+ExecStart=/usr/bin/node /opt/opendesk/dist/relay/server.js
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
