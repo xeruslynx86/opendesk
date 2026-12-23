@@ -83,14 +83,31 @@ const runtimeVersion = readLocalPackageVersion();
 const electronMajor = Number.parseInt(String(process.versions.electron || '35').split('.')[0], 10) || 35;
 
 // --- Live OTA Bootloader: Delegate seamlessly to newer verified OTA bundle if present ---
-if (!process.env.OPENDESK_LIVE_BOOTED) {
+const globalBootState = globalThis as { __OPENDESK_LIVE_BOOTED__?: string };
+const isDelegatedLiveBoot = Boolean(
+  globalBootState.__OPENDESK_LIVE_BOOTED__ || process.env.OPENDESK_LIVE_BOOTED
+);
+// Immediately scrub OPENDESK_LIVE_BOOTED from process.env so app.relaunch() never inherits it
+// and skips the OTA bootloader on subsequent hot-update restarts (even from older installed binaries).
+if (process.env.OPENDESK_LIVE_BOOTED) {
+  globalBootState.__OPENDESK_LIVE_BOOTED__ = process.env.OPENDESK_LIVE_BOOTED;
+  delete process.env.OPENDESK_LIVE_BOOTED;
+}
+
+if (!isDelegatedLiveBoot) {
   const activeLive = resolveActiveLiveBundle(dataDir, runtimeVersion, electronMajor);
   if (activeLive) {
-    process.env.OPENDESK_LIVE_BOOTED = activeLive.version;
+    globalBootState.__OPENDESK_LIVE_BOOTED__ = activeLive.version;
     process.env.OPENDESK_LIVE_ROOT = activeLive.rootDir;
-    // Dynamic CommonJS entrypoint handoff into verified live-update bundle
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    require(path.join(activeLive.rootDir, 'dist', 'main', 'main.js'));
+    // Set transiently only during require() in case an older bundle inspects process.env
+    process.env.OPENDESK_LIVE_BOOTED = activeLive.version;
+    try {
+      // Dynamic CommonJS entrypoint handoff into verified live-update bundle
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require(path.join(activeLive.rootDir, 'dist', 'main', 'main.js'));
+    } finally {
+      delete process.env.OPENDESK_LIVE_BOOTED;
+    }
     // Stop executing the older bundled main.js
   } else {
     bootMainProcess();
@@ -1125,11 +1142,15 @@ app.whenReady().then(async () => {
     portableMode: store.getSettings().portableMode,
     relaunchApp: () => {
       appIsQuitting = true;
+      delete process.env.OPENDESK_LIVE_BOOTED;
+      delete process.env.OPENDESK_LIVE_ROOT;
       app.relaunch();
       app.exit(0);
     },
     quitForExternalUpdate: () => {
       appIsQuitting = true;
+      delete process.env.OPENDESK_LIVE_BOOTED;
+      delete process.env.OPENDESK_LIVE_ROOT;
       app.exit(0);
     },
   });

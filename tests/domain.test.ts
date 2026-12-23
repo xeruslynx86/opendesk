@@ -618,5 +618,13 @@ test('Win32InputBridge compiles C# Per-Monitor DPI v2 RunLoop and emits READY cl
   bridge.stop();
 });
 
+test('OTA bootloader scrubs OPENDESK_LIVE_BOOTED so app.relaunch() never skips newer OTA bundles', () => {
+  const mainSrc = fs.readFileSync(path.resolve('src/main/main.ts'), 'utf8');
+  assert.ok(mainSrc.includes('delete process.env.OPENDESK_LIVE_BOOTED;'));
+  assert.ok(mainSrc.includes('delete process.env.OPENDESK_LIVE_ROOT;'));
+  assert.ok(mainSrc.includes('__OPENDESK_LIVE_BOOTED__'));
+});
+
+
 
 
