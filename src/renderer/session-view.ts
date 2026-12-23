@@ -1,53 +1,330 @@
-import { AudioChunkHeader, FrameHeader, SpecialKeyAction, WhiteboardStroke } from '../domain/types';
-import { AppState, SessionUiState } from './state';
+import {
+  ALL_CAPABILITY_KEYS,
+  AudioChunkHeader,
+  CapabilityFlags,
+  CodecMode,
+  FrameHeader,
+  SpecialKeyAction,
+  WhiteboardStroke,
+} from '../domain/types';
+import { AppState, CAPABILITY_LABELS, SessionUiState } from './state';
+import { encodeTerminalKeyEvent, renderAnsiToHtml } from './terminal-renderer';
 import { escapeHtml, formatBytes, formatDuration, showToast } from './utils';
+
+interface SessionVideoDecoder {
+  decoder: VideoDecoder;
+  codec: string;
+  width: number;
+  height: number;
+  waitingForKey: boolean;
+  lastSeq: number;
+  lastKeyframeReqMs: number;
+}
+
+interface SessionAudioDecoder {
+  decoder: AudioDecoder;
+  sampleRate: number;
+  channels: number;
+}
 
 const liveCanvases = new Map<string, HTMLCanvasElement>();
 const liveWbCanvases = new Map<string, HTMLCanvasElement>();
+const liveDecoders = new Map<string, SessionVideoDecoder>();
+const liveAudioDecoders = new Map<string, SessionAudioDecoder>();
 let playbackAudioCtx: AudioContext | null = null;
 let nextAudioTime = 0;
 
+function base64ToUint8(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function scheduleAudioBuffer(audioBuf: AudioBuffer): void {
+  if (!playbackAudioCtx) return;
+  if (playbackAudioCtx.state === 'suspended') {
+    void playbackAudioCtx.resume();
+  }
+  const src = playbackAudioCtx.createBufferSource();
+  src.buffer = audioBuf;
+  src.connect(playbackAudioCtx.destination);
+  const now = playbackAudioCtx.currentTime;
+  if (nextAudioTime < now || nextAudioTime > now + 0.22) {
+    nextAudioTime = now + 0.02;
+  }
+  src.start(nextAudioTime);
+  nextAudioTime += audioBuf.duration;
+}
+
+function closeSessionAudioDecoder(sessionId: string): void {
+  const entry = liveAudioDecoders.get(sessionId);
+  if (entry) {
+    try {
+      if (entry.decoder.state !== 'closed') entry.decoder.close();
+    } catch {
+      // ignore
+    }
+    liveAudioDecoders.delete(sessionId);
+  }
+}
+
 export function playAudioChunk(session: SessionUiState, header: AudioChunkHeader, bytes: Uint8Array): void {
-  if (session.audioMuted || header.format !== 'pcm16') return;
+  if (session.audioMuted) return;
+  const sid = session.summary.sessionId;
   try {
-    if (!playbackAudioCtx) {
-      playbackAudioCtx = new AudioContext({ sampleRate: header.sampleRate || 24000 });
+    const sampleRate = header.sampleRate || 48000;
+    const channels = Math.max(1, Math.min(2, header.channels || 1));
+
+    if (!playbackAudioCtx || playbackAudioCtx.state === 'closed') {
+      playbackAudioCtx = new AudioContext({ sampleRate, latencyHint: 'interactive' });
       nextAudioTime = playbackAudioCtx.currentTime;
     }
+
+    if (header.format === 'opus') {
+      if (typeof AudioDecoder === 'undefined' || typeof EncodedAudioChunk === 'undefined') return;
+      let entry = liveAudioDecoders.get(sid);
+      if (
+        !entry ||
+        entry.decoder.state === 'closed' ||
+        entry.sampleRate !== sampleRate ||
+        entry.channels !== channels
+      ) {
+        closeSessionAudioDecoder(sid);
+        const decoder = new AudioDecoder({
+          output: (audioData) => {
+            try {
+              if (!playbackAudioCtx) return;
+              const numCh = Math.max(1, audioData.numberOfChannels);
+              const numFrames = audioData.numberOfFrames;
+              const audioBuf = playbackAudioCtx.createBuffer(numCh, numFrames, audioData.sampleRate);
+              for (let ch = 0; ch < numCh; ch++) {
+                const plane = new Float32Array(numFrames);
+                audioData.copyTo(plane, { planeIndex: ch, format: 'f32-planar' });
+                audioBuf.copyToChannel(plane, ch);
+              }
+              scheduleAudioBuffer(audioBuf);
+            } catch {
+              // ignore playback scheduling error
+            } finally {
+              audioData.close();
+            }
+          },
+          error: () => {
+            closeSessionAudioDecoder(sid);
+          },
+        });
+        const cfg: AudioDecoderConfig = {
+          codec: 'opus',
+          sampleRate,
+          numberOfChannels: channels,
+        };
+        if (header.descriptionBase64) {
+          cfg.description = base64ToUint8(header.descriptionBase64);
+        }
+        decoder.configure(cfg);
+        entry = { decoder, sampleRate, channels };
+        liveAudioDecoders.set(sid, entry);
+      }
+
+      if (entry.decoder.state === 'configured' && entry.decoder.decodeQueueSize < 10) {
+        const chunk = new EncodedAudioChunk({
+          type: 'key',
+          timestamp: header.timestampMs * 1000,
+          data: bytes,
+        });
+        entry.decoder.decode(chunk);
+      }
+      return;
+    }
+
+    if (header.format !== 'pcm16') return;
     const int16 = new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2));
     const float32 = new Float32Array(int16.length);
     for (let i = 0; i < int16.length; i++) {
       float32[i] = int16[i] / 0x8000;
     }
-    const audioBuf = playbackAudioCtx.createBuffer(header.channels || 1, float32.length, header.sampleRate || 24000);
+    const audioBuf = playbackAudioCtx.createBuffer(1, float32.length, header.sampleRate || 24000);
     audioBuf.copyToChannel(float32, 0);
-    const src = playbackAudioCtx.createBufferSource();
-    src.buffer = audioBuf;
-    src.connect(playbackAudioCtx.destination);
-    const now = playbackAudioCtx.currentTime;
-    if (nextAudioTime < now || nextAudioTime > now + 0.25) {
-      nextAudioTime = now + 0.02;
-    }
-    src.start(nextAudioTime);
-    nextAudioTime += audioBuf.duration;
+    scheduleAudioBuffer(audioBuf);
   } catch {
     // ignore audio decode error
   }
 }
 
+function closeSessionDecoder(sessionId: string): void {
+  const entry = liveDecoders.get(sessionId);
+  if (entry) {
+    try {
+      if (entry.decoder.state !== 'closed') entry.decoder.close();
+    } catch {
+      // ignore
+    }
+    liveDecoders.delete(sessionId);
+  }
+}
+
+function defaultCodecStringForFormat(format: FrameHeader['format']): string {
+  switch (format) {
+    case 'h264':
+      return 'avc1.42e028';
+    case 'vp9':
+      return 'vp09.00.10.08';
+    case 'av1':
+      return 'av01.0.04M.08';
+    case 'jpeg':
+    case 'webp':
+    case 'png':
+      return '';
+    default: {
+      const _exhaustive: never = format;
+      return _exhaustive;
+    }
+  }
+}
+
+export function formatTelemetryLabel(session: SessionUiState, width?: number, height?: number): string {
+  const parts = [`${session.fps} FPS`];
+  if (session.activeCodecLabel) parts.push(session.activeCodecLabel);
+  if (width && height) parts.push(`${width}×${height}`);
+  parts.push(session.transportMode === 'udp-p2p' ? 'P2P UDP' : 'TCP');
+  if (session.rttMs > 0) parts.push(`${session.rttMs} ms`);
+  return parts.join(' · ');
+}
+
 export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHeader, bytes: Uint8Array): void {
-  const canvas = liveCanvases.get(session.summary.sessionId);
+  const sid = session.summary.sessionId;
+  const canvas = liveCanvases.get(sid);
   const now = performance.now();
+  session.activeCodecLabel = header.format.toUpperCase();
   session.frameCountWindow++;
   if (now - session.lastFpsSampleMs >= 1000) {
     session.fps = session.frameCountWindow;
     session.frameCountWindow = 0;
     session.lastFpsSampleMs = now;
-    const fpsEl = document.getElementById(`fps-${session.summary.sessionId}`);
-    if (fpsEl) fpsEl.textContent = `${session.fps} FPS · ${header.width}×${header.height}`;
+    const fpsEl = document.getElementById(`fps-${sid}`);
+    if (fpsEl) fpsEl.textContent = formatTelemetryLabel(session, header.width, header.height);
   }
 
   if (!canvas) return;
+
+  // WebCodecs hardware-accelerated H.264 / VP9 / AV1 stream path
+  if (header.format === 'h264' || header.format === 'vp9' || header.format === 'av1') {
+    if (typeof VideoDecoder === 'undefined' || typeof EncodedVideoChunk === 'undefined') {
+      return;
+    }
+    const codec = header.codec || defaultCodecStringForFormat(header.format);
+    let entry = liveDecoders.get(sid);
+
+    if (
+      !entry ||
+      entry.decoder.state === 'closed' ||
+      entry.codec !== codec ||
+      entry.width !== header.width ||
+      entry.height !== header.height
+    ) {
+      closeSessionDecoder(sid);
+      const decoder = new VideoDecoder({
+        output: (videoFrame) => {
+          try {
+            const targetCanvas = liveCanvases.get(sid);
+            if (!targetCanvas) return;
+            const fw = videoFrame.displayWidth || header.width;
+            const fh = videoFrame.displayHeight || header.height;
+            if (targetCanvas.width !== fw || targetCanvas.height !== fh) {
+              targetCanvas.width = fw;
+              targetCanvas.height = fh;
+              session.canvasWidth = fw;
+              session.canvasHeight = fh;
+              applyCanvasScaling(targetCanvas, session);
+              syncWhiteboardDimensions(session);
+            }
+            const ctx = targetCanvas.getContext('2d');
+            if (ctx) {
+              ctx.drawImage(videoFrame, 0, 0, targetCanvas.width, targetCanvas.height);
+            }
+          } finally {
+            videoFrame.close();
+          }
+        },
+        error: () => {
+          closeSessionDecoder(sid);
+          window.opendesk.requestKeyframe(sid, header.displayIndex);
+        },
+      });
+      try {
+        decoder.configure({
+          codec,
+          codedWidth: header.width,
+          codedHeight: header.height,
+          optimizeForLatency: true,
+        });
+      } catch {
+        try {
+          decoder.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      entry = {
+        decoder,
+        codec,
+        width: header.width,
+        height: header.height,
+        waitingForKey: true,
+        lastSeq: 0,
+        lastKeyframeReqMs: 0,
+      };
+      liveDecoders.set(sid, entry);
+    }
+
+    const requestKeyIfNeeded = () => {
+      if (!entry) return;
+      if (now - entry.lastKeyframeReqMs > 900) {
+        entry.lastKeyframeReqMs = now;
+        window.opendesk.requestKeyframe(sid, header.displayIndex);
+      }
+    };
+
+    const isKey = Boolean(header.keyframe || header.isFullFrame);
+    // Detect dropped UDP/congested delta frames via sequence gap and trigger instant keyframe recovery
+    if (!isKey && entry.lastSeq > 0 && header.seq > entry.lastSeq + 1) {
+      entry.waitingForKey = true;
+      requestKeyIfNeeded();
+      return;
+    }
+
+    if (entry.waitingForKey) {
+      if (!isKey) {
+        requestKeyIfNeeded();
+        return;
+      }
+      entry.waitingForKey = false;
+    }
+
+    entry.lastSeq = header.seq;
+
+    if (entry.decoder.state === 'configured' && entry.decoder.decodeQueueSize <= 6) {
+      try {
+        const chunk = new EncodedVideoChunk({
+          type: isKey ? 'key' : 'delta',
+          timestamp: header.timestampMs * 1000,
+          data: bytes,
+        });
+        entry.decoder.decode(chunk);
+      } catch {
+        entry.waitingForKey = true;
+        requestKeyIfNeeded();
+      }
+    }
+    return;
+  }
+
+  // Dirty-rectangle WebP / JPEG / PNG path
+  if (liveDecoders.has(sid)) {
+    closeSessionDecoder(sid);
+  }
   const mime =
     header.format === 'png' ? 'image/png' : header.format === 'webp' ? 'image/webp' : 'image/jpeg';
   const blob = new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], {
@@ -242,19 +519,26 @@ function renderDrawerContent(session: SessionUiState, state: AppState, rerender:
   }
 
   if (session.drawer === 'terminal') {
+    const termHtml = session.terminalText
+      ? renderAnsiToHtml(session.terminalText)
+      : escapeHtml(
+          'Click "Start PTY Shell" to open an interactive ConPTY / openpty terminal (supports arrow keys, Ctrl+C, ANSI colors, vim, htop, ssh).'
+        );
     return `
       <div class="side-drawer wide">
         <div class="drawer-header">
-          <span>Headless Remote Terminal (Shell)</span>
+          <span>Headless PTY Terminal</span>
           <div style="display:flex;gap:6px;">
-            <button id="term-start-${sid}" class="btn-sm btn-primary">${session.terminalStarted ? 'Restart Shell' : 'Start Shell'}</button>
+            <button id="term-start-${sid}" class="btn-sm btn-primary">${session.terminalStarted ? 'Restart PTY' : 'Start PTY Shell'}</button>
+            <button id="term-ctrlc-${sid}" class="btn-sm" title="Send Ctrl+C (SIGINT)">^C</button>
+            <button id="term-clear-${sid}" class="btn-sm" title="Clear buffer">Clear</button>
             <button class="btn-sm drawer-close">✕</button>
           </div>
         </div>
         <div class="drawer-body">
-          <div id="term-out-${sid}" class="terminal-output">${escapeHtml(session.terminalText || 'Click "Start Shell" to open a lightweight remote PowerShell/Bash session without disrupting the GUI desktop.')}</div>
+          <div id="term-out-${sid}" class="terminal-output" tabindex="0" title="Click here and type directly — full arrow keys, Tab, Esc &amp; Ctrl+C supported">${termHtml}</div>
           <div style="display:flex;gap:6px;">
-            <input id="term-in-${sid}" class="mono" placeholder="Enter command and press Enter…" style="flex:1;" />
+            <input id="term-in-${sid}" class="mono" placeholder="Or type a line and press Enter…" style="flex:1;" />
             <button id="term-send-${sid}" class="btn-primary btn-sm">Run</button>
           </div>
         </div>
@@ -324,13 +608,16 @@ function renderDrawerContent(session: SessionUiState, state: AppState, rerender:
           ${
             transfers.length > 0
               ? `<div style="border-top:1px solid var(--border);padding-top:8px;display:flex;flex-direction:column;gap:4px;">
-                  <strong style="font-size:11.5px;">Transfer Queue</strong>
+                  <strong style="font-size:11.5px;">Transfer Queue (Resumable .odpart)</strong>
                   ${transfers
                     .map((tr) => {
                       const pct = tr.total > 0 ? Math.min(100, Math.round((tr.transferred / tr.total) * 100)) : 100;
-                      return `<div style="display:flex;justify-content:space-between;font-size:11.5px;">
-                        <span>${tr.direction === 'upload' ? '⬆' : '⬇'} ${escapeHtml(tr.fileName)}</span>
-                        <span class="mono">${pct}% (${formatBytes(tr.transferred)} / ${formatBytes(tr.total)}) ${tr.done ? '✓' : ''}</span>
+                      return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11.5px;">
+                        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${tr.direction === 'upload' ? '⬆' : '⬇'} ${escapeHtml(tr.fileName)}</span>
+                        <span style="display:flex;align-items:center;gap:6px;">
+                          <span class="mono">${pct}% (${formatBytes(tr.transferred)} / ${formatBytes(tr.total)}) ${tr.done ? '✓' : ''}</span>
+                          ${!tr.done ? `<button class="btn-sm btn-danger fm-cancel-tr" data-tid="${escapeHtml(tr.transferId)}" title="Cancel Transfer">✕</button>` : ''}
+                        </span>
                       </div>`;
                     })
                     .join('')}
@@ -356,20 +643,24 @@ function renderDualPaneFileManagerHtml(session: SessionUiState): string {
           <button class="btn-sm" id="fm-local-up-${sid}" title="Up">↑</button>
           <input id="fm-local-path-${sid}" class="mono" value="${escapeHtml(session.localDir)}" style="flex:1;padding:4px 7px;" />
           <button class="btn-sm" id="fm-local-mkdir-${sid}" title="New Folder">+Dir</button>
+          ${
+            session.selectedLocalPaths.size > 0
+              ? `<button class="btn-sm btn-primary" id="fm-upload-sel-${sid}" title="Upload all selected files & folders">→ ${session.selectedLocalPaths.size}</button>`
+              : ''
+          }
         </div>
         <div class="fm-list">
           ${session.localEntries
             .map(
               (e) => `
             <div class="fm-row fm-local-item" data-path="${escapeHtml(e.path)}" data-dir="${e.isDirectory}">
-              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${e.isDirectory ? '📁' : '📄'} ${escapeHtml(e.name)}</span>
+              <span style="display:flex;align-items:center;gap:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                <input type="checkbox" class="fm-local-chk" data-path="${escapeHtml(e.path)}" ${session.selectedLocalPaths.has(e.path) ? 'checked' : ''} />
+                <span style="overflow:hidden;text-overflow:ellipsis;">${e.isDirectory ? '📁' : '📄'} ${escapeHtml(e.name)}</span>
+              </span>
               <span class="mono muted">${e.isDirectory ? 'DIR' : formatBytes(e.size)}</span>
               <span>
-                ${
-                  !e.isDirectory
-                    ? `<button class="btn-sm fm-upload" data-path="${escapeHtml(e.path)}" title="Upload to Remote">→</button>`
-                    : ''
-                }
+                <button class="btn-sm fm-upload" data-path="${escapeHtml(e.path)}" title="${e.isDirectory ? 'Upload Folder Recursively' : 'Upload to Remote'}">→</button>
                 <button class="btn-sm btn-danger fm-local-del" data-path="${escapeHtml(e.path)}" title="Delete">✕</button>
               </span>
             </div>
@@ -384,20 +675,24 @@ function renderDualPaneFileManagerHtml(session: SessionUiState): string {
           <button class="btn-sm" id="fm-remote-up-${sid}" title="Up">↑</button>
           <input id="fm-remote-path-${sid}" class="mono" value="${escapeHtml(session.remoteDir)}" style="flex:1;padding:4px 7px;" />
           <button class="btn-sm" id="fm-remote-mkdir-${sid}" title="New Folder">+Dir</button>
+          ${
+            session.selectedRemotePaths.size > 0
+              ? `<button class="btn-sm btn-primary" id="fm-download-sel-${sid}" title="Download all selected files & folders">← ${session.selectedRemotePaths.size}</button>`
+              : ''
+          }
         </div>
         <div class="fm-list">
           ${session.remoteEntries
             .map(
               (e) => `
             <div class="fm-row fm-remote-item" data-path="${escapeHtml(e.path)}" data-dir="${e.isDirectory}">
-              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${e.isDirectory ? '📁' : '📄'} ${escapeHtml(e.name)}</span>
+              <span style="display:flex;align-items:center;gap:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                <input type="checkbox" class="fm-remote-chk" data-path="${escapeHtml(e.path)}" data-dir="${e.isDirectory}" ${session.selectedRemotePaths.has(e.path) ? 'checked' : ''} />
+                <span style="overflow:hidden;text-overflow:ellipsis;">${e.isDirectory ? '📁' : '📄'} ${escapeHtml(e.name)}</span>
+              </span>
               <span class="mono muted">${e.isDirectory ? 'DIR' : formatBytes(e.size)}</span>
               <span>
-                ${
-                  !e.isDirectory
-                    ? `<button class="btn-sm fm-download" data-path="${escapeHtml(e.path)}" title="Download to Local">←</button>`
-                    : ''
-                }
+                <button class="btn-sm fm-download" data-path="${escapeHtml(e.path)}" data-dir="${e.isDirectory}" title="${e.isDirectory ? 'Download Folder Recursively' : 'Download to Local (Resumable)'}">←</button>
                 <button class="btn-sm btn-danger fm-remote-del" data-path="${escapeHtml(e.path)}" title="Delete">✕</button>
               </span>
             </div>
@@ -414,7 +709,8 @@ export function renderSessionView(
   container: HTMLElement,
   session: SessionUiState,
   state: AppState,
-  rerender: () => void
+  rerender: () => void,
+  onRequestSwitchSides?: (session: SessionUiState) => void
 ): void {
   const s = session.summary;
   const sid = s.sessionId;
@@ -463,7 +759,7 @@ export function renderSessionView(
         </div>
         <div class="session-body">
           <div class="dashboard" style="flex:1;">
-            <div class="card" style="max-width:660px;">
+            <div class="card" style="max-width:720px;">
               <h3 class="card-title">Active Incoming Session Controls</h3>
               <p class="muted">Remote operator <strong>${escapeHtml(s.peerAlias)}</strong> is currently connected over TLS 1.3. You can dynamically revoke or grant capabilities live below.</p>
               <div class="kv-list">
@@ -471,13 +767,44 @@ export function renderSessionView(
                 <div class="kv-row"><span>Privacy Curtain</span><span>${s.privacyMode ? 'ACTIVE' : 'Off'}</span></div>
                 <div class="kv-row"><span>Local Input Lock</span><span>${s.remoteInputLocked ? 'LOCKED' : 'Unlocked'}</span></div>
               </div>
+              <div style="margin-top:16px;">
+                <strong style="font-size:12.5px;">Live Session Capabilities</strong>
+                <div class="cap-grid" style="margin-top:8px;">
+                  ${ALL_CAPABILITY_KEYS.map(
+                    (key) => `
+                    <label class="checkbox-row">
+                      <input type="checkbox" class="host-live-cap" data-cap="${key}" ${s.capabilities[key] ? 'checked' : ''} />
+                      ${CAPABILITY_LABELS[key]}
+                    </label>
+                  `
+                  ).join('')}
+                </div>
+              </div>
             </div>
           </div>
           ${renderDrawerContent(session, state, rerender)}
         </div>
       </div>
     `;
-    container.querySelector(`#sess-switch-${sid}`)?.addEventListener('click', () => void window.opendesk.switchSides(sid));
+    container.querySelectorAll<HTMLInputElement>('.host-live-cap').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const nextCaps: CapabilityFlags = { ...s.capabilities };
+        container.querySelectorAll<HTMLInputElement>('.host-live-cap').forEach((el) => {
+          nextCaps[el.dataset.cap as keyof CapabilityFlags] = el.checked;
+        });
+        s.capabilities = nextCaps;
+        void window.opendesk.updateSessionCapabilities(sid, nextCaps);
+        showToast('Updated live session permissions', 'info');
+      });
+    });
+    container.querySelector(`#sess-switch-${sid}`)?.addEventListener('click', () => {
+      if (onRequestSwitchSides) {
+        onRequestSwitchSides(session);
+      } else {
+        void window.opendesk.switchSides(sid);
+        showToast('Sent Switch Sides request — waiting for peer consent…', 'info');
+      }
+    });
     container.querySelector(`#sess-chat-${sid}`)?.addEventListener('click', () => {
       session.drawer = session.drawer === 'chat' ? 'none' : 'chat';
       rerender();
@@ -515,10 +842,20 @@ export function renderSessionView(
           <option value="fast" ${session.qualityPreset === 'fast' ? 'selected' : ''}>Fast Reaction</option>
         </select>
 
+        <select id="sel-codec-${sid}" title="Video Codec Mode">
+          <option value="auto" ${session.codecMode === 'auto' ? 'selected' : ''}>Codec: Auto (GPU)</option>
+          <option value="h264" ${session.codecMode === 'h264' ? 'selected' : ''}>Codec: H.264</option>
+          <option value="vp9" ${session.codecMode === 'vp9' ? 'selected' : ''}>Codec: VP9</option>
+          <option value="webp" ${session.codecMode === 'webp' ? 'selected' : ''}>Codec: WebP Text</option>
+        </select>
+
         <select id="sel-kb-${sid}" title="Keyboard Translation Mode">
           <option value="translate" ${session.keyboardMode === 'translate' ? 'selected' : ''}>KB: Translate</option>
           <option value="scancode" ${session.keyboardMode === 'scancode' ? 'selected' : ''}>KB: 1:1 Scancode</option>
         </select>
+
+        <button id="btn-swap-cmd-${sid}" class="btn-sm ${session.swapCmdCtrl ? 'btn-active' : ''}" title="Swap Cmd ↔ Ctrl for macOS ↔ Windows ergonomic shortcuts">Cmd↔Ctrl</button>
+        <button id="btn-autores-${sid}" class="btn-sm ${session.autoAdaptResolution ? 'btn-active' : ''}" title="Auto-Adapt Remote Display Resolution to match local viewport (restores on disconnect)">Auto-Res</button>
 
         <select id="sel-special-${sid}" title="Send Special / Privileged Action">
           <option value="">⚡ Actions…</option>
@@ -554,7 +891,7 @@ export function renderSessionView(
         <button id="btn-chat-${sid}" class="btn-sm ${session.drawer === 'chat' ? 'btn-active' : ''}">Chat</button>
 
         <div style="flex:1;"></div>
-        <span id="fps-${sid}" class="mono muted" style="font-size:11.5px;">${session.fps} FPS</span>
+        <span id="fps-${sid}" class="mono muted" style="font-size:11.5px;">${escapeHtml(formatTelemetryLabel(session))}</span>
         <button id="sess-disconnect-${sid}" class="btn-sm btn-danger">Disconnect</button>
       </div>
 
@@ -600,13 +937,16 @@ export function renderSessionView(
 
   wireRemoteInputHandlers(newCanvas, session, state);
   wireWhiteboardDrawing(wbCanvas, session, state);
-  wireToolbarHandlers(container, newCanvas, session, rerender);
+  wireToolbarHandlers(container, newCanvas, session, rerender, onRequestSwitchSides);
   wireDrawerEvents(container, session, rerender);
 }
 
 function wireRemoteInputHandlers(canvas: HTMLCanvasElement, session: SessionUiState, state: AppState): void {
   const sid = session.summary.sessionId;
   let lastMoveSent = 0;
+
+  const targetDisplayIndex = () =>
+    state.popoutSessionId ? state.popoutDisplayIndex : session.summary.activeDisplayIndex;
 
   const normCoords = (ev: MouseEvent) => {
     const rect = canvas.getBoundingClientRect();
@@ -630,7 +970,7 @@ function wireRemoteInputHandlers(canvas: HTMLCanvasElement, session: SessionUiSt
     if (now - lastMoveSent < 16) return;
     lastMoveSent = now;
     const { x, y } = normCoords(ev);
-    window.opendesk.sendMouse(sid, { kind: 'move', x, y, displayIndex: session.summary.activeDisplayIndex });
+    window.opendesk.sendMouse(sid, { kind: 'move', x, y, displayIndex: targetDisplayIndex() });
   });
 
   canvas.addEventListener('mousedown', (ev) => {
@@ -641,7 +981,7 @@ function wireRemoteInputHandlers(canvas: HTMLCanvasElement, session: SessionUiSt
       kind: 'down',
       x,
       y,
-      displayIndex: session.summary.activeDisplayIndex,
+      displayIndex: targetDisplayIndex(),
       button: mapButton(ev.button),
     });
   });
@@ -653,7 +993,7 @@ function wireRemoteInputHandlers(canvas: HTMLCanvasElement, session: SessionUiSt
       kind: 'up',
       x,
       y,
-      displayIndex: session.summary.activeDisplayIndex,
+      displayIndex: targetDisplayIndex(),
       button: mapButton(ev.button),
     });
   });
@@ -668,7 +1008,7 @@ function wireRemoteInputHandlers(canvas: HTMLCanvasElement, session: SessionUiSt
           kind: 'wheel',
           x,
           y,
-          displayIndex: session.summary.activeDisplayIndex,
+          displayIndex: targetDisplayIndex(),
           deltaY: ev.deltaY,
         });
       } else {
@@ -676,7 +1016,7 @@ function wireRemoteInputHandlers(canvas: HTMLCanvasElement, session: SessionUiSt
           kind: 'hwheel',
           x,
           y,
-          displayIndex: session.summary.activeDisplayIndex,
+          displayIndex: targetDisplayIndex(),
           deltaX: ev.deltaX,
         });
       }
@@ -696,6 +1036,7 @@ function wireRemoteInputHandlers(canvas: HTMLCanvasElement, session: SessionUiSt
       shift: ev.shiftKey,
       meta: ev.metaKey,
       sourceOs: state.platform,
+      swapCmdCtrl: session.swapCmdCtrl,
     });
   };
   canvas.addEventListener('keydown', handleKey('down'));
@@ -767,7 +1108,8 @@ function wireToolbarHandlers(
   container: HTMLElement,
   canvas: HTMLCanvasElement,
   session: SessionUiState,
-  rerender: () => void
+  rerender: () => void,
+  onRequestSwitchSides?: (session: SessionUiState) => void
 ): void {
   const sid = session.summary.sessionId;
 
@@ -789,11 +1131,37 @@ function wireToolbarHandlers(
 
   container.querySelector(`#sel-quality-${sid}`)?.addEventListener('change', (ev) => {
     session.qualityPreset = (ev.target as HTMLSelectElement).value as SessionUiState['qualityPreset'];
-    void window.opendesk.setQuality(sid, session.qualityPreset, 32, session.grayscale);
+    void window.opendesk.setQuality(sid, session.qualityPreset, 32, session.grayscale, session.codecMode);
+  });
+
+  container.querySelector(`#sel-codec-${sid}`)?.addEventListener('change', (ev) => {
+    session.codecMode = (ev.target as HTMLSelectElement).value as CodecMode;
+    void window.opendesk.setQuality(sid, session.qualityPreset, 32, session.grayscale, session.codecMode);
   });
 
   container.querySelector(`#sel-kb-${sid}`)?.addEventListener('change', (ev) => {
     session.keyboardMode = (ev.target as HTMLSelectElement).value as 'translate' | 'scancode';
+  });
+
+  container.querySelector(`#btn-swap-cmd-${sid}`)?.addEventListener('click', () => {
+    session.swapCmdCtrl = !session.swapCmdCtrl;
+    showToast(session.swapCmdCtrl ? 'Cmd ↔ Ctrl shortcut swap enabled' : 'Cmd ↔ Ctrl swap disabled', 'info');
+    rerender();
+  });
+
+  container.querySelector(`#btn-autores-${sid}`)?.addEventListener('click', () => {
+    session.autoAdaptResolution = !session.autoAdaptResolution;
+    if (session.autoAdaptResolution) {
+      const vp = container.querySelector<HTMLElement>(`#vp-${sid}`);
+      const w = Math.max(1024, Math.round((vp?.clientWidth || window.innerWidth) * window.devicePixelRatio));
+      const h = Math.max(640, Math.round((vp?.clientHeight || window.innerHeight) * window.devicePixelRatio));
+      void window.opendesk.requestDisplayResolution(sid, session.summary.activeDisplayIndex, w, h);
+      showToast(`Adapting remote display to match ${w}×${h}…`, 'info');
+    } else {
+      void window.opendesk.restoreDisplayResolution(sid);
+      showToast('Restoring original remote display resolution…', 'info');
+    }
+    rerender();
   });
 
   container.querySelector(`#sel-special-${sid}`)?.addEventListener('change', async (ev) => {
@@ -884,7 +1252,12 @@ function wireToolbarHandlers(
   });
 
   container.querySelector(`#btn-switch-${sid}`)?.addEventListener('click', () => {
-    void window.opendesk.switchSides(sid);
+    if (onRequestSwitchSides) {
+      onRequestSwitchSides(session);
+    } else {
+      void window.opendesk.switchSides(sid);
+      showToast('Sent Switch Sides request — waiting for remote user consent…', 'info');
+    }
   });
 
   container.querySelector(`#btn-print-${sid}`)?.addEventListener('click', async () => {
@@ -943,21 +1316,63 @@ function wireDrawerEvents(container: HTMLElement, session: SessionUiState, reren
     void window.opendesk.requestSysInfo(sid);
   });
 
-  // Terminal
+  // Real PTY Interactive Terminal
+  const measureTermSize = (): { cols: number; rows: number } => {
+    const outEl = container.querySelector<HTMLElement>(`#term-out-${sid}`);
+    if (!outEl) return { cols: 100, rows: 30 };
+    const cols = Math.max(40, Math.min(240, Math.floor(outEl.clientWidth / 7.5)));
+    const rows = Math.max(12, Math.min(100, Math.floor(outEl.clientHeight / 17)));
+    return { cols, rows };
+  };
+
   container.querySelector(`#term-start-${sid}`)?.addEventListener('click', () => {
     session.terminalStarted = true;
     session.terminalText = '';
-    void window.opendesk.startTerminal(sid);
+    const { cols, rows } = measureTermSize();
+    void window.opendesk.startTerminal(sid, cols, rows);
     rerender();
   });
+  container.querySelector(`#term-ctrlc-${sid}`)?.addEventListener('click', () => {
+    window.opendesk.sendTerminalInput(sid, '\x03');
+  });
+  container.querySelector(`#term-clear-${sid}`)?.addEventListener('click', () => {
+    session.terminalText = '';
+    rerender();
+  });
+
+  const termOutEl = container.querySelector<HTMLElement>(`#term-out-${sid}`);
+  if (termOutEl) {
+    termOutEl.scrollTop = termOutEl.scrollHeight;
+    termOutEl.addEventListener('keydown', (e) => {
+      const seq = encodeTerminalKeyEvent(e as KeyboardEvent);
+      if (seq !== null) {
+        e.preventDefault();
+        if (!session.terminalStarted) {
+          session.terminalStarted = true;
+          const { cols, rows } = measureTermSize();
+          void window.opendesk.startTerminal(sid, cols, rows);
+        }
+        window.opendesk.sendTerminalInput(sid, seq);
+      }
+    });
+    termOutEl.addEventListener('paste', (e) => {
+      const text = (e as ClipboardEvent).clipboardData?.getData('text');
+      if (text) {
+        e.preventDefault();
+        window.opendesk.sendTerminalInput(sid, text);
+      }
+    });
+  }
+
   const sendTerm = () => {
     const inp = container.querySelector<HTMLInputElement>(`#term-in-${sid}`);
     if (!inp) return;
     if (!session.terminalStarted) {
       session.terminalStarted = true;
-      void window.opendesk.startTerminal(sid);
+      const { cols, rows } = measureTermSize();
+      void window.opendesk.startTerminal(sid, cols, rows);
     }
-    window.opendesk.sendTerminalInput(sid, `${inp.value}\r\n`);
+    window.opendesk.sendTerminalInput(sid, `${inp.value}\r`);
     inp.value = '';
   };
   container.querySelector(`#term-send-${sid}`)?.addEventListener('click', sendTerm);
@@ -1049,11 +1464,31 @@ function wireFileManagerEvents(container: HTMLElement, session: SessionUiState, 
     });
   });
 
+  container.querySelectorAll<HTMLInputElement>('.fm-local-chk').forEach((cb) => {
+    cb.addEventListener('click', (e) => e.stopPropagation());
+    cb.addEventListener('change', () => {
+      const p = cb.dataset.path!;
+      if (cb.checked) session.selectedLocalPaths.add(p);
+      else session.selectedLocalPaths.delete(p);
+      rerender();
+    });
+  });
+
+  container.querySelector(`#fm-upload-sel-${sid}`)?.addEventListener('click', () => {
+    const paths = Array.from(session.selectedLocalPaths);
+    for (const p of paths) {
+      void window.opendesk.uploadFile(sid, p, session.remoteDir);
+    }
+    session.selectedLocalPaths.clear();
+    showToast(`Queued ${paths.length} item(s) for upload…`, 'info');
+    rerender();
+  });
+
   container.querySelectorAll<HTMLButtonElement>('.fm-upload').forEach((btn) => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       void window.opendesk.uploadFile(sid, btn.dataset.path!, session.remoteDir);
-      showToast('Uploading file…', 'info');
+      showToast('Queued upload…', 'info');
     });
   });
 
@@ -1094,16 +1529,47 @@ function wireFileManagerEvents(container: HTMLElement, session: SessionUiState, 
   container.querySelectorAll<HTMLElement>('.fm-remote-item').forEach((row) => {
     row.addEventListener('dblclick', () => {
       if (row.dataset.dir === 'true') {
+        session.selectedRemotePaths.clear();
         void window.opendesk.requestRemoteFiles(sid, row.dataset.path!);
       }
     });
   });
 
+  container.querySelectorAll<HTMLInputElement>('.fm-remote-chk').forEach((cb) => {
+    cb.addEventListener('click', (e) => e.stopPropagation());
+    cb.addEventListener('change', () => {
+      const p = cb.dataset.path!;
+      if (cb.checked) session.selectedRemotePaths.add(p);
+      else session.selectedRemotePaths.delete(p);
+      rerender();
+    });
+  });
+
+  container.querySelector(`#fm-download-sel-${sid}`)?.addEventListener('click', () => {
+    const paths = Array.from(session.selectedRemotePaths);
+    for (const p of paths) {
+      const entry = session.remoteEntries.find((e) => e.path === p);
+      void window.opendesk.downloadFile(sid, p, session.localDir, Boolean(entry?.isDirectory));
+    }
+    session.selectedRemotePaths.clear();
+    showToast(`Queued ${paths.length} item(s) for download…`, 'info');
+    rerender();
+  });
+
   container.querySelectorAll<HTMLButtonElement>('.fm-download').forEach((btn) => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
-      void window.opendesk.downloadFile(sid, btn.dataset.path!, session.localDir);
-      showToast('Downloading file…', 'info');
+      const isDir = btn.dataset.dir === 'true';
+      void window.opendesk.downloadFile(sid, btn.dataset.path!, session.localDir, isDir);
+      showToast(isDir ? 'Downloading folder recursively…' : 'Downloading file (resumable)…', 'info');
+    });
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('.fm-cancel-tr').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void window.opendesk.cancelTransfer(sid, btn.dataset.tid!);
+      showToast('Cancelled file transfer', 'info');
     });
   });
 
@@ -1118,6 +1584,8 @@ function wireFileManagerEvents(container: HTMLElement, session: SessionUiState, 
 }
 
 export function disposeSessionCanvases(sessionId: string): void {
+  closeSessionDecoder(sessionId);
+  closeSessionAudioDecoder(sessionId);
   liveCanvases.delete(sessionId);
   liveWbCanvases.delete(sessionId);
 }

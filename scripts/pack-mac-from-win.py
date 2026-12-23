@@ -6,7 +6,7 @@ import zipfile
 
 APP_NAME = "OpenDesk"
 BUNDLE_ID = "org.opendesk.desktop"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 HELPER_MAP = [
     ("Electron Helper (Renderer).app", "OpenDesk Helper (Renderer).app", "Electron Helper (Renderer)", "OpenDesk Helper (Renderer)", f"{BUNDLE_ID}.helper.Renderer"),

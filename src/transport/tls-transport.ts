@@ -1,7 +1,18 @@
 import net from 'node:net';
 import tls from 'node:tls';
+import crypto from 'node:crypto';
+import stream from 'node:stream';
 import { EventEmitter } from 'node:events';
 import { IdentityData, ProxyConfig, RelayConfig } from '../domain/types';
+import { signChallenge } from '../domain/crypto';
+
+export function normalizeCertSha256(fp?: string): string {
+  return (fp || '').replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+}
+
+export function formatCertSha256(hex: string): string {
+  return hex.match(/.{1,2}/g)?.join(':') || hex;
+}
 
 export interface TlsConnectOptions {
   host: string;
@@ -125,24 +136,129 @@ async function openRawSocket(
   return sock;
 }
 
+/**
+ * Opens a connection to the self-hosted relay server, wrapping it in outer TLS when `relay.useTls` is enabled
+ * so `sharedSecret` and routing metadata are encrypted in transit.
+ *
+ * Security policy:
+ * - If `relay.pinnedCertSha256` is configured, verifies the relay peer certificate's exact SHA-256 fingerprint
+ *   (enabling secure self-signed VPS certs without trusting arbitrary MitM certs).
+ * - Otherwise defaults to strict CA verification (`rejectUnauthorized: true`) unless explicitly disabled.
+ */
+async function openRelaySocket(
+  relay: RelayConfig,
+  proxy?: ProxyConfig,
+  timeoutMs = 10_000
+): Promise<net.Socket | tls.TLSSocket> {
+  const raw = await openRawSocket(relay.host, relay.port, proxy, timeoutMs);
+  if (!relay.useTls) {
+    return raw;
+  }
+
+  const pinnedHex = normalizeCertSha256(relay.pinnedCertSha256);
+  const strictCa = pinnedHex.length > 0 ? false : (relay.rejectUnauthorized ?? true);
+
+  return await new Promise<tls.TLSSocket>((resolve, reject) => {
+    const servername = net.isIP(relay.host) ? undefined : relay.host;
+    const tlsSock = tls.connect({
+      socket: raw,
+      servername,
+      rejectUnauthorized: strictCa,
+      minVersion: 'TLSv1.2',
+    });
+
+    const timer = setTimeout(() => {
+      tlsSock.destroy();
+      reject(new Error(`Relay TLS handshake timed out (${relay.host}:${relay.port})`));
+    }, timeoutMs);
+
+    tlsSock.once('secureConnect', () => {
+      clearTimeout(timer);
+      if (pinnedHex.length > 0) {
+        const peerCert = tlsSock.getPeerCertificate(true);
+        const actualHex = peerCert && peerCert.raw
+          ? crypto.createHash('sha256').update(peerCert.raw).digest('hex').toUpperCase()
+          : '';
+        if (!actualHex || actualHex !== pinnedHex) {
+          tlsSock.destroy();
+          reject(
+            new Error(
+              `SECURITY ALERT: Relay TLS certificate fingerprint mismatch! Expected ${formatCertSha256(pinnedHex)}, got ${actualHex ? formatCertSha256(actualHex) : 'none'}`
+            )
+          );
+          return;
+        }
+      }
+      tlsSock.setNoDelay(true);
+      resolve(tlsSock);
+    });
+
+    tlsSock.once('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+/**
+ * Wraps an outer TLSSocket in a plain Duplex stream so Node's inner End-to-End TLS 1.3 socket
+ * does not collide with the outer TLSSocket's internal TLSWrap handle.
+ */
+function wrapForNestedTls(sock: net.Socket | tls.TLSSocket): stream.Duplex {
+  if (!(sock instanceof tls.TLSSocket)) {
+    return sock;
+  }
+  const bridge = new stream.Duplex({
+    read() {
+      sock.resume();
+    },
+    write(chunk, encoding, callback) {
+      if (sock.destroyed) {
+        callback(new Error('Relay TLS socket closed'));
+        return;
+      }
+      sock.write(chunk, encoding, callback);
+    },
+    final(callback) {
+      sock.end(callback);
+    },
+    destroy(err, callback) {
+      if (!sock.destroyed) sock.destroy(err ?? undefined);
+      callback(err);
+    },
+  });
+
+  sock.on('data', (chunk: Buffer) => {
+    if (!bridge.push(chunk)) {
+      sock.pause();
+    }
+  });
+  sock.on('end', () => bridge.push(null));
+  sock.on('close', () => {
+    if (!bridge.destroyed) bridge.destroy();
+  });
+  sock.on('error', (err) => bridge.destroy(err));
+  return bridge;
+}
+
 function readJsonLine(sock: net.Socket, timeoutMs = 15_000): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
-    let acc = '';
+    let acc: Buffer = Buffer.alloc(0);
     const timer = setTimeout(() => {
       sock.off('data', onData);
       reject(new Error('Timed out waiting for relay handshake'));
     }, timeoutMs);
 
     const onData = (chunk: Buffer) => {
-      acc += chunk.toString('utf8');
-      const idx = acc.indexOf('\n');
+      acc = acc.length > 0 ? Buffer.concat([acc, chunk]) : chunk;
+      const idx = acc.indexOf(0x0a);
       if (idx !== -1) {
         clearTimeout(timer);
         sock.off('data', onData);
-        const line = acc.slice(0, idx).trim();
-        const extra = acc.slice(idx + 1);
+        const line = acc.subarray(0, idx).toString('utf8').trim();
+        const extra = acc.subarray(idx + 1);
         if (extra.length > 0) {
-          sock.unshift(Buffer.from(extra, 'utf8'));
+          sock.unshift(extra);
         }
         try {
           resolve(JSON.parse(line) as Record<string, unknown>);
@@ -166,13 +282,13 @@ function readJsonLine(sock: net.Socket, timeoutMs = 15_000): Promise<Record<stri
  */
 export async function connectToPeer(options: TlsConnectOptions): Promise<tls.TLSSocket> {
   const timeoutMs = options.timeoutMs ?? 12_000;
-  let underlyingSocket: net.Socket;
+  let underlyingStream: stream.Duplex;
 
   if (options.useRelay) {
     if (!options.relay?.enabled || !options.relay.host) {
       throw new Error('Self-hosted relay is not configured. Configure it in Settings -> Network, or connect via Direct IP.');
     }
-    const relaySock = await openRawSocket(options.relay.host, options.relay.port, options.proxy, timeoutMs);
+    const relaySock = await openRelaySocket(options.relay, options.proxy, timeoutMs);
     relaySock.write(
       JSON.stringify({
         op: 'dial',
@@ -185,14 +301,14 @@ export async function connectToPeer(options: TlsConnectOptions): Promise<tls.TLS
       relaySock.destroy();
       throw new Error(String(resp.error || 'Relay rejected dial request'));
     }
-    underlyingSocket = relaySock;
+    underlyingStream = wrapForNestedTls(relaySock);
   } else {
-    underlyingSocket = await openRawSocket(options.host, options.port, options.proxy, timeoutMs);
+    underlyingStream = await openRawSocket(options.host, options.port, options.proxy, timeoutMs);
   }
 
   return await new Promise<tls.TLSSocket>((resolve, reject) => {
     const tlsSock = tls.connect({
-      socket: underlyingSocket,
+      socket: underlyingStream,
       cert: options.identity.tlsCertPem,
       key: options.identity.tlsKeyPem,
       rejectUnauthorized: false,
@@ -206,7 +322,13 @@ export async function connectToPeer(options: TlsConnectOptions): Promise<tls.TLS
 
     tlsSock.once('secureConnect', () => {
       clearTimeout(timer);
-      tlsSock.setNoDelay(true);
+      if (typeof tlsSock.setNoDelay === 'function') {
+        try {
+          tlsSock.setNoDelay(true);
+        } catch {
+          // nested Duplex stream has no TCP handle
+        }
+      }
       resolve(tlsSock);
     });
 
@@ -238,7 +360,7 @@ export async function probeTcpPeer(host: string, port: number, timeoutMs = 1500)
 
 export class OpenDeskTlsServer extends EventEmitter {
   private tlsServer: tls.Server | null = null;
-  private relayControlSocket: net.Socket | null = null;
+  private relayControlSocket: net.Socket | tls.TLSSocket | null = null;
   private relayKeepaliveTimer: NodeJS.Timeout | null = null;
   private relayReconnectTimer: NodeJS.Timeout | null = null;
   private identity: IdentityData;
@@ -311,7 +433,7 @@ export class OpenDeskTlsServer extends EventEmitter {
 
   private connectRelayControl(): void {
     if (this.stopped || !this.relayConfig.enabled || !this.relayConfig.host) return;
-    openRawSocket(this.relayConfig.host, this.relayConfig.port, this.proxyConfig, 10_000)
+    openRelaySocket(this.relayConfig, this.proxyConfig, 10_000)
       .then((sock) => {
         if (this.stopped) {
           sock.destroy();
@@ -323,12 +445,13 @@ export class OpenDeskTlsServer extends EventEmitter {
             op: 'register',
             numericId: this.identity.numericId,
             alias: this.identity.alias,
+            publicKeyPem: this.identity.ed25519PublicKeyPem,
             secret: this.relayConfig.sharedSecret || '',
           }) + '\n'
         );
 
         let buf = '';
-        sock.on('data', (chunk) => {
+        sock.on('data', (chunk: Buffer) => {
           buf += chunk.toString('utf8');
           while (buf.includes('\n')) {
             const idx = buf.indexOf('\n');
@@ -337,7 +460,16 @@ export class OpenDeskTlsServer extends EventEmitter {
             if (!line || line === 'PONG') continue;
             try {
               const msg = JSON.parse(line) as Record<string, unknown>;
-              if (msg.ok && msg.registered) {
+              if (msg.ok && typeof msg.challenge === 'string') {
+                const nonce = Buffer.from(msg.challenge, 'base64');
+                const signature = signChallenge(this.identity.ed25519PrivateKeyPem, nonce);
+                sock.write(
+                  JSON.stringify({
+                    op: 'register-verify',
+                    signature,
+                  }) + '\n'
+                );
+              } else if (msg.ok && msg.registered) {
                 this.emit('relay-status', { connected: true, host: this.relayConfig.host });
               } else if (msg.op === 'incoming' && typeof msg.token === 'string') {
                 void this.acceptRelayedConnection(msg.token);
@@ -372,7 +504,7 @@ export class OpenDeskTlsServer extends EventEmitter {
 
   private async acceptRelayedConnection(token: string): Promise<void> {
     try {
-      const sock = await openRawSocket(this.relayConfig.host, this.relayConfig.port, this.proxyConfig, 10_000);
+      const sock = await openRelaySocket(this.relayConfig, this.proxyConfig, 10_000);
       sock.write(
         JSON.stringify({
           op: 'accept',
@@ -386,8 +518,9 @@ export class OpenDeskTlsServer extends EventEmitter {
         return;
       }
 
-      // Upgrade raw relayed socket directly into a server-side End-to-End TLS 1.3 socket
-      const tlsSocket = new tls.TLSSocket(sock, {
+      // Upgrade relayed stream directly into a server-side End-to-End TLS 1.3 socket
+      const innerStream = wrapForNestedTls(sock);
+      const tlsSocket = new tls.TLSSocket(innerStream, {
         isServer: true,
         cert: this.identity.tlsCertPem,
         key: this.identity.tlsKeyPem,
@@ -397,7 +530,13 @@ export class OpenDeskTlsServer extends EventEmitter {
       });
 
       tlsSocket.once('secure', () => {
-        tlsSocket.setNoDelay(true);
+        if (typeof tlsSocket.setNoDelay === 'function') {
+          try {
+            tlsSocket.setNoDelay(true);
+          } catch {
+            // nested Duplex stream has no TCP handle
+          }
+        }
         this.emit('connection', tlsSocket, `relay://${this.relayConfig.host}`, 'relay');
       });
       tlsSocket.once('error', () => {

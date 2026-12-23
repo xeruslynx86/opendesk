@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { AclRule, CapabilityFlags, PermissionProfile } from './types';
 
 export function fullCapabilities(): CapabilityFlags {
@@ -203,4 +204,91 @@ export function intersectCapabilities(a: CapabilityFlags, b: CapabilityFlags): C
     querySysInfo: a.querySysInfo && b.querySysInfo,
     useRemotePrint: a.useRemotePrint && b.useRemotePrint,
   };
+}
+
+export interface PathJailOptions {
+  platform?: NodeJS.Platform;
+  resolveRealPath?: (p: string) => string;
+}
+
+function resolveWithNearestRealAncestor(target: string, resolveRealPath?: (p: string) => string): string {
+  const abs = path.resolve(target);
+  if (!resolveRealPath) return abs;
+
+  const missingSegments: string[] = [];
+  let cursor = abs;
+  while (true) {
+    try {
+      const real = resolveRealPath(cursor);
+      return missingSegments.length > 0 ? path.join(real, ...missingSegments.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return abs;
+      }
+      missingSegments.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function normalizePathForCompare(p: string, platform: NodeJS.Platform): string {
+  const resolved = path.resolve(p);
+  const trimmed =
+    resolved.length > 1 && /[\\/]$/.test(resolved) && !/^[a-zA-Z]:[\\/]$/.test(resolved)
+      ? resolved.replace(/[\\/]+$/, '')
+      : resolved;
+  return platform === 'win32' ? trimmed.toLowerCase() : trimmed;
+}
+
+/**
+ * Checks whether `targetPath` is inside one of the host's configured File Manager allowed folders.
+ * When `allowedDirs` is empty/undefined, access is unrestricted (returns true).
+ * Resolves `..` traversal and follows symlinks via `resolveRealPath` to prevent jail escapes.
+ */
+export function isPathWithinAllowedDirs(
+  targetPath: string,
+  allowedDirs?: string[],
+  options: PathJailOptions = {}
+): boolean {
+  const cleaned = (allowedDirs ?? []).map((d) => d.trim()).filter(Boolean);
+  if (cleaned.length === 0) return true;
+  if (!targetPath || !targetPath.trim()) return false;
+
+  const platform = options.platform ?? process.platform;
+  const resolvedTarget = normalizePathForCompare(
+    resolveWithNearestRealAncestor(targetPath, options.resolveRealPath),
+    platform
+  );
+
+  for (const root of cleaned) {
+    const resolvedRoot = normalizePathForCompare(
+      resolveWithNearestRealAncestor(root, options.resolveRealPath),
+      platform
+    );
+    if (resolvedTarget === resolvedRoot) return true;
+    const prefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`;
+    if (resolvedTarget.startsWith(prefix)) return true;
+  }
+
+  return false;
+}
+
+export function isExactAllowedRoot(
+  targetPath: string,
+  allowedDirs?: string[],
+  options: PathJailOptions = {}
+): boolean {
+  const cleaned = (allowedDirs ?? []).map((d) => d.trim()).filter(Boolean);
+  if (cleaned.length === 0 || !targetPath) return false;
+  const platform = options.platform ?? process.platform;
+  const resolvedTarget = normalizePathForCompare(
+    resolveWithNearestRealAncestor(targetPath, options.resolveRealPath),
+    platform
+  );
+  return cleaned.some(
+    (root) =>
+      normalizePathForCompare(resolveWithNearestRealAncestor(root, options.resolveRealPath), platform) ===
+      resolvedTarget
+  );
 }

@@ -2,6 +2,13 @@ import { DisplayInfo, KeyInputEvent, MouseInputEvent, SpecialKeyAction } from '.
 import { Win32InputBridge } from './win32-bridge';
 import { MacOsInputBridge } from './macos-bridge';
 
+export interface DisplayResolutionResult {
+  ok: boolean;
+  width?: number;
+  height?: number;
+  message?: string;
+}
+
 export interface OsInputBridge {
   start(): void;
   injectMouse(ev: MouseInputEvent, displays: DisplayInfo[]): void;
@@ -9,6 +16,8 @@ export interface OsInputBridge {
   injectSpecialKey(action: SpecialKeyAction): void;
   setInputLock(locked: boolean): void;
   lockWorkstation(): void;
+  setDisplayResolution(displayIndex: number, width: number, height: number): Promise<DisplayResolutionResult>;
+  restoreDisplayResolution(): Promise<void>;
   triggerPowerAction(action: 'restart' | 'restart-safemode'): Promise<{ ok: boolean; message: string }>;
   requestElevation(executablePath: string, args: string[]): Promise<{ ok: boolean; message: string }>;
   stop(): void;
@@ -21,6 +30,10 @@ class NoopInputBridge implements OsInputBridge {
   injectSpecialKey(): void {}
   setInputLock(): void {}
   lockWorkstation(): void {}
+  async setDisplayResolution(): Promise<DisplayResolutionResult> {
+    return { ok: false, message: 'Display resolution adaptation not supported on this platform' };
+  }
+  async restoreDisplayResolution(): Promise<void> {}
   async triggerPowerAction(): Promise<{ ok: boolean; message: string }> {
     return { ok: false, message: 'Power actions not supported on this platform' };
   }

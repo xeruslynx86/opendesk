@@ -21,15 +21,81 @@ function stopPlayback(): void {
   }
 }
 
+function base64DataUrlToBytes(dataUrl: string): Uint8Array {
+  const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
 function drawRecordingFrame(canvas: HTMLCanvasElement, idx: number): void {
   if (!loaded || loaded.frames.length === 0) return;
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
 
-  // Find latest full frame at or before idx so delta tiles render cleanly when scrubbing
+  // Find latest keyframe / full frame at or before idx so delta tiles or video P-frames render cleanly when scrubbing
   let startIdx = idx;
-  while (startIdx > 0 && !loaded.frames[startIdx].header.isFullFrame) {
+  while (startIdx > 0 && !loaded.frames[startIdx].header.isFullFrame && !loaded.frames[startIdx].header.keyframe) {
     startIdx--;
+  }
+
+  const targetFmt = loaded.frames[idx].header.format;
+  if (
+    (targetFmt === 'h264' || targetFmt === 'vp9' || targetFmt === 'av1') &&
+    typeof VideoDecoder !== 'undefined' &&
+    typeof EncodedVideoChunk !== 'undefined'
+  ) {
+    const first = loaded.frames[startIdx];
+    const codec =
+      first.header.codec ||
+      (targetFmt === 'h264' ? 'avc1.42e028' : targetFmt === 'vp9' ? 'vp09.00.10.08' : 'av01.0.04M.08');
+    let latestFrame: VideoFrame | null = null;
+    const decoder = new VideoDecoder({
+      output: (vf) => {
+        if (latestFrame) latestFrame.close();
+        latestFrame = vf;
+      },
+      error: () => {
+        // ignore decode error
+      },
+    });
+    try {
+      decoder.configure({
+        codec,
+        codedWidth: first.header.width,
+        codedHeight: first.header.height,
+        optimizeForLatency: true,
+      });
+      for (let i = startIdx; i <= idx; i++) {
+        const f = loaded.frames[i];
+        const isKey = Boolean(f.header.keyframe || f.header.isFullFrame);
+        decoder.decode(
+          new EncodedVideoChunk({
+            type: isKey ? 'key' : 'delta',
+            timestamp: f.offsetMs * 1000,
+            data: base64DataUrlToBytes(f.dataUrl),
+          })
+        );
+      }
+      void decoder.flush().then(() => {
+        if (latestFrame) {
+          const fw = latestFrame.displayWidth || first.header.width;
+          const fh = latestFrame.displayHeight || first.header.height;
+          if (canvas.width !== fw || canvas.height !== fh) {
+            canvas.width = fw;
+            canvas.height = fh;
+          }
+          ctx.drawImage(latestFrame, 0, 0, canvas.width, canvas.height);
+          latestFrame.close();
+          latestFrame = null;
+        }
+        if (decoder.state !== 'closed') decoder.close();
+      });
+    } catch {
+      if (decoder.state !== 'closed') decoder.close();
+    }
+    return;
   }
 
   const drawSeq = (i: number) => {

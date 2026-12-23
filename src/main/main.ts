@@ -7,6 +7,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  safeStorage,
   screen,
   shell,
   Tray,
@@ -20,6 +21,7 @@ import {
   AppSettings,
   AudioChunkHeader,
   CapabilityFlags,
+  CodecMode,
   ConnectRequest,
   DisplayInfo,
   FrameHeader,
@@ -35,7 +37,7 @@ import { buildTotpUri, hashPassword, verifyTotpCode } from '../domain/crypto';
 import { renderQrSvg } from '../domain/qr';
 import { parseCliArgs, parseOpenDeskTarget } from '../domain/uri';
 import { sendWakeOnLan } from '../domain/wol';
-import { OpenDeskStore, resolveDefaultDataDir } from '../persistence/store';
+import { OpenDeskStore, resolveDefaultDataDir, SecretCipher } from '../persistence/store';
 import { LanDiscoveryService } from '../transport/lan-discovery';
 import { TailscaleDiscoveryService } from '../transport/tailscale-discovery';
 import { probeTcpPeer } from '../transport/tls-transport';
@@ -43,7 +45,21 @@ import { SessionManager } from '../transport/session-manager';
 import { listRecordings, loadRecording } from '../transport/recording';
 import { createOsInputBridge } from '../platform/os-bridge';
 import { collectSystemInfo } from '../platform/sysinfo';
-import { getServiceStatus, resolveDeployAssetPath } from '../platform/service-manager';
+import { getServiceStatus, resolveDeployAssetPath, runWindowsServiceAction } from '../platform/service-manager';
+
+function createElectronSecretCipher(): SecretCipher {
+  return {
+    isAvailable: () => {
+      try {
+        return safeStorage.isEncryptionAvailable();
+      } catch {
+        return false;
+      }
+    },
+    encrypt: (plain: string) => safeStorage.encryptString(plain).toString('base64'),
+    decrypt: (cipherB64: string) => safeStorage.decryptString(Buffer.from(cipherB64, 'base64')),
+  };
+}
 
 const cli = parseCliArgs(process.argv.slice(1));
 const dataDir = resolveDefaultDataDir(cli.portable, cli.dataDir);
@@ -203,6 +219,23 @@ const sessionManager = new SessionManager(store, osBridge, {
   getDisplays,
   getClipboardText: () => clipboard.readText(),
   setClipboardText: (text: string) => clipboard.writeText(text),
+  getClipboardImagePng: () => {
+    try {
+      const img = clipboard.readImage();
+      if (!img || img.isEmpty()) return null;
+      return img.toPNG();
+    } catch {
+      return null;
+    }
+  },
+  setClipboardImagePng: (pngBytes: Buffer) => {
+    try {
+      const img = nativeImage.createFromBuffer(pngBytes);
+      if (!img.isEmpty()) clipboard.writeImage(img);
+    } catch {
+      // ignore invalid image buffer
+    }
+  },
   setPrivacyCurtain,
   setSessionBorder,
   onRemotePrintJob: async ({ fileName, pdfBytes }) => {
@@ -350,6 +383,19 @@ function wireSessionManagerEvents(): void {
     broadcastToUi('opendesk:consent-request', req);
   });
   sessionManager.on('consent-expired', (requestId) => broadcastToUi('opendesk:consent-expired', requestId));
+  sessionManager.on('switch-sides-request', (req) => {
+    if (mainWindow) {
+      mainWindow.show();
+      mainWindow.focus();
+    }
+    broadcastToUi('opendesk:switch-sides-request', req);
+  });
+  sessionManager.on('switch-sides-expired', (requestId) =>
+    broadcastToUi('opendesk:switch-sides-expired', requestId)
+  );
+  sessionManager.on('switch-sides-declined', (payload) =>
+    broadcastToUi('opendesk:switch-sides-declined', payload)
+  );
   sessionManager.on('session-started', (summary) => broadcastToUi('opendesk:session-started', summary));
   sessionManager.on('session-updated', (summary) => broadcastToUi('opendesk:session-updated', summary));
   sessionManager.on('session-ended', (payload) => broadcastToUi('opendesk:session-ended', payload));
@@ -387,6 +433,22 @@ function wireSessionManagerEvents(): void {
       captureWindow.webContents.send('opendesk:capture-demand', demand);
     }
   });
+
+  sessionManager.on('capture-bitrate', (payload) => {
+    if (captureWindow && !captureWindow.isDestroyed()) {
+      captureWindow.webContents.send('opendesk:capture-bitrate', payload);
+    }
+  });
+
+  sessionManager.on('force-keyframe', (payload) => {
+    if (captureWindow && !captureWindow.isDestroyed()) {
+      captureWindow.webContents.send('opendesk:force-keyframe', payload);
+    }
+  });
+
+  sessionManager.on('session-stats', (stats) => {
+    broadcastToUi('opendesk:session-stats', stats);
+  });
 }
 
 function registerIpcHandlers(): void {
@@ -407,6 +469,7 @@ function registerIpcHandlers(): void {
       .map((i) => i.address),
     platform: process.platform,
     version: app.getVersion(),
+    secretStorageEncrypted: store.isSecretStorageEncrypted(),
   }));
 
   ipcMain.handle('opendesk:update-alias', (_ev, alias: string) => {
@@ -518,6 +581,11 @@ function registerIpcHandlers(): void {
     (_ev, requestId: string, accepted: boolean, capabilities?: CapabilityFlags, trustPeer?: boolean) =>
       sessionManager.resolveConsent(requestId, accepted, capabilities, trustPeer)
   );
+  ipcMain.handle(
+    'opendesk:resolve-switch-sides',
+    (_ev, requestId: string, accepted: boolean, capabilities?: CapabilityFlags) =>
+      sessionManager.resolveSwitchSides(requestId, accepted, capabilities)
+  );
   ipcMain.handle('opendesk:update-session-caps', (_ev, sessionId: string, capabilities: CapabilityFlags) => {
     sessionManager.updateSessionCapabilities(sessionId, capabilities);
     return true;
@@ -564,14 +632,25 @@ function registerIpcHandlers(): void {
     void win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'), {
       query: { popoutSessionId: sessionId, displayIndex: String(displayIndex) },
     });
-    win.on('closed', () => popoutWindows.delete(key));
+    sessionManager.registerPopoutDisplay(sessionId, displayIndex);
+    win.on('closed', () => {
+      popoutWindows.delete(key);
+      sessionManager.unregisterPopoutDisplay(sessionId, displayIndex);
+    });
     popoutWindows.set(key, win);
     return true;
   });
   ipcMain.handle(
     'opendesk:set-quality',
-    (_ev, sessionId: string, qualityPreset: QualityPreset, colorDepth: number, grayscale: boolean) => {
-      sessionManager.sendQualityConfig(sessionId, qualityPreset, colorDepth, grayscale);
+    (
+      _ev,
+      sessionId: string,
+      qualityPreset: QualityPreset,
+      colorDepth: number,
+      grayscale: boolean,
+      codecMode?: CodecMode
+    ) => {
+      sessionManager.sendQualityConfig(sessionId, qualityPreset, colorDepth, grayscale, codecMode);
       return true;
     }
   );
@@ -587,10 +666,27 @@ function registerIpcHandlers(): void {
     sessionManager.setPrivacyMode(sessionId, enabled);
     return true;
   });
-  ipcMain.handle('opendesk:switch-sides', (_ev, sessionId: string) => {
-    sessionManager.requestSwitchSides(sessionId);
+  ipcMain.handle('opendesk:switch-sides', (_ev, sessionId: string, proposedHostCapabilities?: CapabilityFlags) => {
+    sessionManager.requestSwitchSides(sessionId, proposedHostCapabilities);
     return true;
   });
+  ipcMain.on('opendesk:request-keyframe', (_ev, sessionId: string, displayIndex: number) => {
+    sessionManager.requestKeyframe(sessionId, displayIndex);
+  });
+  ipcMain.handle(
+    'opendesk:request-display-res',
+    (_ev, sessionId: string, displayIndex: number, width: number, height: number) => {
+      sessionManager.requestDisplayResolution(sessionId, displayIndex, width, height);
+      return true;
+    }
+  );
+  ipcMain.handle('opendesk:restore-display-res', (_ev, sessionId: string) => {
+    sessionManager.restoreDisplayResolution(sessionId);
+    return true;
+  });
+  ipcMain.handle('opendesk:win-service-action', (_ev, action: 'install' | 'uninstall') =>
+    runWindowsServiceAction(action, process.execPath)
+  );
   ipcMain.handle('opendesk:save-screenshot', async (_ev, dataUrl: string, defaultName: string) => {
     const res = await dialog.showSaveDialog({
       title: 'Save Remote Screenshot',
@@ -645,13 +741,16 @@ function registerIpcHandlers(): void {
     return { sent: true, fileName: path.basename(res.filePaths[0]) };
   });
 
-  // Remote Terminal
-  ipcMain.handle('opendesk:term-start', (_ev, sessionId: string) => {
-    sessionManager.startRemoteTerminal(sessionId);
+  // Remote Terminal (Real PTY)
+  ipcMain.handle('opendesk:term-start', (_ev, sessionId: string, cols = 100, rows = 30) => {
+    sessionManager.startRemoteTerminal(sessionId, 'default', cols, rows);
     return true;
   });
   ipcMain.on('opendesk:term-input', (_ev, sessionId: string, data: string) =>
     sessionManager.sendRemoteTerminalInput(sessionId, data)
+  );
+  ipcMain.on('opendesk:term-resize', (_ev, sessionId: string, cols: number, rows: number) =>
+    sessionManager.resizeRemoteTerminal(sessionId, cols, rows)
   );
   ipcMain.handle('opendesk:term-stop', (_ev, sessionId: string) => {
     sessionManager.stopRemoteTerminal(sessionId);
@@ -709,9 +808,15 @@ function registerIpcHandlers(): void {
   ipcMain.handle('opendesk:upload-file', (_ev, sessionId: string, localPath: string, remoteTargetDir: string) =>
     sessionManager.uploadFileToRemote(sessionId, localPath, remoteTargetDir)
   );
-  ipcMain.handle('opendesk:download-file', (_ev, sessionId: string, remoteFilePath: string, localTargetDir: string) =>
-    sessionManager.downloadFileFromRemote(sessionId, remoteFilePath, localTargetDir)
+  ipcMain.handle(
+    'opendesk:download-file',
+    (_ev, sessionId: string, remoteFilePath: string, localTargetDir: string, isDirectory = false) =>
+      sessionManager.downloadFileFromRemote(sessionId, remoteFilePath, localTargetDir, isDirectory)
   );
+  ipcMain.handle('opendesk:cancel-transfer', (_ev, sessionId: string, transferId: string) => {
+    sessionManager.cancelFileTransfer(sessionId, transferId);
+    return true;
+  });
 
   // TCP Tunnels
   ipcMain.handle(
@@ -839,6 +944,9 @@ app.on('open-url', (ev, url) => {
 });
 
 app.whenReady().then(async () => {
+  // Activate OS Keychain (Windows DPAPI / macOS Keychain) secret encryption for opendesk-store.json
+  store.attachSecretCipher(createElectronSecretCipher());
+
   // Register custom URI protocol handler `opendesk://`
   if (!cli.portable) {
     app.setAsDefaultProtocolClient('opendesk');

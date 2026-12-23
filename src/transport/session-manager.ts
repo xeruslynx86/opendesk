@@ -3,16 +3,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import {
   ActiveSessionSummary,
   AudioChunkHeader,
   CapabilityFlags,
   ChatMessage,
+  CodecMode,
   ConnectRequest,
   DisplayInfo,
   FileEntry,
+  FileTreeEntry,
   FrameHeader,
   IncomingConsentRequest,
   KeyInputEvent,
@@ -20,7 +21,9 @@ import {
   PlatformOS,
   QualityPreset,
   SessionMode,
+  SessionStatsUpdate,
   SpecialKeyAction,
+  SwitchSidesConsentRequest,
   SystemInfoSnapshot,
   TcpTunnelRule,
   WhiteboardStroke,
@@ -34,17 +37,27 @@ import {
   verifyTotpCode,
 } from '../domain/crypto';
 import { DecodedFrame, encodeFrame, FrameDecoder, MessageType } from '../domain/protocol';
-import { defaultInteractiveCapabilities, evaluateAcl, intersectCapabilities } from '../domain/security';
+import {
+  defaultInteractiveCapabilities,
+  evaluateAcl,
+  intersectCapabilities,
+  isExactAllowedRoot,
+  isPathWithinAllowedDirs,
+} from '../domain/security';
 import { normalizePlatform } from '../domain/keymap';
 import { sendWakeOnLan } from '../domain/wol';
 import { OpenDeskStore } from '../persistence/store';
 import { connectToPeer, OpenDeskTlsServer } from './tls-transport';
+import { PrioritySocketWriter } from './priority-writer';
+import { UdpCandidate, UdpMediaChannel } from './udp-media';
 import { TcpTunnelManager } from './tcp-tunnel';
 import { SessionRecorder } from './recording';
 import { OsInputBridge } from '../platform/os-bridge';
+import { PtyHostSession, spawnHostPty } from '../platform/pty-host';
 import { collectSystemInfo } from '../platform/sysinfo';
 
 const OPERATOR_COLORS = ['#38bdf8', '#f472b6', '#4ade80', '#fbbf24', '#a78bfa', '#fb7185'];
+const MAX_CLIPBOARD_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MB safety cap
 
 export interface PendingConsentEntry {
   request: IncomingConsentRequest;
@@ -56,24 +69,43 @@ export interface PendingConsentEntry {
 interface ActiveSessionInternal {
   summary: ActiveSessionSummary;
   socket: tls.TLSSocket;
+  writer: PrioritySocketWriter;
+  udpChannel: UdpMediaChannel | null;
   decoder: FrameDecoder;
   tunnels: TcpTunnelManager;
   recorder: SessionRecorder | null;
   auditLogId: string;
   startedMs: number;
-  pendingFileUploads: Map<string, { targetPath: string; fd: number; received: number; total: number }>;
-  pendingFileDownloads: Map<string, { localPath: string; fd: number; received: number; total: number }>;
-  terminals: Map<string, ChildProcessWithoutNullStreams>;
+  fileManagerAllowedDirs: string[];
+  pendingFileUploads: Map<string, { targetPath: string; partPath: string; fd: number; received: number; total: number }>;
+  pendingFileDownloads: Map<
+    string,
+    { localPath: string; partPath: string; fd: number | null; received: number; total: number; resumeOffset: number }
+  >;
+  pendingResumeQueries: Map<string, (offset: number) => void>;
+  pendingTreeRequests: Map<string, (entries: FileTreeEntry[], error?: string) => void>;
+  activeOutgoingTransfers: Map<string, { cancel: () => void }>;
+  subscribedDisplays: Set<number>;
+  popoutDisplays: Set<number>;
+  terminals: Map<string, PtyHostSession>;
   qualityPreset: QualityPreset;
+  codecMode: CodecMode;
   colorDepth: number;
   grayscale: boolean;
   audioEnabled: boolean;
+  rttMs: number;
+  adaptiveBitrateFactor: number;
+  lastAdaptiveStepMs: number;
+  pingTimer: NodeJS.Timeout | null;
+  displayModeAdapted: boolean;
 }
 
 export interface SessionManagerHooks {
   getDisplays: () => DisplayInfo[];
   getClipboardText: () => string;
   setClipboardText: (text: string) => void;
+  getClipboardImagePng?: () => Buffer | null;
+  setClipboardImagePng?: (pngBytes: Buffer) => void;
   setPrivacyCurtain: (enabled: boolean) => void;
   setSessionBorder: (enabled: boolean, label?: string) => void;
   onRemotePrintJob: (job: { sessionId: string; fileName: string; pdfBytes: Buffer }) => void;
@@ -87,9 +119,12 @@ export class SessionManager extends EventEmitter {
   private tlsServer: OpenDeskTlsServer | null = null;
   private sessions = new Map<string, ActiveSessionInternal>();
   private pendingConsents = new Map<string, PendingConsentEntry>();
+  private pendingSwitchSides = new Map<string, { request: SwitchSidesConsentRequest; timer: NodeJS.Timeout }>();
+  private pendingOutgoingSwitchSides = new Map<string, { proposedHostCapabilities?: CapabilityFlags }>();
   private colorCursor = 0;
   private listenPort = 0;
   private lastClipboard = '';
+  private lastClipboardImageHash = '';
   private clipboardTimer: NodeJS.Timeout | null = null;
 
   constructor(store: OpenDeskStore, osBridge: OsInputBridge, hooks: SessionManagerHooks) {
@@ -134,6 +169,11 @@ export class SessionManager extends EventEmitter {
       pending.socket.destroy();
       this.pendingConsents.delete(reqId);
     }
+    for (const [reqId, pending] of this.pendingSwitchSides.entries()) {
+      clearTimeout(pending.timer);
+      this.pendingSwitchSides.delete(reqId);
+    }
+    this.pendingOutgoingSwitchSides.clear();
     for (const sessionId of Array.from(this.sessions.keys())) {
       this.disconnectSession(sessionId, 'Application shutting down');
     }
@@ -152,45 +192,76 @@ export class SessionManager extends EventEmitter {
     needed: boolean;
     displayIndices: number[];
     qualityPreset: QualityPreset;
+    codecMode: CodecMode;
     grayscale: boolean;
     audioNeeded: boolean;
+    adaptiveBitrateFactor: number;
   } {
     const hostSessions = Array.from(this.sessions.values()).filter(
       (s) => s.summary.role === 'host' && s.summary.mode === 'desktop'
     );
     if (hostSessions.length === 0) {
-      return { needed: false, displayIndices: [], qualityPreset: 'balanced', grayscale: false, audioNeeded: false };
+      return {
+        needed: false,
+        displayIndices: [],
+        qualityPreset: 'balanced',
+        codecMode: this.store.getSettings().codecMode ?? 'auto',
+        grayscale: false,
+        audioNeeded: false,
+        adaptiveBitrateFactor: 1,
+      };
     }
     const indices = new Set<number>();
     let bestPreset: QualityPreset = 'fast';
+    let codecMode: CodecMode = hostSessions[0].codecMode;
     let grayscale = true;
     let audioNeeded = false;
+    let minBitrateFactor = 1;
     for (const s of hostSessions) {
-      indices.add(s.summary.activeDisplayIndex);
+      if (s.subscribedDisplays.size > 0) {
+        for (const idx of s.subscribedDisplays) indices.add(idx);
+      } else {
+        indices.add(s.summary.activeDisplayIndex);
+      }
       if (s.qualityPreset === 'best') bestPreset = 'best';
       else if (s.qualityPreset === 'balanced' && bestPreset === 'fast') bestPreset = 'balanced';
+      if (s.codecMode === 'webp') codecMode = 'webp';
       if (!s.grayscale) grayscale = false;
       if (s.summary.capabilities.hearAudio && s.audioEnabled) audioNeeded = true;
+      if (s.adaptiveBitrateFactor < minBitrateFactor) minBitrateFactor = s.adaptiveBitrateFactor;
     }
     return {
       needed: true,
-      displayIndices: Array.from(indices),
+      displayIndices: Array.from(indices).sort((a, b) => a - b),
       qualityPreset: bestPreset,
+      codecMode,
       grayscale,
       audioNeeded,
+      adaptiveBitrateFactor: minBitrateFactor,
     };
   }
 
   /**
    * Broadcasts a captured frame from the host capture worker to all active host sessions viewing that display.
+   * Uses the direct P2P UDP tunnel when punched and frame fits within UDP fragment cap; otherwise
+   * routes through the session's PrioritySocketWriter (P2 Video lane) with stale-frame drop protection.
    */
   broadcastCapturedFrame(header: FrameHeader, imageBytes: Buffer): void {
     const encoded = encodeFrame(MessageType.ScreenFrame, header, imageBytes);
+    const isKeyframe = Boolean(header.keyframe || header.isFullFrame);
     for (const session of this.sessions.values()) {
       if (session.summary.role !== 'host' || session.summary.mode !== 'desktop') continue;
-      if (session.summary.activeDisplayIndex !== header.displayIndex) continue;
-      if (!session.socket.destroyed && session.socket.writableLength < 4 * 1024 * 1024) {
-        session.socket.write(encoded);
+      if (!session.subscribedDisplays.has(header.displayIndex)) continue;
+
+      let sentUdp = false;
+      if (session.udpChannel?.isConnected()) {
+        sentUdp = session.udpChannel.sendEncodedFrame(encoded);
+      }
+      if (!sentUdp && !session.socket.destroyed) {
+        session.writer.enqueueEncoded(MessageType.ScreenFrame, encoded, {
+          displayIndex: header.displayIndex,
+          isKeyframe,
+        });
       }
       if (session.recorder) {
         session.recorder.appendFrame(header, imageBytes);
@@ -203,8 +274,13 @@ export class SessionManager extends EventEmitter {
     for (const session of this.sessions.values()) {
       if (session.summary.role !== 'host' || session.summary.mode !== 'desktop') continue;
       if (!session.summary.capabilities.hearAudio || !session.audioEnabled) continue;
-      if (!session.socket.destroyed && session.socket.writableLength < 2 * 1024 * 1024) {
-        session.socket.write(encoded);
+
+      let sentUdp = false;
+      if (session.udpChannel?.isConnected()) {
+        sentUdp = session.udpChannel.sendEncodedFrame(encoded);
+      }
+      if (!sentUdp && !session.socket.destroyed) {
+        session.writer.enqueueEncoded(MessageType.AudioChunk, encoded);
       }
     }
   }
@@ -226,10 +302,14 @@ export class SessionManager extends EventEmitter {
     });
 
     const decoder = new FrameDecoder();
+    const pendingHandshakeFrames: DecodedFrame[] = [];
     const clientChallenge = crypto.randomBytes(32);
 
-    const waitNextFrame = <T = Record<string, unknown>>(timeoutMs = 60_000): Promise<DecodedFrame<T>> =>
-      new Promise((resolve, reject) => {
+    const waitNextFrame = <T = Record<string, unknown>>(timeoutMs = 60_000): Promise<DecodedFrame<T>> => {
+      if (pendingHandshakeFrames.length > 0) {
+        return Promise.resolve(pendingHandshakeFrames.shift()! as DecodedFrame<T>);
+      }
+      return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           cleanup();
           reject(new Error('Timed out waiting for remote peer response'));
@@ -239,6 +319,9 @@ export class SessionManager extends EventEmitter {
           try {
             const frames = decoder.push(chunk);
             if (frames.length > 0) {
+              if (frames.length > 1) {
+                pendingHandshakeFrames.push(...frames.slice(1));
+              }
               cleanup();
               resolve(frames[0] as DecodedFrame<T>);
             }
@@ -266,6 +349,7 @@ export class SessionManager extends EventEmitter {
         socket.once('close', onClose);
         socket.once('error', onErr);
       });
+    };
 
     // 1. Send Client Hello
     socket.write(
@@ -395,12 +479,21 @@ export class SessionManager extends EventEmitter {
     });
 
     const session = this.registerActiveSession(summary, socket, decoder, audit.id);
+    while (pendingHandshakeFrames.length > 0 && this.sessions.has(sessionId)) {
+      this.dispatchFrame(session, pendingHandshakeFrames.shift()!);
+    }
     if (settings.autoRecordOutgoing && summary.capabilities.recordSession) {
       this.toggleRecording(sessionId, true);
     }
 
     // Send initial quality preference
-    this.sendQualityConfig(sessionId, settings.qualityPreset, settings.colorDepth, settings.grayscale);
+    this.sendQualityConfig(
+      sessionId,
+      settings.qualityPreset,
+      settings.colorDepth,
+      settings.grayscale,
+      settings.codecMode ?? 'auto'
+    );
     return { ...session.summary };
   }
 
@@ -604,6 +697,7 @@ export class SessionManager extends EventEmitter {
         serverSignature,
         mode: requestedMode,
         capabilities: { ...matched.capabilities },
+        fileManagerAllowedDirs: matched.fileManagerAllowedDirs,
       });
       return;
     }
@@ -675,6 +769,7 @@ export class SessionManager extends EventEmitter {
       serverSignature,
       mode: requestedMode,
       capabilities: decision.capabilities ?? consentRequest.capabilities,
+      fileManagerAllowedDirs: defaultProfile?.fileManagerAllowedDirs,
     });
   }
 
@@ -704,8 +799,18 @@ export class SessionManager extends EventEmitter {
     serverSignature: string;
     mode: SessionMode;
     capabilities: CapabilityFlags;
+    fileManagerAllowedDirs?: string[];
   }): void {
-    const { socket, decoder, remoteAddress, peerInfo, serverSignature, mode, capabilities } = params;
+    const {
+      socket,
+      decoder,
+      remoteAddress,
+      peerInfo,
+      serverSignature,
+      mode,
+      capabilities,
+      fileManagerAllowedDirs,
+    } = params;
     const sessionId = crypto.randomUUID();
     const operatorColor = OPERATOR_COLORS[this.colorCursor++ % OPERATOR_COLORS.length];
     const displays = this.hooks.getDisplays();
@@ -740,6 +845,7 @@ export class SessionManager extends EventEmitter {
       recording: false,
       displays,
       activeDisplayIndex: 0,
+      transportMode: 'tcp',
     };
 
     const audit = this.store.addAuditLog({
@@ -753,7 +859,12 @@ export class SessionManager extends EventEmitter {
       status: 'accepted',
     });
 
-    this.registerActiveSession(summary, socket, decoder, audit.id);
+    const effectiveAllowedDirs =
+      fileManagerAllowedDirs && fileManagerAllowedDirs.length > 0
+        ? fileManagerAllowedDirs
+        : settings.fileManagerAllowedDirs ?? [];
+
+    const session = this.registerActiveSession(summary, socket, decoder, audit.id, effectiveAllowedDirs);
     if (settings.autoRecordIncoming) {
       this.toggleRecording(sessionId, true);
     }
@@ -761,18 +872,34 @@ export class SessionManager extends EventEmitter {
       this.hooks.setSessionBorder(true, `${summary.peerAlias} (${summary.peerId})`);
     }
     this.emit('capture-demand-changed', this.getHostCaptureDemand());
+
+    // Proactively initiate P2P UDP NAT hole-punching when session arrived via relay
+    if (remoteAddress.startsWith('relay://') && settings.relay.enabled && settings.relay.udpHolePunch !== false) {
+      void this.initiateUdpHolePunch(session);
+    }
   }
 
   private registerActiveSession(
     summary: ActiveSessionSummary,
     socket: tls.TLSSocket,
     decoder: FrameDecoder,
-    auditLogId: string
+    auditLogId: string,
+    fileManagerAllowedDirs: string[] = []
   ): ActiveSessionInternal {
+    summary.transportMode = summary.transportMode ?? 'tcp';
+
+    const writer = new PrioritySocketWriter(socket, {
+      onVideoFrameDropped: (displayIndex) => {
+        const s = this.sessions.get(summary.sessionId);
+        if (s && s.summary.role === 'host') {
+          this.stepAdaptiveBitrate(s, true);
+          this.emit('force-keyframe', { displayIndex });
+        }
+      },
+    });
+
     const sendFrame = (type: MessageType, meta: object, binary?: Buffer) => {
-      if (!socket.destroyed) {
-        socket.write(encodeFrame(type, meta, binary));
-      }
+      writer.enqueue(type, meta, binary);
     };
 
     const tunnels = new TcpTunnelManager(sendFrame, (rules) => {
@@ -782,18 +909,32 @@ export class SessionManager extends EventEmitter {
     const session: ActiveSessionInternal = {
       summary,
       socket,
+      writer,
+      udpChannel: null,
       decoder,
       tunnels,
       recorder: null,
       auditLogId,
       startedMs: Date.now(),
+      fileManagerAllowedDirs: fileManagerAllowedDirs.map((d) => d.trim()).filter(Boolean),
       pendingFileUploads: new Map(),
       pendingFileDownloads: new Map(),
+      pendingResumeQueries: new Map(),
+      pendingTreeRequests: new Map(),
+      activeOutgoingTransfers: new Map(),
+      subscribedDisplays: new Set([summary.activeDisplayIndex]),
+      popoutDisplays: new Set(),
       terminals: new Map(),
       qualityPreset: this.store.getSettings().qualityPreset,
+      codecMode: this.store.getSettings().codecMode ?? 'auto',
       colorDepth: this.store.getSettings().colorDepth,
       grayscale: this.store.getSettings().grayscale,
       audioEnabled: this.store.getSettings().audioCaptureEnabled,
+      rttMs: 0,
+      adaptiveBitrateFactor: 1,
+      lastAdaptiveStepMs: Date.now(),
+      pingTimer: null,
+      displayModeAdapted: false,
     };
 
     this.sessions.set(summary.sessionId, session);
@@ -809,6 +950,13 @@ export class SessionManager extends EventEmitter {
       }
     });
 
+    // Periodic RTT probe for adaptive bitrate & live transport telemetry
+    session.pingTimer = setInterval(() => {
+      if (session.socket.destroyed) return;
+      session.writer.enqueue(MessageType.Ping, { ts: Date.now() });
+    }, 2000);
+    session.pingTimer.unref();
+
     const onEnd = () => {
       this.cleanupSession(summary.sessionId, 'completed');
     };
@@ -819,6 +967,138 @@ export class SessionManager extends EventEmitter {
 
     this.emit('session-started', { ...summary });
     return session;
+  }
+
+  private getActiveAllowedDirs(session: ActiveSessionInternal): string[] {
+    if (session.fileManagerAllowedDirs.length > 0) return session.fileManagerAllowedDirs;
+    return (this.store.getSettings().fileManagerAllowedDirs ?? []).map((d) => d.trim()).filter(Boolean);
+  }
+
+  private isHostPathPermitted(session: ActiveSessionInternal, targetPath: string): boolean {
+    const allowed = this.getActiveAllowedDirs(session);
+    if (allowed.length === 0) return true;
+    return isPathWithinAllowedDirs(targetPath, allowed, {
+      resolveRealPath: (p) => fs.realpathSync(p),
+    });
+  }
+
+  private baseBitrateForPreset(preset: QualityPreset): number {
+    switch (preset) {
+      case 'best':
+        return 6_000_000;
+      case 'balanced':
+        return 2_500_000;
+      case 'fast':
+        return 1_200_000;
+      default: {
+        const _exhaustive: never = preset;
+        return _exhaustive;
+      }
+    }
+  }
+
+  private stepAdaptiveBitrate(session: ActiveSessionInternal, congestedOrDrop: boolean): void {
+    const now = Date.now();
+    const prev = session.adaptiveBitrateFactor;
+    let next = prev;
+
+    if (congestedOrDrop || session.rttMs > 160) {
+      if (now - session.lastAdaptiveStepMs >= 1000) {
+        next = Math.max(0.25, Number((prev * 0.75).toFixed(2)));
+        session.lastAdaptiveStepMs = now;
+      }
+    } else if (session.rttMs > 90) {
+      if (now - session.lastAdaptiveStepMs >= 1500) {
+        next = Math.max(0.45, Math.min(prev, 0.75));
+        session.lastAdaptiveStepMs = now;
+      }
+    } else if (session.rttMs < 55 && !session.writer.getStats().congested) {
+      if (now - session.lastAdaptiveStepMs >= 3000 && prev < 1) {
+        next = Math.min(1, Number((prev + 0.1).toFixed(2)));
+        session.lastAdaptiveStepMs = now;
+      }
+    }
+
+    if (next !== prev) {
+      session.adaptiveBitrateFactor = next;
+      const base = this.baseBitrateForPreset(session.qualityPreset);
+      const targetBitrateBps = Math.round(base * next);
+      session.summary.adaptiveBitrateKbps = Math.round(targetBitrateBps / 1000);
+      this.emit('capture-bitrate', {
+        factor: next,
+        targetBitrateBps,
+      });
+    }
+  }
+
+  private async initiateUdpHolePunch(session: ActiveSessionInternal): Promise<void> {
+    if (session.socket.destroyed || session.udpChannel) return;
+    const settings = this.store.getSettings();
+    const sessionKey = crypto.randomBytes(32);
+    const punchToken = crypto.randomBytes(16).toString('hex');
+
+    const channel = new UdpMediaChannel({
+      role: 'host',
+      sessionKey,
+      punchToken,
+      relayHost: settings.relay.host || undefined,
+      relayUdpPort: settings.relay.port || undefined,
+      relaySecret: settings.relay.sharedSecret || undefined,
+    });
+    session.udpChannel = channel;
+    this.wireUdpChannelEvents(session, channel);
+
+    try {
+      const { candidates } = await channel.start();
+      if (session.socket.destroyed) {
+        channel.close();
+        return;
+      }
+      session.writer.enqueue(MessageType.UdpPunchOffer, {
+        punchToken,
+        keyBase64: sessionKey.toString('base64'),
+        relayHost: settings.relay.host,
+        relayUdpPort: settings.relay.port,
+        candidates,
+      });
+    } catch {
+      channel.close();
+      if (session.udpChannel === channel) session.udpChannel = null;
+    }
+  }
+
+  private wireUdpChannelEvents(session: ActiveSessionInternal, channel: UdpMediaChannel): void {
+    channel.on('frame', (frame: DecodedFrame) => {
+      if (this.sessions.has(session.summary.sessionId)) {
+        this.dispatchFrame(session, frame);
+      }
+    });
+    channel.on('connected', () => {
+      session.summary.transportMode = 'udp-p2p';
+      this.emit('session-updated', { ...session.summary });
+      this.emitSessionStats(session);
+    });
+    channel.on('fallback-tcp', () => {
+      session.summary.transportMode = 'tcp';
+      this.emit('session-updated', { ...session.summary });
+      this.emitSessionStats(session);
+    });
+  }
+
+  private emitSessionStats(session: ActiveSessionInternal): void {
+    const stats = session.writer.getStats();
+    const base = this.baseBitrateForPreset(session.qualityPreset);
+    const payload: SessionStatsUpdate = {
+      sessionId: session.summary.sessionId,
+      rttMs: Math.round(session.rttMs),
+      transportMode: session.udpChannel?.isConnected() ? 'udp-p2p' : 'tcp',
+      adaptiveBitrateKbps: Math.round((base * session.adaptiveBitrateFactor) / 1000),
+      droppedVideoFrames: stats.droppedVideoFrames,
+    };
+    session.summary.rttMs = payload.rttMs;
+    session.summary.transportMode = payload.transportMode;
+    session.summary.adaptiveBitrateKbps = payload.adaptiveBitrateKbps;
+    this.emit('session-stats', payload);
   }
 
   private dispatchFrame(session: ActiveSessionInternal, frame: DecodedFrame): void {
@@ -851,8 +1131,17 @@ export class SessionManager extends EventEmitter {
 
       case MessageType.SelectDisplay: {
         if (session.summary.role === 'host') {
-          const idx = Number(frame.meta.displayIndex) || 0;
+          const idx = Math.max(0, Number(frame.meta.displayIndex) || 0);
           session.summary.activeDisplayIndex = idx;
+          const rawList = frame.meta.displayIndices;
+          if (Array.isArray(rawList) && rawList.length > 0) {
+            session.subscribedDisplays = new Set(
+              rawList.map((n) => Math.max(0, Number(n) || 0))
+            );
+            session.subscribedDisplays.add(idx);
+          } else {
+            session.subscribedDisplays = new Set([idx]);
+          }
           this.emit('capture-demand-changed', this.getHostCaptureDemand());
         }
         break;
@@ -861,6 +1150,10 @@ export class SessionManager extends EventEmitter {
       case MessageType.QualityConfig: {
         if (session.summary.role === 'host') {
           session.qualityPreset = (frame.meta.qualityPreset as QualityPreset) || 'balanced';
+          const cm = frame.meta.codecMode;
+          if (cm === 'auto' || cm === 'h264' || cm === 'vp9' || cm === 'webp') {
+            session.codecMode = cm;
+          }
           session.colorDepth = Number(frame.meta.colorDepth) || 32;
           session.grayscale = Boolean(frame.meta.grayscale);
           this.emit('capture-demand-changed', this.getHostCaptureDemand());
@@ -887,6 +1180,106 @@ export class SessionManager extends EventEmitter {
         if (session.summary.role === 'host') {
           session.audioEnabled = Boolean(frame.meta.enabled);
           this.emit('capture-demand-changed', this.getHostCaptureDemand());
+        }
+        break;
+      }
+
+      case MessageType.KeyframeRequest: {
+        if (session.summary.role === 'host') {
+          const displayIndex = Math.max(0, Number(frame.meta.displayIndex) || 0);
+          this.emit('force-keyframe', { displayIndex });
+        }
+        break;
+      }
+
+      case MessageType.UdpPunchOffer: {
+        const settings = this.store.getSettings();
+        if (settings.relay.udpHolePunch === false || session.udpChannel) break;
+        const punchToken = typeof frame.meta.punchToken === 'string' ? frame.meta.punchToken : '';
+        const keyB64 = typeof frame.meta.keyBase64 === 'string' ? frame.meta.keyBase64 : '';
+        const peerCands = Array.isArray(frame.meta.candidates) ? (frame.meta.candidates as UdpCandidate[]) : [];
+        if (!punchToken || !keyB64) break;
+        const sessionKey = Buffer.from(keyB64, 'base64');
+        if (sessionKey.length !== 32) break;
+
+        const relayHost =
+          typeof frame.meta.relayHost === 'string' && frame.meta.relayHost
+            ? frame.meta.relayHost
+            : settings.relay.host || undefined;
+        const relayUdpPort =
+          typeof frame.meta.relayUdpPort === 'number' && frame.meta.relayUdpPort > 0
+            ? frame.meta.relayUdpPort
+            : settings.relay.port || undefined;
+
+        const channel = new UdpMediaChannel({
+          role: 'controller',
+          sessionKey,
+          punchToken,
+          relayHost,
+          relayUdpPort,
+          relaySecret: settings.relay.sharedSecret || undefined,
+        });
+        session.udpChannel = channel;
+        this.wireUdpChannelEvents(session, channel);
+        void channel
+          .start()
+          .then(({ candidates }) => {
+            if (session.socket.destroyed) {
+              channel.close();
+              return;
+            }
+            session.writer.enqueue(MessageType.UdpPunchAnswer, { punchToken, candidates });
+            channel.addPeerCandidates(peerCands);
+          })
+          .catch(() => {
+            channel.close();
+            if (session.udpChannel === channel) session.udpChannel = null;
+          });
+        break;
+      }
+
+      case MessageType.UdpPunchAnswer: {
+        const peerCands = Array.isArray(frame.meta.candidates) ? (frame.meta.candidates as UdpCandidate[]) : [];
+        if (session.udpChannel && peerCands.length > 0) {
+          session.udpChannel.addPeerCandidates(peerCands);
+        }
+        break;
+      }
+
+      case MessageType.DisplayModeRequest: {
+        if (session.summary.role === 'host' && cap.controlInput) {
+          const displayIndex = Math.max(0, Number(frame.meta.displayIndex) || 0);
+          const width = Math.max(800, Number(frame.meta.width) || 1920);
+          const height = Math.max(600, Number(frame.meta.height) || 1080);
+          void this.osBridge.setDisplayResolution(displayIndex, width, height).then((res) => {
+            if (res.ok) {
+              session.displayModeAdapted = true;
+              setTimeout(() => {
+                if (!session.socket.destroyed) {
+                  const displays = this.hooks.getDisplays();
+                  session.summary.displays = displays;
+                  session.writer.enqueue(MessageType.DisplayList, { displays });
+                  this.emit('force-keyframe', { displayIndex });
+                }
+              }, 400);
+            }
+          });
+        }
+        break;
+      }
+
+      case MessageType.DisplayModeRestore: {
+        if (session.summary.role === 'host' && session.displayModeAdapted) {
+          session.displayModeAdapted = false;
+          void this.osBridge.restoreDisplayResolution().then(() => {
+            setTimeout(() => {
+              if (!session.socket.destroyed) {
+                const displays = this.hooks.getDisplays();
+                session.summary.displays = displays;
+                session.writer.enqueue(MessageType.DisplayList, { displays });
+              }
+            }, 400);
+          });
         }
         break;
       }
@@ -949,23 +1342,96 @@ export class SessionManager extends EventEmitter {
       }
 
       case MessageType.SwitchSidesRequest: {
-        // Flip roles live without tearing down the encrypted TLS session!
-        session.summary.role = session.summary.role === 'host' ? 'controller' : 'host';
-        if (session.summary.role === 'host') {
-          session.summary.displays = this.hooks.getDisplays();
-          session.socket.write(encodeFrame(MessageType.DisplayList, { displays: session.summary.displays }));
-        }
-        session.socket.write(encodeFrame(MessageType.SwitchSidesAccept, { accepted: true }));
-        this.emit('session-updated', { ...session.summary });
-        this.emit('capture-demand-changed', this.getHostCaptureDemand());
+        // Require explicit local user consent before flipping roles (prevents silent takeover!)
+        const proposedRole: 'controller' | 'host' = session.summary.role === 'host' ? 'controller' : 'host';
+        const defaultProfile =
+          this.store.getProfile(this.store.getSettings().defaultProfileId) ?? this.store.getProfiles()[0];
+        const proposedCaps: CapabilityFlags =
+          proposedRole === 'host'
+            ? { ...(defaultProfile?.capabilities ?? defaultInteractiveCapabilities()) }
+            : { ...session.summary.capabilities };
+
+        const requestId = crypto.randomUUID();
+        const req: SwitchSidesConsentRequest = {
+          requestId,
+          sessionId: sid,
+          peerId: session.summary.peerId,
+          peerAlias: session.summary.peerAlias,
+          peerOs: session.summary.peerOs,
+          peerAddress: session.summary.peerAddress,
+          peerFingerprint: session.summary.peerFingerprint,
+          currentRole: session.summary.role,
+          proposedRole,
+          capabilities: proposedCaps,
+        };
+
+        const timer = setTimeout(() => {
+          const pending = this.pendingSwitchSides.get(requestId);
+          if (pending) {
+            this.pendingSwitchSides.delete(requestId);
+            this.emit('switch-sides-expired', requestId);
+            if (!session.socket.destroyed) {
+              session.writer.enqueue(MessageType.SwitchSidesAccept, {
+                accepted: false,
+                reason: 'Switch sides request timed out',
+              });
+            }
+          }
+        }, 60_000);
+
+        this.pendingSwitchSides.set(requestId, { request: req, timer });
+        this.emit('switch-sides-request', req);
         break;
       }
 
       case MessageType.SwitchSidesAccept: {
+        // Ignore unsolicited SwitchSidesAccept frames when we never sent a SwitchSidesRequest
+        const outgoingEntry = this.pendingOutgoingSwitchSides.get(sid);
+        if (!outgoingEntry) {
+          break;
+        }
+        this.pendingOutgoingSwitchSides.delete(sid);
+
+        if (!frame.meta.accepted) {
+          this.emit('switch-sides-declined', {
+            sessionId: sid,
+            reason: String(frame.meta.reason || 'Remote user declined Switch Sides'),
+          });
+          break;
+        }
+
+        const prevRole = session.summary.role;
         session.summary.role = session.summary.role === 'host' ? 'controller' : 'host';
+        session.summary.activeDisplayIndex = 0;
+        session.subscribedDisplays = new Set([0]);
+        session.popoutDisplays.clear();
+        if (prevRole === 'host') {
+          session.summary.privacyMode = false;
+          session.summary.remoteInputLocked = false;
+          const remainingHosts = Array.from(this.sessions.values()).filter((x) => x.summary.role === 'host');
+          if (remainingHosts.length === 0) {
+            this.osBridge.setInputLock(false);
+            this.hooks.setPrivacyCurtain(false);
+            this.hooks.setSessionBorder(false);
+          }
+        }
         if (session.summary.role === 'host') {
+          // Enforce the capabilities pre-selected by THIS peer before sending SwitchSidesRequest
+          if (outgoingEntry.proposedHostCapabilities) {
+            session.summary.capabilities = { ...outgoingEntry.proposedHostCapabilities };
+          } else if (frame.meta.capabilities) {
+            session.summary.capabilities = { ...(frame.meta.capabilities as CapabilityFlags) };
+          }
           session.summary.displays = this.hooks.getDisplays();
-          session.socket.write(encodeFrame(MessageType.DisplayList, { displays: session.summary.displays }));
+          session.writer.enqueue(MessageType.CapabilitiesUpdate, { capabilities: session.summary.capabilities });
+          session.writer.enqueue(MessageType.DisplayList, { displays: session.summary.displays });
+        } else {
+          if (frame.meta.capabilities) {
+            session.summary.capabilities = { ...(frame.meta.capabilities as CapabilityFlags) };
+          }
+          if (Array.isArray(frame.meta.displays)) {
+            session.summary.displays = frame.meta.displays as DisplayInfo[];
+          }
         }
         this.emit('session-updated', { ...session.summary });
         this.emit('capture-demand-changed', this.getHostCaptureDemand());
@@ -980,8 +1446,21 @@ export class SessionManager extends EventEmitter {
         break;
       }
 
+      case MessageType.ClipboardImage: {
+        if (
+          cap.accessClipboard &&
+          this.hooks.setClipboardImagePng &&
+          frame.binary.length > 0 &&
+          frame.binary.length <= MAX_CLIPBOARD_IMAGE_BYTES
+        ) {
+          this.lastClipboardImageHash = crypto.createHash('sha256').update(frame.binary).digest('hex');
+          this.hooks.setClipboardImagePng(frame.binary);
+        }
+        break;
+      }
+
       case MessageType.FileListRequest: {
-        if (cap.useFileManager) {
+        if (session.summary.role === 'host' && cap.useFileManager) {
           this.handleFileListRequest(session, String(frame.meta.requestId), String(frame.meta.dirPath || ''));
         }
         break;
@@ -999,54 +1478,80 @@ export class SessionManager extends EventEmitter {
       }
 
       case MessageType.FileMkdirRequest: {
-        if (cap.useFileManager) {
+        if (session.summary.role === 'host' && cap.useFileManager) {
+          const targetDir = String(frame.meta.dirPath || '');
+          if (!this.isHostPathPermitted(session, targetDir)) {
+            session.writer.enqueue(MessageType.FileOpResult, {
+              requestId: frame.meta.requestId,
+              ok: false,
+              error: 'Access denied: path is outside configured File Manager allowed folders',
+            });
+            break;
+          }
           try {
-            fs.mkdirSync(String(frame.meta.dirPath), { recursive: true });
-            session.socket.write(encodeFrame(MessageType.FileOpResult, { requestId: frame.meta.requestId, ok: true }));
+            fs.mkdirSync(targetDir, { recursive: true });
+            session.writer.enqueue(MessageType.FileOpResult, { requestId: frame.meta.requestId, ok: true });
           } catch (err) {
-            session.socket.write(
-              encodeFrame(MessageType.FileOpResult, {
-                requestId: frame.meta.requestId,
-                ok: false,
-                error: (err as Error).message,
-              })
-            );
+            session.writer.enqueue(MessageType.FileOpResult, {
+              requestId: frame.meta.requestId,
+              ok: false,
+              error: (err as Error).message,
+            });
           }
         }
         break;
       }
 
       case MessageType.FileRenameRequest: {
-        if (cap.useFileManager) {
+        if (session.summary.role === 'host' && cap.useFileManager) {
+          const oldPath = String(frame.meta.oldPath || '');
+          const newPath = String(frame.meta.newPath || '');
+          if (!this.isHostPathPermitted(session, oldPath) || !this.isHostPathPermitted(session, newPath)) {
+            session.writer.enqueue(MessageType.FileOpResult, {
+              requestId: frame.meta.requestId,
+              ok: false,
+              error: 'Access denied: rename path is outside configured File Manager allowed folders',
+            });
+            break;
+          }
           try {
-            fs.renameSync(String(frame.meta.oldPath), String(frame.meta.newPath));
-            session.socket.write(encodeFrame(MessageType.FileOpResult, { requestId: frame.meta.requestId, ok: true }));
+            fs.renameSync(oldPath, newPath);
+            session.writer.enqueue(MessageType.FileOpResult, { requestId: frame.meta.requestId, ok: true });
           } catch (err) {
-            session.socket.write(
-              encodeFrame(MessageType.FileOpResult, {
-                requestId: frame.meta.requestId,
-                ok: false,
-                error: (err as Error).message,
-              })
-            );
+            session.writer.enqueue(MessageType.FileOpResult, {
+              requestId: frame.meta.requestId,
+              ok: false,
+              error: (err as Error).message,
+            });
           }
         }
         break;
       }
 
       case MessageType.FileDeleteRequest: {
-        if (cap.useFileManager) {
+        if (session.summary.role === 'host' && cap.useFileManager) {
+          const targetPath = String(frame.meta.targetPath || '');
+          const allowed = this.getActiveAllowedDirs(session);
+          if (
+            !this.isHostPathPermitted(session, targetPath) ||
+            isExactAllowedRoot(targetPath, allowed, { resolveRealPath: (p) => fs.realpathSync(p) })
+          ) {
+            session.writer.enqueue(MessageType.FileOpResult, {
+              requestId: frame.meta.requestId,
+              ok: false,
+              error: 'Access denied: cannot delete outside or at File Manager allowed root folder',
+            });
+            break;
+          }
           try {
-            fs.rmSync(String(frame.meta.targetPath), { recursive: true, force: true });
-            session.socket.write(encodeFrame(MessageType.FileOpResult, { requestId: frame.meta.requestId, ok: true }));
+            fs.rmSync(targetPath, { recursive: true, force: true });
+            session.writer.enqueue(MessageType.FileOpResult, { requestId: frame.meta.requestId, ok: true });
           } catch (err) {
-            session.socket.write(
-              encodeFrame(MessageType.FileOpResult, {
-                requestId: frame.meta.requestId,
-                ok: false,
-                error: (err as Error).message,
-              })
-            );
+            session.writer.enqueue(MessageType.FileOpResult, {
+              requestId: frame.meta.requestId,
+              ok: false,
+              error: (err as Error).message,
+            });
           }
         }
         break;
@@ -1063,14 +1568,72 @@ export class SessionManager extends EventEmitter {
       }
 
       case MessageType.FileDownloadRequest: {
-        if (cap.useFileManager) {
-          this.streamLocalFileToPeer(
-            session,
-            String(frame.meta.transferId),
-            String(frame.meta.remotePath),
-            String(frame.meta.targetPath || ''),
-            'download'
+        if (session.summary.role === 'host' && cap.useFileManager) {
+          const remotePath = String(frame.meta.remotePath || '');
+          const transferId = String(frame.meta.transferId || '');
+          const startOffset = Math.max(0, Number(frame.meta.offset) || 0);
+          if (!this.isHostPathPermitted(session, remotePath)) {
+            session.writer.enqueue(MessageType.FileTransferCancel, {
+              transferId,
+              reason: 'Access denied: path is outside configured File Manager allowed folders',
+            });
+            session.writer.enqueue(MessageType.FileOpResult, {
+              requestId: transferId,
+              ok: false,
+              error: 'Access denied: path is outside configured File Manager allowed folders',
+            });
+            break;
+          }
+          this.streamLocalFileToPeer(session, transferId, remotePath, '', 'download', startOffset);
+        }
+        break;
+      }
+
+      case MessageType.FileTreeRequest: {
+        if (session.summary.role === 'host' && cap.useFileManager) {
+          this.handleFileTreeRequest(session, String(frame.meta.requestId || ''), String(frame.meta.dirPath || ''));
+        }
+        break;
+      }
+
+      case MessageType.FileTreeResponse: {
+        const reqId = String(frame.meta.requestId || '');
+        const cb = session.pendingTreeRequests.get(reqId);
+        if (cb) {
+          session.pendingTreeRequests.delete(reqId);
+          cb(
+            (frame.meta.entries as FileTreeEntry[]) || [],
+            frame.meta.error ? String(frame.meta.error) : undefined
           );
+        }
+        break;
+      }
+
+      case MessageType.FileResumeQuery: {
+        if (session.summary.role === 'host' && cap.useFileManager) {
+          const requestId = String(frame.meta.requestId || '');
+          const targetPath = String(frame.meta.targetPath || '');
+          let existingOffset = 0;
+          if (targetPath && this.isHostPathPermitted(session, targetPath)) {
+            const partPath = `${targetPath}.odpart`;
+            try {
+              const st = fs.statSync(partPath);
+              if (st.isFile()) existingOffset = st.size;
+            } catch {
+              existingOffset = 0;
+            }
+          }
+          session.writer.enqueue(MessageType.FileResumeReply, { requestId, offset: existingOffset });
+        }
+        break;
+      }
+
+      case MessageType.FileResumeReply: {
+        const requestId = String(frame.meta.requestId || '');
+        const cb = session.pendingResumeQueries.get(requestId);
+        if (cb) {
+          session.pendingResumeQueries.delete(requestId);
+          cb(Math.max(0, Number(frame.meta.offset) || 0));
         }
         break;
       }
@@ -1092,6 +1655,22 @@ export class SessionManager extends EventEmitter {
             // ignore
           }
           session.pendingFileUploads.delete(transferId);
+        }
+        const dl = session.pendingFileDownloads.get(transferId);
+        if (dl) {
+          if (dl.fd !== null) {
+            try {
+              fs.closeSync(dl.fd);
+            } catch {
+              // ignore
+            }
+          }
+          session.pendingFileDownloads.delete(transferId);
+        }
+        const out = session.activeOutgoingTransfers.get(transferId);
+        if (out) {
+          out.cancel();
+          session.activeOutgoingTransfers.delete(transferId);
         }
         break;
       }
@@ -1130,7 +1709,7 @@ export class SessionManager extends EventEmitter {
         if (cap.querySysInfo) {
           void collectSystemInfo(this.hooks.getDisplays(), this.store.getSettings().portableMode).then((info) => {
             if (!session.socket.destroyed) {
-              session.socket.write(encodeFrame(MessageType.SysInfoResponse, { info }));
+              session.writer.enqueue(MessageType.SysInfoResponse, { info });
             }
           });
         }
@@ -1189,16 +1768,28 @@ export class SessionManager extends EventEmitter {
 
       case MessageType.TerminalStart: {
         if (session.summary.role === 'host' && cap.controlInput) {
-          this.startHostTerminal(session, String(frame.meta.terminalId || 'default'));
+          const cols = Math.max(10, Number(frame.meta.cols) || 100);
+          const rows = Math.max(4, Number(frame.meta.rows) || 30);
+          this.startHostTerminal(session, String(frame.meta.terminalId || 'default'), cols, rows);
         }
         break;
       }
 
       case MessageType.TerminalInput: {
         if (session.summary.role === 'host' && cap.controlInput) {
-          const proc = session.terminals.get(String(frame.meta.terminalId || 'default'));
-          if (proc && proc.stdin.writable) {
-            proc.stdin.write(String(frame.meta.data || ''));
+          const pty = session.terminals.get(String(frame.meta.terminalId || 'default'));
+          if (pty) {
+            pty.write(String(frame.meta.data || ''));
+          }
+        }
+        break;
+      }
+
+      case MessageType.TerminalResize: {
+        if (session.summary.role === 'host' && cap.controlInput) {
+          const pty = session.terminals.get(String(frame.meta.terminalId || 'default'));
+          if (pty) {
+            pty.resize(Number(frame.meta.cols) || 100, Number(frame.meta.rows) || 30);
           }
         }
         break;
@@ -1259,10 +1850,22 @@ export class SessionManager extends EventEmitter {
       }
 
       case MessageType.Ping:
-        session.socket.write(encodeFrame(MessageType.Pong, { ts: frame.meta.ts }));
+        session.writer.enqueue(MessageType.Pong, { ts: frame.meta.ts });
         break;
 
-      case MessageType.Pong:
+      case MessageType.Pong: {
+        const sentTs = Number(frame.meta.ts) || 0;
+        if (sentTs > 0) {
+          const sample = Math.max(1, Date.now() - sentTs);
+          session.rttMs = session.rttMs === 0 ? sample : session.rttMs * 0.7 + sample * 0.3;
+          if (session.summary.role === 'host') {
+            this.stepAdaptiveBitrate(session, session.writer.getStats().congested);
+          }
+          this.emitSessionStats(session);
+        }
+        break;
+      }
+
       case MessageType.Hello:
       case MessageType.Challenge:
       case MessageType.AuthRequest:
@@ -1284,50 +1887,109 @@ export class SessionManager extends EventEmitter {
   sendMouseInput(sessionId: string, ev: MouseInputEvent): void {
     const s = this.sessions.get(sessionId);
     if (!s || s.summary.role !== 'controller' || !s.summary.capabilities.controlInput) return;
-    s.socket.write(encodeFrame(MessageType.MouseInput, ev));
+    if (s.udpChannel?.isConnected() && s.udpChannel.sendFrame(MessageType.MouseInput, ev)) return;
+    s.writer.enqueue(MessageType.MouseInput, ev);
   }
 
   sendKeyInput(sessionId: string, ev: KeyInputEvent): void {
     const s = this.sessions.get(sessionId);
     if (!s || s.summary.role !== 'controller' || !s.summary.capabilities.controlInput) return;
-    s.socket.write(encodeFrame(MessageType.KeyInput, ev));
+    if (s.udpChannel?.isConnected() && s.udpChannel.sendFrame(MessageType.KeyInput, ev)) return;
+    s.writer.enqueue(MessageType.KeyInput, ev);
   }
 
   sendSpecialKey(sessionId: string, action: SpecialKeyAction): void {
     const s = this.sessions.get(sessionId);
     if (!s || s.summary.role !== 'controller' || !s.summary.capabilities.controlInput) return;
-    s.socket.write(encodeFrame(MessageType.SpecialKey, { action }));
+    s.writer.enqueue(MessageType.SpecialKey, { action });
+  }
+
+  requestKeyframe(sessionId: string, displayIndex = 0): void {
+    const s = this.sessions.get(sessionId);
+    if (!s || s.summary.role !== 'controller') return;
+    s.writer.enqueue(MessageType.KeyframeRequest, { displayIndex });
+  }
+
+  requestDisplayResolution(sessionId: string, displayIndex: number, width: number, height: number): void {
+    const s = this.sessions.get(sessionId);
+    if (!s || s.summary.role !== 'controller' || !s.summary.capabilities.controlInput) return;
+    s.writer.enqueue(MessageType.DisplayModeRequest, { displayIndex, width, height });
+  }
+
+  restoreDisplayResolution(sessionId: string): void {
+    const s = this.sessions.get(sessionId);
+    if (!s || s.summary.role !== 'controller') return;
+    s.writer.enqueue(MessageType.DisplayModeRestore, {});
   }
 
   selectDisplay(sessionId: string, displayIndex: number): void {
     const s = this.sessions.get(sessionId);
     if (!s) return;
     s.summary.activeDisplayIndex = displayIndex;
-    s.socket.write(encodeFrame(MessageType.SelectDisplay, { displayIndex }));
+    const displayIndices = Array.from(new Set([displayIndex, ...s.popoutDisplays]));
+    s.writer.enqueue(MessageType.SelectDisplay, { displayIndex, displayIndices });
     this.emit('session-updated', { ...s.summary });
   }
 
-  sendQualityConfig(sessionId: string, qualityPreset: QualityPreset, colorDepth: number, grayscale: boolean): void {
+  registerPopoutDisplay(sessionId: string, displayIndex: number): void {
+    const s = this.sessions.get(sessionId);
+    if (!s) return;
+    s.popoutDisplays.add(displayIndex);
+    const displayIndices = Array.from(new Set([s.summary.activeDisplayIndex, ...s.popoutDisplays]));
+    if (!s.socket.destroyed) {
+      s.writer.enqueue(MessageType.SelectDisplay, {
+        displayIndex: s.summary.activeDisplayIndex,
+        displayIndices,
+      });
+    }
+  }
+
+  unregisterPopoutDisplay(sessionId: string, displayIndex: number): void {
+    const s = this.sessions.get(sessionId);
+    if (!s) return;
+    s.popoutDisplays.delete(displayIndex);
+    const displayIndices = Array.from(new Set([s.summary.activeDisplayIndex, ...s.popoutDisplays]));
+    if (!s.socket.destroyed) {
+      s.writer.enqueue(MessageType.SelectDisplay, {
+        displayIndex: s.summary.activeDisplayIndex,
+        displayIndices,
+      });
+    }
+  }
+
+  sendQualityConfig(
+    sessionId: string,
+    qualityPreset: QualityPreset,
+    colorDepth: number,
+    grayscale: boolean,
+    codecMode?: CodecMode
+  ): void {
     const s = this.sessions.get(sessionId);
     if (!s) return;
     s.qualityPreset = qualityPreset;
     s.colorDepth = colorDepth;
     s.grayscale = grayscale;
-    s.socket.write(encodeFrame(MessageType.QualityConfig, { qualityPreset, colorDepth, grayscale }));
+    if (codecMode) s.codecMode = codecMode;
+    s.writer.enqueue(MessageType.QualityConfig, {
+      qualityPreset,
+      colorDepth,
+      grayscale,
+      codecMode: s.codecMode,
+    });
   }
 
   setAudioEnabled(sessionId: string, enabled: boolean): void {
     const s = this.sessions.get(sessionId);
     if (!s) return;
     s.audioEnabled = enabled;
-    s.socket.write(encodeFrame(MessageType.AudioControl, { enabled }));
+    s.writer.enqueue(MessageType.AudioControl, { enabled });
   }
 
   setRemoteInputLock(sessionId: string, locked: boolean): void {
     const s = this.sessions.get(sessionId);
     if (!s || !s.summary.capabilities.lockRemoteInput) return;
     s.summary.remoteInputLocked = locked;
-    s.socket.write(encodeFrame(MessageType.RemoteInputLock, { locked }));
+    s.writer.enqueue(MessageType.RemoteInputLock, { locked });
     this.emit('session-updated', { ...s.summary });
   }
 
@@ -1335,21 +1997,79 @@ export class SessionManager extends EventEmitter {
     const s = this.sessions.get(sessionId);
     if (!s || !s.summary.capabilities.enablePrivacyMode) return;
     s.summary.privacyMode = enabled;
-    s.socket.write(encodeFrame(MessageType.PrivacyMode, { enabled }));
+    s.writer.enqueue(MessageType.PrivacyMode, { enabled });
     this.emit('session-updated', { ...s.summary });
   }
 
-  requestSwitchSides(sessionId: string): void {
+  requestSwitchSides(sessionId: string, proposedHostCapabilities?: CapabilityFlags): void {
     const s = this.sessions.get(sessionId);
     if (!s) return;
-    s.socket.write(encodeFrame(MessageType.SwitchSidesRequest, {}));
+    this.pendingOutgoingSwitchSides.set(sessionId, {
+      proposedHostCapabilities: proposedHostCapabilities ? { ...proposedHostCapabilities } : undefined,
+    });
+    s.writer.enqueue(MessageType.SwitchSidesRequest, {});
+  }
+
+  resolveSwitchSides(requestId: string, accepted: boolean, capabilities?: CapabilityFlags): boolean {
+    const pending = this.pendingSwitchSides.get(requestId);
+    if (!pending) return false;
+    clearTimeout(pending.timer);
+    this.pendingSwitchSides.delete(requestId);
+
+    const session = this.sessions.get(pending.request.sessionId);
+    if (!session || session.socket.destroyed) return false;
+
+    if (!accepted) {
+      session.writer.enqueue(MessageType.SwitchSidesAccept, {
+        accepted: false,
+        reason: 'Switch sides declined by user',
+      });
+      return true;
+    }
+
+    const prevRole = session.summary.role;
+    session.summary.role = pending.request.proposedRole;
+    session.summary.activeDisplayIndex = 0;
+    session.subscribedDisplays = new Set([0]);
+    session.popoutDisplays.clear();
+    if (prevRole === 'host' && session.summary.role === 'controller') {
+      session.summary.privacyMode = false;
+      session.summary.remoteInputLocked = false;
+      const remainingHosts = Array.from(this.sessions.values()).filter((x) => x.summary.role === 'host');
+      if (remainingHosts.length === 0) {
+        this.osBridge.setInputLock(false);
+        this.hooks.setPrivacyCurtain(false);
+        this.hooks.setSessionBorder(false);
+      }
+    }
+
+    if (session.summary.role === 'host') {
+      if (capabilities) {
+        session.summary.capabilities = { ...capabilities };
+      } else {
+        session.summary.capabilities = { ...pending.request.capabilities };
+      }
+      session.summary.displays = this.hooks.getDisplays();
+      session.writer.enqueue(MessageType.SwitchSidesAccept, {
+        accepted: true,
+        capabilities: session.summary.capabilities,
+        displays: session.summary.displays,
+      });
+      session.writer.enqueue(MessageType.DisplayList, { displays: session.summary.displays });
+    } else {
+      session.writer.enqueue(MessageType.SwitchSidesAccept, { accepted: true });
+    }
+
+    this.emit('session-updated', { ...session.summary });
+    this.emit('capture-demand-changed', this.getHostCaptureDemand());
+    return true;
   }
 
   updateSessionCapabilities(sessionId: string, capabilities: CapabilityFlags): void {
     const s = this.sessions.get(sessionId);
     if (!s) return;
     s.summary.capabilities = { ...capabilities };
-    s.socket.write(encodeFrame(MessageType.CapabilitiesUpdate, { capabilities }));
+    s.writer.enqueue(MessageType.CapabilitiesUpdate, { capabilities });
     this.emit('session-updated', { ...s.summary });
     this.emit('capture-demand-changed', this.getHostCaptureDemand());
   }
@@ -1365,7 +2085,7 @@ export class SessionManager extends EventEmitter {
       text: text.trim(),
       timestamp: new Date().toISOString(),
     };
-    s.socket.write(encodeFrame(MessageType.ChatMessage, message));
+    s.writer.enqueue(MessageType.ChatMessage, message);
     this.emit('chat-message', { sessionId, message });
     return message;
   }
@@ -1373,113 +2093,110 @@ export class SessionManager extends EventEmitter {
   sendWhiteboardStroke(sessionId: string, stroke: WhiteboardStroke): void {
     const s = this.sessions.get(sessionId);
     if (!s || !s.summary.capabilities.useWhiteboard) return;
-    s.socket.write(encodeFrame(MessageType.WhiteboardStroke, stroke));
+    s.writer.enqueue(MessageType.WhiteboardStroke, stroke);
   }
 
   clearWhiteboard(sessionId: string): void {
     const s = this.sessions.get(sessionId);
     if (!s) return;
-    s.socket.write(encodeFrame(MessageType.WhiteboardClear, {}));
+    s.writer.enqueue(MessageType.WhiteboardClear, {});
   }
 
   undoWhiteboard(sessionId: string): void {
     const s = this.sessions.get(sessionId);
     if (!s) return;
-    s.socket.write(encodeFrame(MessageType.WhiteboardUndo, {}));
+    s.writer.enqueue(MessageType.WhiteboardUndo, {});
   }
 
   requestSysInfo(sessionId: string): void {
     const s = this.sessions.get(sessionId);
     if (!s || !s.summary.capabilities.querySysInfo) return;
-    s.socket.write(encodeFrame(MessageType.SysInfoRequest, {}));
+    s.writer.enqueue(MessageType.SysInfoRequest, {});
   }
 
   sendPowerAction(sessionId: string, action: 'restart' | 'restart-safemode'): void {
     const s = this.sessions.get(sessionId);
     if (!s || !s.summary.capabilities.triggerRestart) return;
-    s.socket.write(encodeFrame(MessageType.PowerAction, { action }));
+    s.writer.enqueue(MessageType.PowerAction, { action });
   }
 
   requestRemoteElevation(sessionId: string): void {
     const s = this.sessions.get(sessionId);
     if (!s) return;
-    s.socket.write(encodeFrame(MessageType.ElevationRequest, {}));
+    s.writer.enqueue(MessageType.ElevationRequest, {});
   }
 
   relayWakeOnLan(sessionId: string, macAddress: string, broadcastAddress = '255.255.255.255'): void {
     const s = this.sessions.get(sessionId);
     if (!s) return;
-    s.socket.write(encodeFrame(MessageType.WolRelayRequest, { macAddress, broadcastAddress }));
+    s.writer.enqueue(MessageType.WolRelayRequest, { macAddress, broadcastAddress });
   }
 
   sendRemotePrintPdf(sessionId: string, filePath: string): void {
     const s = this.sessions.get(sessionId);
     if (!s || !s.summary.capabilities.useRemotePrint) return;
     const pdfBytes = fs.readFileSync(filePath);
-    s.socket.write(
-      encodeFrame(MessageType.RemotePrintJob, { fileName: path.basename(filePath) }, pdfBytes)
-    );
+    s.writer.enqueue(MessageType.RemotePrintJob, { fileName: path.basename(filePath) }, pdfBytes);
   }
 
-  // --- Headless Remote Terminal ---
+  // --- Headless Real PTY Remote Terminal ---
 
-  startRemoteTerminal(sessionId: string, terminalId = 'default'): void {
+  startRemoteTerminal(sessionId: string, terminalId = 'default', cols = 100, rows = 30): void {
     const s = this.sessions.get(sessionId);
     if (!s) return;
-    s.socket.write(encodeFrame(MessageType.TerminalStart, { terminalId }));
+    s.writer.enqueue(MessageType.TerminalStart, { terminalId, cols, rows });
   }
 
   sendRemoteTerminalInput(sessionId: string, data: string, terminalId = 'default'): void {
     const s = this.sessions.get(sessionId);
     if (!s) return;
-    s.socket.write(encodeFrame(MessageType.TerminalInput, { terminalId, data }));
+    s.writer.enqueue(MessageType.TerminalInput, { terminalId, data });
+  }
+
+  resizeRemoteTerminal(sessionId: string, cols: number, rows: number, terminalId = 'default'): void {
+    const s = this.sessions.get(sessionId);
+    if (!s) return;
+    s.writer.enqueue(MessageType.TerminalResize, { terminalId, cols, rows });
   }
 
   stopRemoteTerminal(sessionId: string, terminalId = 'default'): void {
     const s = this.sessions.get(sessionId);
     if (!s) return;
-    s.socket.write(encodeFrame(MessageType.TerminalStop, { terminalId }));
+    s.writer.enqueue(MessageType.TerminalStop, { terminalId });
   }
 
-  private startHostTerminal(session: ActiveSessionInternal, terminalId: string): void {
+  private startHostTerminal(session: ActiveSessionInternal, terminalId: string, cols = 100, rows = 30): void {
     const existing = session.terminals.get(terminalId);
     if (existing) existing.kill();
 
-    const shell =
-      process.platform === 'win32'
-        ? 'powershell.exe'
-        : process.env.SHELL || '/bin/zsh';
-    const args = process.platform === 'win32' ? ['-NoLogo', '-NoProfile'] : ['-i'];
+    const pty = spawnHostPty(cols, rows);
+    session.terminals.set(terminalId, pty);
 
-    const proc = spawn(shell, args, {
-      cwd: os.homedir(),
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    session.terminals.set(terminalId, proc);
-
-    const emitOut = (buf: Buffer) => {
+    pty.on('data', (data: string) => {
       if (!session.socket.destroyed) {
-        session.socket.write(
-          encodeFrame(MessageType.TerminalOutput, { terminalId, data: buf.toString('utf8') })
-        );
+        session.writer.enqueue(MessageType.TerminalOutput, { terminalId, data });
       }
-    };
-    proc.stdout.on('data', emitOut);
-    proc.stderr.on('data', emitOut);
-    proc.on('exit', (code) => {
-      session.terminals.delete(terminalId);
-      emitOut(Buffer.from(`\r\n[Terminal exited with code ${code ?? 0}]\r\n`, 'utf8'));
+    });
+    pty.on('exit', (code: number) => {
+      if (session.terminals.get(terminalId) === pty) {
+        session.terminals.delete(terminalId);
+      }
+      if (!session.socket.destroyed) {
+        session.writer.enqueue(MessageType.TerminalOutput, {
+          terminalId,
+          data: `\r\n[Terminal exited with code ${code ?? 0}]\r\n`,
+        });
+      }
     });
   }
 
-  // --- File Transfer Engine ---
+  // --- File Transfer Engine (Root Jail + Recursive Folders + Resumable Offset) ---
 
   requestRemoteFileList(sessionId: string, dirPath: string): string {
     const s = this.sessions.get(sessionId);
     if (!s) throw new Error('Session not found');
     const requestId = crypto.randomUUID();
-    s.socket.write(encodeFrame(MessageType.FileListRequest, { requestId, dirPath }));
+    s.writer.enqueue(MessageType.FileListRequest, { requestId, dirPath });
     return requestId;
   }
 
@@ -1487,7 +2204,7 @@ export class SessionManager extends EventEmitter {
     const s = this.sessions.get(sessionId);
     if (!s) throw new Error('Session not found');
     const requestId = crypto.randomUUID();
-    s.socket.write(encodeFrame(MessageType.FileMkdirRequest, { requestId, dirPath }));
+    s.writer.enqueue(MessageType.FileMkdirRequest, { requestId, dirPath });
     return requestId;
   }
 
@@ -1495,7 +2212,7 @@ export class SessionManager extends EventEmitter {
     const s = this.sessions.get(sessionId);
     if (!s) throw new Error('Session not found');
     const requestId = crypto.randomUUID();
-    s.socket.write(encodeFrame(MessageType.FileRenameRequest, { requestId, oldPath, newPath }));
+    s.writer.enqueue(MessageType.FileRenameRequest, { requestId, oldPath, newPath });
     return requestId;
   }
 
@@ -1503,44 +2220,278 @@ export class SessionManager extends EventEmitter {
     const s = this.sessions.get(sessionId);
     if (!s) throw new Error('Session not found');
     const requestId = crypto.randomUUID();
-    s.socket.write(encodeFrame(MessageType.FileDeleteRequest, { requestId, targetPath }));
+    s.writer.enqueue(MessageType.FileDeleteRequest, { requestId, targetPath });
     return requestId;
+  }
+
+  cancelFileTransfer(sessionId: string, transferId: string): void {
+    const s = this.sessions.get(sessionId);
+    if (!s) return;
+    const out = s.activeOutgoingTransfers.get(transferId);
+    if (out) {
+      out.cancel();
+      s.activeOutgoingTransfers.delete(transferId);
+    }
+    const dl = s.pendingFileDownloads.get(transferId);
+    if (dl) {
+      if (dl.fd !== null) {
+        try {
+          fs.closeSync(dl.fd);
+        } catch {
+          // ignore
+        }
+      }
+      s.pendingFileDownloads.delete(transferId);
+    }
+    s.writer.enqueue(MessageType.FileTransferCancel, { transferId, reason: 'Cancelled by user' });
+  }
+
+  private queryRemoteUploadResumeOffset(session: ActiveSessionInternal, targetPath: string): Promise<number> {
+    return new Promise<number>((resolve) => {
+      const requestId = crypto.randomUUID();
+      const timer = setTimeout(() => {
+        session.pendingResumeQueries.delete(requestId);
+        resolve(0);
+      }, 3000);
+      session.pendingResumeQueries.set(requestId, (offset) => {
+        clearTimeout(timer);
+        resolve(offset);
+      });
+      session.writer.enqueue(MessageType.FileResumeQuery, { requestId, targetPath });
+    });
+  }
+
+  private requestRemoteFileTree(session: ActiveSessionInternal, dirPath: string): Promise<FileTreeEntry[]> {
+    return new Promise<FileTreeEntry[]>((resolve, reject) => {
+      const requestId = crypto.randomUUID();
+      const timer = setTimeout(() => {
+        session.pendingTreeRequests.delete(requestId);
+        reject(new Error('Timed out listing remote folder tree'));
+      }, 15_000);
+      session.pendingTreeRequests.set(requestId, (entries, err) => {
+        clearTimeout(timer);
+        if (err) reject(new Error(err));
+        else resolve(entries);
+      });
+      session.writer.enqueue(MessageType.FileTreeRequest, { requestId, dirPath });
+    });
   }
 
   uploadFileToRemote(sessionId: string, localPath: string, remoteTargetDir: string): string {
     const s = this.sessions.get(sessionId);
     if (!s || !s.summary.capabilities.useFileManager) throw new Error('File Manager not permitted');
-    const transferId = crypto.randomUUID();
+    const stat = fs.statSync(localPath);
     const sep = s.summary.peerOs === 'win32' ? '\\' : '/';
     const cleanDir = remoteTargetDir.replace(/[\\/]+$/, '');
+
+    if (stat.isDirectory()) {
+      const batchId = crypto.randomUUID();
+      void this.uploadFolderRecursive(s, localPath, `${cleanDir}${sep}${path.basename(localPath)}`, sep);
+      return batchId;
+    }
+
+    const transferId = crypto.randomUUID();
     const targetPath = `${cleanDir}${sep}${path.basename(localPath)}`;
-    this.streamLocalFileToPeer(s, transferId, localPath, targetPath, 'upload');
+    if (stat.size > 256 * 1024) {
+      void this.queryRemoteUploadResumeOffset(s, targetPath).then((resumeOffset) => {
+        const validOffset = resumeOffset > 0 && resumeOffset < stat.size ? resumeOffset : 0;
+        this.streamLocalFileToPeer(s, transferId, localPath, targetPath, 'upload', validOffset);
+      });
+    } else {
+      this.streamLocalFileToPeer(s, transferId, localPath, targetPath, 'upload', 0);
+    }
     return transferId;
   }
 
-  downloadFileFromRemote(sessionId: string, remoteFilePath: string, localTargetDir: string): string {
+  private async uploadFolderRecursive(
+    session: ActiveSessionInternal,
+    localDir: string,
+    remoteRootDir: string,
+    remoteSep: string
+  ): Promise<void> {
+    session.writer.enqueue(MessageType.FileMkdirRequest, {
+      requestId: crypto.randomUUID(),
+      dirPath: remoteRootDir,
+    });
+
+    const walk = async (curLocal: string, curRemote: string) => {
+      let dirents: fs.Dirent[];
+      try {
+        dirents = fs.readdirSync(curLocal, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const d of dirents) {
+        if (session.socket.destroyed) return;
+        const localChild = path.join(curLocal, d.name);
+        const remoteChild = `${curRemote}${remoteSep}${d.name}`;
+        if (d.isDirectory()) {
+          session.writer.enqueue(MessageType.FileMkdirRequest, {
+            requestId: crypto.randomUUID(),
+            dirPath: remoteChild,
+          });
+          await walk(localChild, remoteChild);
+        } else if (d.isFile()) {
+          const transferId = crypto.randomUUID();
+          const st = fs.statSync(localChild);
+          const resumeOffset = st.size > 256 * 1024 ? await this.queryRemoteUploadResumeOffset(session, remoteChild) : 0;
+          const validOffset = resumeOffset > 0 && resumeOffset < st.size ? resumeOffset : 0;
+          await new Promise<void>((resolve) => {
+            this.streamLocalFileToPeer(session, transferId, localChild, remoteChild, 'upload', validOffset, resolve);
+          });
+        }
+      }
+    };
+
+    await walk(localDir, remoteRootDir);
+  }
+
+  downloadFileFromRemote(
+    sessionId: string,
+    remoteFilePath: string,
+    localTargetDir: string,
+    isDirectory = false
+  ): string {
     const s = this.sessions.get(sessionId);
     if (!s || !s.summary.capabilities.useFileManager) throw new Error('File Manager not permitted');
+
+    if (isDirectory) {
+      const batchId = crypto.randomUUID();
+      void this.downloadFolderRecursive(s, remoteFilePath, localTargetDir);
+      return batchId;
+    }
+
     const transferId = crypto.randomUUID();
-    const base = remoteFilePath.split(/[\\/]/).pop() || 'download.bin';
+    const base = path.basename(remoteFilePath.split(/[\\/]/).pop() || 'download.bin') || 'download.bin';
     const localTargetPath = path.join(localTargetDir, base);
-    s.socket.write(
-      encodeFrame(MessageType.FileDownloadRequest, {
-        transferId,
-        remotePath: remoteFilePath,
-        targetPath: localTargetPath,
-      })
-    );
+    const partPath = `${localTargetPath}.odpart`;
+
+    let resumeOffset = 0;
+    try {
+      const st = fs.statSync(partPath);
+      if (st.isFile() && st.size > 0) {
+        resumeOffset = st.size;
+      }
+    } catch {
+      resumeOffset = 0;
+    }
+
+    // Bind transferId -> localTargetPath locally; never trust targetPath echoed back by the remote peer!
+    s.pendingFileDownloads.set(transferId, {
+      localPath: localTargetPath,
+      partPath,
+      fd: null,
+      received: resumeOffset,
+      total: 0,
+      resumeOffset,
+    });
+    s.writer.enqueue(MessageType.FileDownloadRequest, {
+      transferId,
+      remotePath: remoteFilePath,
+      offset: resumeOffset,
+    });
     return transferId;
+  }
+
+  private async downloadFolderRecursive(
+    session: ActiveSessionInternal,
+    remoteDirPath: string,
+    localTargetDir: string
+  ): Promise<void> {
+    const folderName = path.basename(remoteDirPath.split(/[\\/]/).pop() || 'folder') || 'folder';
+    const localBaseDir = path.join(localTargetDir, folderName);
+    fs.mkdirSync(localBaseDir, { recursive: true });
+
+    try {
+      const entries = await this.requestRemoteFileTree(session, remoteDirPath);
+      for (const entry of entries) {
+        if (session.socket.destroyed) return;
+        const safeRel = entry.relativePath
+          .split(/[\\/]/)
+          .filter((seg) => seg && seg !== '.' && seg !== '..')
+          .join(path.sep);
+        if (!safeRel) continue;
+        const destPath = path.join(localBaseDir, safeRel);
+        if (entry.isDirectory) {
+          fs.mkdirSync(destPath, { recursive: true });
+        } else {
+          fs.mkdirSync(path.dirname(destPath), { recursive: true });
+          const transferId = crypto.randomUUID();
+          const partPath = `${destPath}.odpart`;
+          let resumeOffset = 0;
+          try {
+            const st = fs.statSync(partPath);
+            if (st.isFile() && st.size > 0) resumeOffset = st.size;
+          } catch {
+            resumeOffset = 0;
+          }
+          session.pendingFileDownloads.set(transferId, {
+            localPath: destPath,
+            partPath,
+            fd: null,
+            received: resumeOffset,
+            total: entry.size,
+            resumeOffset,
+          });
+          await new Promise<void>((resolve) => {
+            const onProg = (p: { transferId: string; done: boolean }) => {
+              if (p.transferId === transferId && p.done) {
+                cleanup();
+                resolve();
+              }
+            };
+            const onErr = (p: { requestId: string; ok: boolean }) => {
+              if (p.requestId === transferId && !p.ok) {
+                cleanup();
+                resolve();
+              }
+            };
+            const cleanup = () => {
+              this.off('file-transfer-progress', onProg);
+              this.off('file-op-result', onErr);
+            };
+            this.on('file-transfer-progress', onProg);
+            this.on('file-op-result', onErr);
+            session.writer.enqueue(MessageType.FileDownloadRequest, {
+              transferId,
+              remotePath: entry.fullPath,
+              offset: resumeOffset,
+            });
+          });
+        }
+      }
+    } catch (err) {
+      this.emit('file-op-result', {
+        sessionId: session.summary.sessionId,
+        requestId: crypto.randomUUID(),
+        ok: false,
+        error: (err as Error).message,
+      });
+    }
   }
 
   private handleFileListRequest(session: ActiveSessionInternal, requestId: string, dirPath: string): void {
-    const resolved = dirPath || os.homedir();
+    const allowedDirs = this.getActiveAllowedDirs(session);
+    const resolved = dirPath || (allowedDirs.length > 0 ? allowedDirs[0] : os.homedir());
+
+    if (!this.isHostPathPermitted(session, resolved)) {
+      session.writer.enqueue(MessageType.FileListResponse, {
+        requestId,
+        dirPath: allowedDirs[0] || resolved,
+        entries: [],
+        error: 'Access denied: directory is outside configured File Manager allowed folders',
+      });
+      return;
+    }
+
     try {
       const dirents = fs.readdirSync(resolved, { withFileTypes: true });
       const entries: FileEntry[] = [];
       for (const d of dirents) {
         const fullPath = path.join(resolved, d.name);
+        if (allowedDirs.length > 0 && !this.isHostPathPermitted(session, fullPath)) {
+          continue;
+        }
         try {
           const stat = fs.statSync(fullPath);
           entries.push({
@@ -1555,18 +2506,66 @@ export class SessionManager extends EventEmitter {
         }
       }
       entries.sort((a, b) => Number(b.isDirectory) - Number(a.isDirectory) || a.name.localeCompare(b.name));
-      session.socket.write(
-        encodeFrame(MessageType.FileListResponse, { requestId, dirPath: resolved, entries })
-      );
+      session.writer.enqueue(MessageType.FileListResponse, { requestId, dirPath: resolved, entries });
     } catch (err) {
-      session.socket.write(
-        encodeFrame(MessageType.FileListResponse, {
-          requestId,
-          dirPath: resolved,
-          entries: [],
-          error: (err as Error).message,
-        })
-      );
+      session.writer.enqueue(MessageType.FileListResponse, {
+        requestId,
+        dirPath: resolved,
+        entries: [],
+        error: (err as Error).message,
+      });
+    }
+  }
+
+  private handleFileTreeRequest(session: ActiveSessionInternal, requestId: string, dirPath: string): void {
+    if (!dirPath || !this.isHostPathPermitted(session, dirPath)) {
+      session.writer.enqueue(MessageType.FileTreeResponse, {
+        requestId,
+        entries: [],
+        error: 'Access denied: folder is outside configured File Manager allowed folders',
+      });
+      return;
+    }
+
+    const entries: FileTreeEntry[] = [];
+    const maxEntries = 5000;
+
+    const walk = (curDir: string, relPrefix: string) => {
+      if (entries.length >= maxEntries) return;
+      let dirents: fs.Dirent[];
+      try {
+        dirents = fs.readdirSync(curDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const d of dirents) {
+        if (entries.length >= maxEntries) break;
+        const fullPath = path.join(curDir, d.name);
+        if (!this.isHostPathPermitted(session, fullPath)) continue;
+        const relativePath = relPrefix ? `${relPrefix}/${d.name}` : d.name;
+        if (d.isDirectory()) {
+          entries.push({ relativePath, fullPath, isDirectory: true, size: 0 });
+          walk(fullPath, relativePath);
+        } else if (d.isFile()) {
+          try {
+            const st = fs.statSync(fullPath);
+            entries.push({ relativePath, fullPath, isDirectory: false, size: st.size });
+          } catch {
+            // skip unreadable
+          }
+        }
+      }
+    };
+
+    try {
+      walk(dirPath, '');
+      session.writer.enqueue(MessageType.FileTreeResponse, { requestId, entries });
+    } catch (err) {
+      session.writer.enqueue(MessageType.FileTreeResponse, {
+        requestId,
+        entries: [],
+        error: (err as Error).message,
+      });
     }
   }
 
@@ -1575,40 +2574,115 @@ export class SessionManager extends EventEmitter {
     transferId: string,
     localPath: string,
     targetPath: string,
-    direction: 'upload' | 'download'
+    direction: 'upload' | 'download',
+    startOffset = 0,
+    onFinished?: () => void
   ): void {
-    const stat = fs.statSync(localPath);
-    const total = stat.size;
+    let total = 0;
+    let fd: number | null = null;
+    try {
+      const stat = fs.statSync(localPath);
+      if (!stat.isFile()) {
+        throw new Error('Target path is not a regular file');
+      }
+      total = stat.size;
+      fd = fs.openSync(localPath, 'r');
+    } catch (err) {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+      const message = (err as Error).message;
+      if (!session.socket.destroyed) {
+        session.writer.enqueue(MessageType.FileTransferCancel, { transferId, reason: message });
+        session.writer.enqueue(MessageType.FileOpResult, { requestId: transferId, ok: false, error: message });
+      }
+      this.emit('file-op-result', {
+        sessionId: session.summary.sessionId,
+        requestId: transferId,
+        ok: false,
+        error: message,
+      });
+      onFinished?.();
+      return;
+    }
+
     const chunkSize = 64 * 1024;
-    const fd = fs.openSync(localPath, 'r');
     const buf = Buffer.allocUnsafe(chunkSize);
-    let offset = 0;
+    let offset = Math.max(0, Math.min(startOffset, total));
+    let cancelled = false;
+    let cancelDrainWait: (() => void) | null = null;
+
+    const cleanup = () => {
+      session.activeOutgoingTransfers.delete(transferId);
+      if (cancelDrainWait) {
+        cancelDrainWait();
+        cancelDrainWait = null;
+      }
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+        fd = null;
+      }
+      onFinished?.();
+    };
+
+    session.activeOutgoingTransfers.set(transferId, {
+      cancel: () => {
+        cancelled = true;
+        cleanup();
+      },
+    });
 
     const sendNext = () => {
-      if (session.socket.destroyed) {
-        fs.closeSync(fd);
+      if (cancelled || fd === null || session.socket.destroyed) {
+        cleanup();
         return;
       }
-      const bytesRead = fs.readSync(fd, buf, 0, chunkSize, offset);
+
+      let bytesRead = 0;
+      try {
+        bytesRead = offset < total ? fs.readSync(fd, buf, 0, chunkSize, offset) : 0;
+      } catch (err) {
+        const message = (err as Error).message;
+        cleanup();
+        if (!session.socket.destroyed) {
+          session.writer.enqueue(MessageType.FileTransferCancel, { transferId, reason: message });
+          session.writer.enqueue(MessageType.FileOpResult, { requestId: transferId, ok: false, error: message });
+        }
+        this.emit('file-op-result', {
+          sessionId: session.summary.sessionId,
+          requestId: transferId,
+          ok: false,
+          error: message,
+        });
+        return;
+      }
+
+      const chunkOffset = offset;
       offset += bytesRead;
-      const done = offset >= total;
+      const done = offset >= total || bytesRead === 0;
       const payload = bytesRead === chunkSize ? Buffer.from(buf) : Buffer.from(buf.subarray(0, bytesRead));
 
-      session.socket.write(
-        encodeFrame(
-          MessageType.FileChunk,
-          {
-            transferId,
-            targetPath,
-            fileName: path.basename(localPath),
-            direction,
-            offset: offset - bytesRead,
-            total,
-            done,
-          },
-          payload
-        )
-      );
+      const frameMeta: Record<string, unknown> = {
+        transferId,
+        fileName: path.basename(localPath),
+        direction,
+        offset: chunkOffset,
+        total,
+        done,
+      };
+      if (direction === 'upload') {
+        frameMeta.targetPath = targetPath;
+      }
+
+      const canContinue = session.writer.enqueue(MessageType.FileChunk, frameMeta, payload);
 
       this.emit('file-transfer-progress', {
         sessionId: session.summary.sessionId,
@@ -1621,7 +2695,12 @@ export class SessionManager extends EventEmitter {
       });
 
       if (done) {
-        fs.closeSync(fd);
+        cleanup();
+      } else if (!canContinue) {
+        cancelDrainWait = session.writer.onceBulkDrain(() => {
+          cancelDrainWait = null;
+          if (!cancelled) sendNext();
+        });
       } else {
         setImmediate(sendNext);
       }
@@ -1631,24 +2710,157 @@ export class SessionManager extends EventEmitter {
   }
 
   private handleIncomingFileChunk(session: ActiveSessionInternal, frame: DecodedFrame): void {
-    const transferId = String(frame.meta.transferId);
-    const targetPath = String(frame.meta.targetPath);
-    const fileName = String(frame.meta.fileName || path.basename(targetPath));
+    const transferId = String(frame.meta.transferId || '');
     const total = Number(frame.meta.total) || 0;
+    const chunkOffset = Math.max(0, Number(frame.meta.offset) || 0);
     const done = Boolean(frame.meta.done);
     const direction = frame.meta.direction === 'download' ? 'download' : 'upload';
+    if (!transferId) return;
 
-    let entry = session.pendingFileUploads.get(transferId);
-    if (!entry) {
-      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-      const fd = fs.openSync(targetPath, 'w');
-      entry = { targetPath, fd, received: 0, total };
-      session.pendingFileUploads.set(transferId, entry);
+    if (direction === 'download') {
+      // Only accept download chunks for transfers explicitly initiated by THIS peer,
+      // and ALWAYS write to our locally recorded partPath/localPath (never frame.meta.targetPath).
+      const entry = session.pendingFileDownloads.get(transferId);
+      if (!entry) {
+        return;
+      }
+      entry.total = total;
+      const fileName = path.basename(entry.localPath);
+
+      try {
+        if (entry.fd === null) {
+          fs.mkdirSync(path.dirname(entry.partPath), { recursive: true });
+          const resuming = entry.resumeOffset > 0 && chunkOffset === entry.resumeOffset && fs.existsSync(entry.partPath);
+          entry.fd = fs.openSync(entry.partPath, resuming ? 'r+' : 'w');
+          entry.received = resuming ? entry.resumeOffset : 0;
+        }
+        if (frame.binary.length > 0) {
+          fs.writeSync(entry.fd, frame.binary, 0, frame.binary.length, chunkOffset);
+          entry.received = Math.max(entry.received, chunkOffset + frame.binary.length);
+        }
+      } catch (err) {
+        if (entry.fd !== null) {
+          try {
+            fs.closeSync(entry.fd);
+          } catch {
+            // ignore
+          }
+        }
+        session.pendingFileDownloads.delete(transferId);
+        if (!session.socket.destroyed) {
+          session.writer.enqueue(MessageType.FileTransferCancel, { transferId });
+        }
+        this.emit('file-op-result', {
+          sessionId: session.summary.sessionId,
+          requestId: transferId,
+          ok: false,
+          error: (err as Error).message,
+        });
+        return;
+      }
+
+      if (done) {
+        if (entry.fd !== null) {
+          try {
+            fs.closeSync(entry.fd);
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          if (fs.existsSync(entry.partPath)) {
+            fs.renameSync(entry.partPath, entry.localPath);
+          }
+        } catch {
+          // ignore rename error
+        }
+        session.pendingFileDownloads.delete(transferId);
+      }
+
+      this.emit('file-transfer-progress', {
+        sessionId: session.summary.sessionId,
+        transferId,
+        fileName,
+        direction,
+        transferred: entry.received,
+        total,
+        done,
+      });
+      return;
     }
 
-    if (frame.binary.length > 0) {
-      fs.writeSync(entry.fd, frame.binary);
-      entry.received += frame.binary.length;
+    // direction === 'upload': ONLY the active host may receive uploaded files from the controller
+    if (session.summary.role !== 'host') {
+      return;
+    }
+
+    const targetPath = typeof frame.meta.targetPath === 'string' ? frame.meta.targetPath.trim() : '';
+    if (!targetPath) return;
+
+    if (!this.isHostPathPermitted(session, targetPath)) {
+      if (!session.socket.destroyed) {
+        session.writer.enqueue(MessageType.FileTransferCancel, {
+          transferId,
+          reason: 'Access denied: upload path is outside configured File Manager allowed folders',
+        });
+        session.writer.enqueue(MessageType.FileOpResult, {
+          requestId: transferId,
+          ok: false,
+          error: 'Access denied: upload path is outside configured File Manager allowed folders',
+        });
+      }
+      return;
+    }
+
+    const fileName = String(frame.meta.fileName || path.basename(targetPath));
+    let entry = session.pendingFileUploads.get(transferId);
+    try {
+      if (!entry) {
+        const partPath = `${targetPath}.odpart`;
+        fs.mkdirSync(path.dirname(partPath), { recursive: true });
+        const resuming = chunkOffset > 0 && fs.existsSync(partPath);
+        const fd = fs.openSync(partPath, resuming ? 'r+' : 'w');
+        entry = { targetPath, partPath, fd, received: resuming ? chunkOffset : 0, total };
+        session.pendingFileUploads.set(transferId, entry);
+      }
+      if (frame.binary.length > 0) {
+        fs.writeSync(entry.fd, frame.binary, 0, frame.binary.length, chunkOffset);
+        entry.received = Math.max(entry.received, chunkOffset + frame.binary.length);
+      }
+    } catch (err) {
+      if (entry) {
+        try {
+          fs.closeSync(entry.fd);
+        } catch {
+          // ignore
+        }
+        session.pendingFileUploads.delete(transferId);
+      }
+      if (!session.socket.destroyed) {
+        session.writer.enqueue(MessageType.FileTransferCancel, { transferId });
+        session.writer.enqueue(MessageType.FileOpResult, {
+          requestId: transferId,
+          ok: false,
+          error: (err as Error).message,
+        });
+      }
+      return;
+    }
+
+    if (done) {
+      try {
+        fs.closeSync(entry.fd);
+      } catch {
+        // ignore
+      }
+      try {
+        if (fs.existsSync(entry.partPath)) {
+          fs.renameSync(entry.partPath, entry.targetPath);
+        }
+      } catch {
+        // ignore
+      }
+      session.pendingFileUploads.delete(transferId);
     }
 
     this.emit('file-transfer-progress', {
@@ -1660,11 +2872,6 @@ export class SessionManager extends EventEmitter {
       total,
       done,
     });
-
-    if (done) {
-      fs.closeSync(entry.fd);
-      session.pendingFileUploads.delete(transferId);
-    }
   }
 
   // --- TCP Tunneling ---
@@ -1762,6 +2969,15 @@ export class SessionManager extends EventEmitter {
     if (!s) return;
     this.sessions.delete(sessionId);
 
+    if (s.pingTimer) {
+      clearInterval(s.pingTimer);
+      s.pingTimer = null;
+    }
+    if (s.udpChannel) {
+      s.udpChannel.close();
+      s.udpChannel = null;
+    }
+    s.writer.close();
     s.tunnels.closeAll();
     if (s.recorder) {
       s.recorder.stop();
@@ -1775,6 +2991,32 @@ export class SessionManager extends EventEmitter {
       }
     }
     s.pendingFileUploads.clear();
+    for (const dl of s.pendingFileDownloads.values()) {
+      if (dl.fd !== null) {
+        try {
+          fs.closeSync(dl.fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    s.pendingFileDownloads.clear();
+    for (const cb of s.pendingResumeQueries.values()) cb(0);
+    s.pendingResumeQueries.clear();
+    for (const cb of s.pendingTreeRequests.values()) cb([], 'Session ended');
+    s.pendingTreeRequests.clear();
+    for (const out of s.activeOutgoingTransfers.values()) {
+      out.cancel();
+    }
+    s.activeOutgoingTransfers.clear();
+    this.pendingOutgoingSwitchSides.delete(sessionId);
+    for (const [reqId, pending] of this.pendingSwitchSides.entries()) {
+      if (pending.request.sessionId === sessionId) {
+        clearTimeout(pending.timer);
+        this.pendingSwitchSides.delete(reqId);
+        this.emit('switch-sides-expired', reqId);
+      }
+    }
     for (const proc of s.terminals.values()) {
       try {
         proc.kill();
@@ -1796,12 +3038,15 @@ export class SessionManager extends EventEmitter {
       comment: reason,
     });
 
-    // Fail-safe host restoration: restore input lock, privacy curtain, session border, and optional OS lock
+    // Fail-safe host restoration: restore input lock, privacy curtain, session border, display resolution, and optional OS lock
     const remainingHosts = Array.from(this.sessions.values()).filter((x) => x.summary.role === 'host');
     if (s.summary.role === 'host' && remainingHosts.length === 0) {
       this.osBridge.setInputLock(false);
       this.hooks.setPrivacyCurtain(false);
       this.hooks.setSessionBorder(false);
+      if (s.displayModeAdapted) {
+        void this.osBridge.restoreDisplayResolution();
+      }
       if (this.store.getSettings().lockOnDisconnect) {
         this.osBridge.lockWorkstation();
       }
@@ -1823,13 +3068,28 @@ export class SessionManager extends EventEmitter {
     this.lastClipboard = this.hooks.getClipboardText();
     this.clipboardTimer = setInterval(() => {
       if (this.sessions.size === 0) return;
-      const current = this.hooks.getClipboardText();
-      if (current && current !== this.lastClipboard) {
-        this.lastClipboard = current;
-        const frame = encodeFrame(MessageType.ClipboardText, { text: current });
+
+      const currentText = this.hooks.getClipboardText();
+      if (currentText && currentText !== this.lastClipboard) {
+        this.lastClipboard = currentText;
         for (const s of this.sessions.values()) {
           if (s.summary.capabilities.accessClipboard && !s.socket.destroyed) {
-            s.socket.write(frame);
+            s.writer.enqueue(MessageType.ClipboardText, { text: currentText });
+          }
+        }
+      }
+
+      if (this.hooks.getClipboardImagePng) {
+        const imgPng = this.hooks.getClipboardImagePng();
+        if (imgPng && imgPng.length > 0 && imgPng.length <= MAX_CLIPBOARD_IMAGE_BYTES) {
+          const hash = crypto.createHash('sha256').update(imgPng).digest('hex');
+          if (hash !== this.lastClipboardImageHash) {
+            this.lastClipboardImageHash = hash;
+            for (const s of this.sessions.values()) {
+              if (s.summary.capabilities.accessClipboard && !s.socket.destroyed) {
+                s.writer.enqueue(MessageType.ClipboardImage, { mime: 'image/png', size: imgPng.length }, imgPng);
+              }
+            }
           }
         }
       }

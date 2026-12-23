@@ -8,7 +8,7 @@ Type=simple
 WorkingDirectory=/opt/opendesk
 Environment=OPENDESK_RELAY_HOST=0.0.0.0
 Environment=OPENDESK_RELAY_PORT=47691
-# Set OPENDESK_RELAY_SECRET in /etc/opendesk-relay.env (chmod 600)
+# Set OPENDESK_RELAY_SECRET, OPENDESK_RELAY_TLS_CERT, OPENDESK_RELAY_TLS_KEY in /etc/opendesk-relay.env (chmod 600)
 EnvironmentFile=-/etc/opendesk-relay.env
 ExecStart=/usr/bin/node /opt/opendesk/dist/relay/server.js
 Restart=always

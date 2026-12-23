@@ -4,6 +4,8 @@ export type SessionMode = 'desktop' | 'file-transfer' | 'terminal';
 
 export type QualityPreset = 'best' | 'balanced' | 'fast';
 
+export type CodecMode = 'auto' | 'h264' | 'vp9' | 'webp';
+
 export type ScalingMode = 'original' | 'shrink' | 'stretch';
 
 export type KeyboardMode = 'translate' | 'scancode';
@@ -52,6 +54,7 @@ export interface PermissionProfile {
   passwordHash?: string; // scrypt$salt$hash
   requireTotp: boolean;
   capabilities: CapabilityFlags;
+  fileManagerAllowedDirs?: string[];
 }
 
 export interface AclRule {
@@ -96,6 +99,9 @@ export interface RelayConfig {
   host: string;
   port: number;
   useTls: boolean;
+  rejectUnauthorized?: boolean;
+  pinnedCertSha256?: string;
+  udpHolePunch?: boolean;
   sharedSecret?: string;
   namespace?: string;
 }
@@ -114,8 +120,11 @@ export interface AppSettings {
   lanDiscoveryEnabled: boolean;
   theme: 'system' | 'dark' | 'light';
   qualityPreset: QualityPreset;
+  codecMode: CodecMode;
   scalingMode: ScalingMode;
   keyboardMode: KeyboardMode;
+  swapCmdCtrl?: boolean;
+  autoAdaptResolution?: boolean;
   colorDepth: ColorDepth;
   grayscale: boolean;
   showRemoteCursor: boolean;
@@ -127,6 +136,7 @@ export interface AppSettings {
   remotePrintPolicy: RemotePrintPolicy;
   aclEnabled: boolean;
   requireTrustedKey: boolean;
+  fileManagerAllowedDirs?: string[];
   proxy: ProxyConfig;
   relay: RelayConfig;
   totp: TotpConfig;
@@ -248,6 +258,7 @@ export interface KeyInputEvent {
   shift: boolean;
   meta: boolean;
   sourceOs: PlatformOS;
+  swapCmdCtrl?: boolean;
 }
 
 export type SpecialKeyAction =
@@ -264,6 +275,13 @@ export interface FileEntry {
   isDirectory: boolean;
   size: number;
   modifiedAt: string;
+}
+
+export interface FileTreeEntry {
+  relativePath: string;
+  fullPath: string;
+  isDirectory: boolean;
+  size: number;
 }
 
 export interface WhiteboardStroke {
@@ -308,6 +326,19 @@ export interface IncomingConsentRequest {
   profileId: string;
 }
 
+export interface SwitchSidesConsentRequest {
+  requestId: string;
+  sessionId: string;
+  peerId: string;
+  peerAlias: string;
+  peerOs: PlatformOS;
+  peerAddress: string;
+  peerFingerprint: string;
+  currentRole: 'controller' | 'host';
+  proposedRole: 'controller' | 'host';
+  capabilities: CapabilityFlags;
+}
+
 export interface ActiveSessionSummary {
   sessionId: string;
   direction: 'incoming' | 'outgoing';
@@ -326,6 +357,17 @@ export interface ActiveSessionSummary {
   recording: boolean;
   displays: DisplayInfo[];
   activeDisplayIndex: number;
+  rttMs?: number;
+  transportMode?: 'tcp' | 'udp-p2p';
+  adaptiveBitrateKbps?: number;
+}
+
+export interface SessionStatsUpdate {
+  sessionId: string;
+  rttMs: number;
+  transportMode: 'tcp' | 'udp-p2p';
+  adaptiveBitrateKbps?: number;
+  droppedVideoFrames: number;
 }
 
 export interface RecordingMetadata {
@@ -350,7 +392,9 @@ export interface FrameHeader {
   tileWidth: number;
   tileHeight: number;
   isFullFrame: boolean;
-  format: 'jpeg' | 'webp' | 'png';
+  format: 'jpeg' | 'webp' | 'png' | 'h264' | 'vp9' | 'av1';
+  codec?: string;
+  keyframe?: boolean;
   timestampMs: number;
   seq: number;
 }
@@ -358,8 +402,9 @@ export interface FrameHeader {
 export interface AudioChunkHeader {
   sampleRate: number;
   channels: number;
-  format: 'pcm16' | 'webm-opus';
+  format: 'pcm16' | 'opus' | 'webm-opus';
   timestampMs: number;
+  descriptionBase64?: string;
 }
 
 export interface ConnectRequest {

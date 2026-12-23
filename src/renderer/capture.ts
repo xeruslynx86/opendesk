@@ -1,11 +1,13 @@
-import { FrameHeader, QualityPreset } from '../domain/types';
+import { CodecMode, FrameHeader, QualityPreset } from '../domain/types';
 
 interface CaptureDemand {
   needed: boolean;
   displayIndices: number[];
   qualityPreset: QualityPreset;
+  codecMode?: CodecMode;
   grayscale: boolean;
   audioNeeded: boolean;
+  adaptiveBitrateFactor?: number;
 }
 
 interface CaptureSourceInfo {
@@ -15,36 +17,100 @@ interface CaptureSourceInfo {
   thumbnailDataUrl: string;
 }
 
+interface CaptureSourcesResponse {
+  displays: Array<{ id: string; index: number; width: number; height: number }>;
+  sources: CaptureSourceInfo[];
+}
+
+interface DisplayPipeline {
+  displayIndex: number;
+  sourceId: string | null;
+  videoStream: MediaStream | null;
+  videoEl: HTMLVideoElement | null;
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+  tileCanvas: HTMLCanvasElement;
+  tileCtx: CanvasRenderingContext2D;
+  prevImageData: Uint8ClampedArray | null;
+  prevWidth: number;
+  prevHeight: number;
+  framesSinceKeyframe: number;
+  inFlight: boolean;
+
+  // WebCodecs VideoEncoder state
+  encoder: VideoEncoder | null;
+  encoderConfig: VideoEncoderConfig | null;
+  encoderFormat: 'h264' | 'vp9' | null;
+  encoderCodec: string | null;
+  encoderWidth: number;
+  encoderHeight: number;
+  encoderBitrate: number;
+  encoderFps: number;
+  encoderFailed: boolean;
+  forceNextKeyframe: boolean;
+}
+
 const api = window.opendesk;
 
 let activeDemand: CaptureDemand = {
   needed: false,
   displayIndices: [],
   qualityPreset: 'balanced',
+  codecMode: 'auto',
   grayscale: false,
   audioNeeded: false,
+  adaptiveBitrateFactor: 1,
 };
 
+const pipelines = new Map<number, DisplayPipeline>();
 let captureTimer: number | null = null;
-let videoStream: MediaStream | null = null;
-let videoEl: HTMLVideoElement | null = null;
 let audioStream: MediaStream | null = null;
 let audioCtx: AudioContext | null = null;
-let audioProcessor: ScriptProcessorNode | null = null;
-let currentSourceId: string | null = null;
-let currentDisplayIndex = 0;
+let audioWorkletNode: AudioWorkletNode | null = null;
+let audioWorkletBlobUrl: string | null = null;
+let audioEncoder: AudioEncoder | null = null;
+let audioTimestampUs = 0;
+let adaptiveBitrateFactor = 1;
 let frameSeq = 0;
-let prevImageData: Uint8ClampedArray | null = null;
-let prevWidth = 0;
-let prevHeight = 0;
-let framesSinceKeyframe = 0;
 
-const canvas = document.createElement('canvas');
-const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
-const tileCanvas = document.createElement('canvas');
-const tileCtx = tileCanvas.getContext('2d')!;
+const AUDIO_WORKLET_CODE = `
+class OpenDeskAudioCaptureProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.frameTarget = 960; // 20ms at 48kHz
+    this.bufL = new Float32Array(this.frameTarget);
+    this.bufR = new Float32Array(this.frameTarget);
+    this.offset = 0;
+  }
+  process(inputs) {
+    const input = inputs[0];
+    if (!input || input.length === 0) return true;
+    const chL = input[0];
+    const chR = input.length > 1 ? input[1] : input[0];
+    if (!chL || chL.length === 0) return true;
 
-function presetParams(preset: QualityPreset): { fps: number; jpegQuality: number; maxWidth: number } {
+    let i = 0;
+    while (i < chL.length) {
+      const space = this.frameTarget - this.offset;
+      const copy = Math.min(space, chL.length - i);
+      this.bufL.set(chL.subarray(i, i + copy), this.offset);
+      this.bufR.set(chR.subarray(i, i + copy), this.offset);
+      this.offset += copy;
+      i += copy;
+      if (this.offset >= this.frameTarget) {
+        const outL = new Float32Array(this.bufL);
+        const outR = new Float32Array(this.bufR);
+        this.port.postMessage({ left: outL, right: outR }, [outL.buffer, outR.buffer]);
+        this.offset = 0;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('opendesk-audio-capture', OpenDeskAudioCaptureProcessor);
+`;
+
+function webpPresetParams(preset: QualityPreset): { fps: number; jpegQuality: number; maxWidth: number } {
   switch (preset) {
     case 'best':
       return { fps: 30, jpegQuality: 0.86, maxWidth: 1920 };
@@ -59,26 +125,107 @@ function presetParams(preset: QualityPreset): { fps: number; jpegQuality: number
   }
 }
 
-async function ensureStreamForDisplay(displayIndex: number): Promise<boolean> {
-  const { displays, sources } = (await api.getCaptureSources()) as {
-    displays: Array<{ id: string; index: number; width: number; height: number }>;
-    sources: CaptureSourceInfo[];
+function videoPresetParams(preset: QualityPreset): { fps: number; bitrate: number; maxWidth: number } {
+  switch (preset) {
+    case 'best':
+      return { fps: 60, bitrate: 6_000_000, maxWidth: 1920 };
+    case 'balanced':
+      return { fps: 30, bitrate: 2_500_000, maxWidth: 1600 };
+    case 'fast':
+      return { fps: 30, bitrate: 1_200_000, maxWidth: 1280 };
+    default: {
+      const _exhaustive: never = preset;
+      return _exhaustive;
+    }
+  }
+}
+
+function shouldUseWebCodecs(): boolean {
+  const mode: CodecMode = activeDemand.codecMode ?? 'auto';
+  return mode !== 'webp' && !activeDemand.grayscale && typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined';
+}
+
+function createPipeline(displayIndex: number): DisplayPipeline {
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+  const tileCanvas = document.createElement('canvas');
+  const tileCtx = tileCanvas.getContext('2d')!;
+  return {
+    displayIndex,
+    sourceId: null,
+    videoStream: null,
+    videoEl: null,
+    canvas,
+    ctx,
+    tileCanvas,
+    tileCtx,
+    prevImageData: null,
+    prevWidth: 0,
+    prevHeight: 0,
+    framesSinceKeyframe: 0,
+    inFlight: false,
+    encoder: null,
+    encoderConfig: null,
+    encoderFormat: null,
+    encoderCodec: null,
+    encoderWidth: 0,
+    encoderHeight: 0,
+    encoderBitrate: 0,
+    encoderFps: 0,
+    encoderFailed: false,
+    forceNextKeyframe: true,
   };
-  const targetDisplay = displays[displayIndex] ?? displays[0];
+}
+
+function closePipelineEncoder(p: DisplayPipeline): void {
+  if (p.encoder) {
+    try {
+      if (p.encoder.state !== 'closed') p.encoder.close();
+    } catch {
+      // ignore
+    }
+    p.encoder = null;
+  }
+  p.encoderConfig = null;
+  p.encoderFormat = null;
+  p.encoderCodec = null;
+  p.encoderWidth = 0;
+  p.encoderHeight = 0;
+  p.encoderBitrate = 0;
+  p.encoderFps = 0;
+}
+
+function destroyPipeline(p: DisplayPipeline): void {
+  closePipelineEncoder(p);
+  if (p.videoStream) {
+    for (const t of p.videoStream.getTracks()) t.stop();
+    p.videoStream = null;
+  }
+  p.videoEl = null;
+  p.sourceId = null;
+  p.prevImageData = null;
+}
+
+async function ensureStreamForPipeline(p: DisplayPipeline, cachedSources?: CaptureSourcesResponse): Promise<boolean> {
+  if (p.videoStream && p.videoEl && p.sourceId) {
+    return true;
+  }
+  const { displays, sources } = cachedSources ?? ((await api.getCaptureSources()) as CaptureSourcesResponse);
+  const targetDisplay = displays[p.displayIndex] ?? displays[0];
   const matchedSource =
     sources.find((s) => targetDisplay && s.displayId === targetDisplay.id) ??
-    sources[displayIndex] ??
+    sources[p.displayIndex] ??
     sources[0];
 
   if (!matchedSource) return false;
-  if (currentSourceId === matchedSource.id && videoStream && videoEl) {
+  if (p.sourceId === matchedSource.id && p.videoStream && p.videoEl) {
     return true;
   }
 
-  stopVideoStream();
-  currentSourceId = matchedSource.id;
-  currentDisplayIndex = displayIndex;
-  prevImageData = null;
+  destroyPipeline(p);
+  p.sourceId = matchedSource.id;
+  p.encoderFailed = false;
+  p.forceNextKeyframe = true;
 
   try {
     const constraints = {
@@ -87,23 +234,203 @@ async function ensureStreamForDisplay(displayIndex: number): Promise<boolean> {
         mandatory: {
           chromeMediaSource: 'desktop',
           chromeMediaSourceId: matchedSource.id,
-          maxFrameRate: 30,
+          maxFrameRate: 60,
         },
       },
     } as unknown as MediaStreamConstraints;
 
-    videoStream = await navigator.mediaDevices.getUserMedia(constraints);
-    videoEl = document.createElement('video');
-    videoEl.srcObject = videoStream;
-    videoEl.muted = true;
-    await videoEl.play();
+    p.videoStream = await navigator.mediaDevices.getUserMedia(constraints);
+    p.videoEl = document.createElement('video');
+    p.videoEl.srcObject = p.videoStream;
+    p.videoEl.muted = true;
+    await p.videoEl.play();
     return true;
   } catch {
-    // Fallback to desktopCapturer thumbnail polling if WebRTC capture fails on headless VM
-    videoStream = null;
-    videoEl = null;
+    p.videoStream = null;
+    p.videoEl = null;
     return false;
   }
+}
+
+async function ensureVideoEncoder(
+  p: DisplayPipeline,
+  width: number,
+  height: number,
+  bitrate: number,
+  fps: number,
+  mode: CodecMode
+): Promise<boolean> {
+  if (p.encoderFailed) return false;
+  const wantFormat: 'h264' | 'vp9' | null =
+    mode === 'vp9' ? 'vp9' : mode === 'h264' ? 'h264' : null;
+
+  if (
+    p.encoder &&
+    p.encoder.state === 'configured' &&
+    p.encoderWidth === width &&
+    p.encoderHeight === height &&
+    p.encoderFps === fps &&
+    (!wantFormat || p.encoderFormat === wantFormat)
+  ) {
+    // Dynamic on-the-fly bitrate reconfiguration without tearing down the hardware encoder
+    if (p.encoderConfig && Math.abs(p.encoderBitrate - bitrate) > 80_000) {
+      try {
+        const updatedConfig: VideoEncoderConfig = { ...p.encoderConfig, bitrate };
+        p.encoder.configure(updatedConfig);
+        p.encoderConfig = updatedConfig;
+        p.encoderBitrate = bitrate;
+      } catch {
+        // if driver rejects dynamic reconfigure, keep existing config
+      }
+    }
+    return true;
+  }
+
+  closePipelineEncoder(p);
+
+  type Candidate = {
+    format: 'h264' | 'vp9';
+    codec: string;
+    config: VideoEncoderConfig;
+  };
+
+  const h264Candidates: Candidate[] = [
+    {
+      format: 'h264',
+      codec: 'avc1.42e028',
+      config: {
+        codec: 'avc1.42e028',
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        latencyMode: 'realtime',
+        hardwareAcceleration: 'prefer-hardware',
+        avc: { format: 'annexb' },
+      } as VideoEncoderConfig,
+    },
+    {
+      format: 'h264',
+      codec: 'avc1.42001f',
+      config: {
+        codec: 'avc1.42001f',
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        latencyMode: 'realtime',
+        hardwareAcceleration: 'no-preference',
+        avc: { format: 'annexb' },
+      } as VideoEncoderConfig,
+    },
+  ];
+
+  const vp9Candidates: Candidate[] = [
+    {
+      format: 'vp9',
+      codec: 'vp09.00.10.08',
+      config: {
+        codec: 'vp09.00.10.08',
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        latencyMode: 'realtime',
+        hardwareAcceleration: 'prefer-hardware',
+      },
+    },
+    {
+      format: 'vp9',
+      codec: 'vp09.00.10.08',
+      config: {
+        codec: 'vp09.00.10.08',
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        latencyMode: 'realtime',
+        hardwareAcceleration: 'no-preference',
+      },
+    },
+  ];
+
+  const candidates =
+    mode === 'vp9'
+      ? vp9Candidates
+      : mode === 'h264'
+        ? h264Candidates
+        : [...h264Candidates, ...vp9Candidates];
+
+  let selected: Candidate | null = null;
+  for (const cand of candidates) {
+    try {
+      const support = await VideoEncoder.isConfigSupported(cand.config);
+      if (support.supported) {
+        selected = cand;
+        break;
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+
+  if (!selected) {
+    p.encoderFailed = true;
+    return false;
+  }
+
+  const chosen = selected;
+  try {
+    const encoder = new VideoEncoder({
+      output: (chunk) => {
+        const bytes = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(bytes);
+        const isKey = chunk.type === 'key';
+        const header: FrameHeader = {
+          displayIndex: p.displayIndex,
+          width,
+          height,
+          tileX: 0,
+          tileY: 0,
+          tileWidth: width,
+          tileHeight: height,
+          isFullFrame: isKey,
+          format: chosen.format,
+          codec: chosen.codec,
+          keyframe: isKey,
+          timestampMs: Date.now(),
+          seq: ++frameSeq,
+        };
+        api.pushCapturedFrame(header, bytes);
+      },
+      error: () => {
+        p.encoderFailed = true;
+        closePipelineEncoder(p);
+      },
+    });
+    encoder.configure(chosen.config);
+    p.encoder = encoder;
+    p.encoderConfig = { ...chosen.config };
+    p.encoderFormat = chosen.format;
+    p.encoderCodec = chosen.codec;
+    p.encoderWidth = width;
+    p.encoderHeight = height;
+    p.encoderBitrate = bitrate;
+    p.encoderFps = fps;
+    p.forceNextKeyframe = true;
+    p.framesSinceKeyframe = 0;
+    return true;
+  } catch {
+    p.encoderFailed = true;
+    closePipelineEncoder(p);
+    return false;
+  }
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
 }
 
 async function ensureAudioLoopback(enabled: boolean): Promise<void> {
@@ -133,24 +460,117 @@ async function ensureAudioLoopback(enabled: boolean): Promise<void> {
       return;
     }
 
-    audioCtx = new AudioContext({ sampleRate: 24000 });
+    audioCtx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+    const sampleRate = audioCtx.sampleRate;
     const src = audioCtx.createMediaStreamSource(audioStream);
-    audioProcessor = audioCtx.createScriptProcessor(2048, 1, 1);
-    audioProcessor.onaudioprocess = (ev) => {
-      if (!activeDemand.needed || !activeDemand.audioNeeded) return;
-      const input = ev.inputBuffer.getChannelData(0);
-      const pcm16 = new Int16Array(input.length);
-      let energy = 0;
-      for (let i = 0; i < input.length; i++) {
-        const s = Math.max(-1, Math.min(1, input[i]));
-        pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-        energy += Math.abs(s);
+
+    // Try WebCodecs Opus encoder (48kHz stereo @ ~64 kbps)
+    let useOpus = false;
+    if (typeof AudioEncoder !== 'undefined' && typeof AudioData !== 'undefined') {
+      try {
+        const opusCfg: AudioEncoderConfig = {
+          codec: 'opus',
+          sampleRate,
+          numberOfChannels: 2,
+          bitrate: 64_000,
+        };
+        const sup = await AudioEncoder.isConfigSupported(opusCfg);
+        if (sup.supported) {
+          audioEncoder = new AudioEncoder({
+            output: (chunk, metadata) => {
+              const bytes = new Uint8Array(chunk.byteLength);
+              chunk.copyTo(bytes);
+              let descriptionBase64: string | undefined;
+              const desc = metadata?.decoderConfig?.description;
+              if (desc) {
+                const view =
+                  desc instanceof ArrayBuffer
+                    ? new Uint8Array(desc)
+                    : new Uint8Array((desc as ArrayBufferView).buffer, (desc as ArrayBufferView).byteOffset, (desc as ArrayBufferView).byteLength);
+                descriptionBase64 = uint8ToBase64(view);
+              }
+              api.pushCapturedAudio(
+                {
+                  sampleRate,
+                  channels: 2,
+                  format: 'opus',
+                  timestampMs: Date.now(),
+                  descriptionBase64,
+                },
+                bytes
+              );
+            },
+            error: () => {
+              // fallback handled gracefully on next reconfigure
+              try {
+                audioEncoder?.close();
+              } catch {
+                // ignore
+              }
+              audioEncoder = null;
+            },
+          });
+          audioEncoder.configure(opusCfg);
+          useOpus = true;
+        }
+      } catch {
+        audioEncoder = null;
       }
-      // Skip pure silence to conserve bandwidth
-      if (energy / input.length < 0.0005) return;
+    }
+
+    const blob = new Blob([AUDIO_WORKLET_CODE], { type: 'application/javascript' });
+    audioWorkletBlobUrl = URL.createObjectURL(blob);
+    await audioCtx.audioWorklet.addModule(audioWorkletBlobUrl);
+    audioWorkletNode = new AudioWorkletNode(audioCtx, 'opendesk-audio-capture', {
+      numberOfInputs: 1,
+      numberOfOutputs: 0,
+      channelCount: 2,
+    });
+    audioTimestampUs = 0;
+
+    audioWorkletNode.port.onmessage = (ev: MessageEvent<{ left: Float32Array; right: Float32Array }>) => {
+      if (!activeDemand.needed || !activeDemand.audioNeeded) return;
+      const { left, right } = ev.data;
+      const frames = left.length;
+
+      // Energy gate: skip pure silence to conserve bandwidth
+      let energy = 0;
+      for (let i = 0; i < frames; i += 4) {
+        energy += Math.abs(left[i]) + Math.abs(right[i]);
+      }
+      if (energy / (frames / 2) < 0.0005) return;
+
+      if (useOpus && audioEncoder && audioEncoder.state === 'configured' && audioEncoder.encodeQueueSize < 8) {
+        try {
+          const planar = new Float32Array(frames * 2);
+          planar.set(left, 0);
+          planar.set(right, frames);
+          const audioData = new AudioData({
+            format: 'f32-planar',
+            sampleRate,
+            numberOfFrames: frames,
+            numberOfChannels: 2,
+            timestamp: audioTimestampUs,
+            data: planar,
+          });
+          audioTimestampUs += Math.round((frames / sampleRate) * 1_000_000);
+          audioEncoder.encode(audioData);
+          audioData.close();
+          return;
+        } catch {
+          // fall through to PCM16 fallback
+        }
+      }
+
+      // PCM16 fallback via AudioWorklet (zero ScriptProcessorNode)
+      const pcm16 = new Int16Array(frames);
+      for (let i = 0; i < frames; i++) {
+        const mono = Math.max(-1, Math.min(1, (left[i] + right[i]) * 0.5));
+        pcm16[i] = mono < 0 ? mono * 0x8000 : mono * 0x7fff;
+      }
       api.pushCapturedAudio(
         {
-          sampleRate: 24000,
+          sampleRate,
           channels: 1,
           format: 'pcm16',
           timestampMs: Date.now(),
@@ -158,27 +578,34 @@ async function ensureAudioLoopback(enabled: boolean): Promise<void> {
         new Uint8Array(pcm16.buffer)
       );
     };
-    src.connect(audioProcessor);
-    audioProcessor.connect(audioCtx.destination);
+
+    src.connect(audioWorkletNode);
   } catch {
     stopAudioStream();
   }
 }
 
-function stopVideoStream(): void {
-  if (videoStream) {
-    for (const t of videoStream.getTracks()) t.stop();
-    videoStream = null;
-  }
-  videoEl = null;
-  currentSourceId = null;
-  prevImageData = null;
-}
-
 function stopAudioStream(): void {
-  if (audioProcessor) {
-    audioProcessor.disconnect();
-    audioProcessor = null;
+  if (audioWorkletNode) {
+    try {
+      audioWorkletNode.port.onmessage = null;
+      audioWorkletNode.disconnect();
+    } catch {
+      // ignore
+    }
+    audioWorkletNode = null;
+  }
+  if (audioEncoder) {
+    try {
+      if (audioEncoder.state !== 'closed') audioEncoder.close();
+    } catch {
+      // ignore
+    }
+    audioEncoder = null;
+  }
+  if (audioWorkletBlobUrl) {
+    URL.revokeObjectURL(audioWorkletBlobUrl);
+    audioWorkletBlobUrl = null;
   }
   if (audioCtx) {
     void audioCtx.close();
@@ -245,150 +672,230 @@ async function encodeCanvasBytes(
   return new Uint8Array(buf);
 }
 
-let captureInFlight = false;
+async function captureDisplayWebCodecs(p: DisplayPipeline): Promise<boolean> {
+  if (!p.videoEl || p.videoEl.readyState < 2 || p.videoEl.videoWidth <= 0) return false;
+  const { fps, bitrate: baseBitrate, maxWidth } = videoPresetParams(activeDemand.qualityPreset);
+  const effectiveBitrate = Math.max(300_000, Math.round(baseBitrate * adaptiveBitrateFactor));
+  const scale = Math.min(1, maxWidth / p.videoEl.videoWidth);
+  // H.264 / VP9 YUV420 requires even dimensions
+  const w = Math.max(2, Math.round(p.videoEl.videoWidth * scale) & ~1);
+  const h = Math.max(2, Math.round(p.videoEl.videoHeight * scale) & ~1);
 
-async function captureTick(): Promise<void> {
-  if (!activeDemand.needed || captureInFlight) return;
-  captureInFlight = true;
+  const ready = await ensureVideoEncoder(p, w, h, effectiveBitrate, fps, activeDemand.codecMode ?? 'auto');
+  if (!ready || !p.encoder || p.encoder.state !== 'configured') {
+    return false;
+  }
+
+  // Drop frame under encoder backpressure so latency never builds up
+  if (p.encoder.encodeQueueSize > 3) {
+    return true;
+  }
+
+  if (p.canvas.width !== w || p.canvas.height !== h) {
+    p.canvas.width = w;
+    p.canvas.height = h;
+    p.forceNextKeyframe = true;
+  }
+
+  p.ctx.filter = 'none';
+  p.ctx.drawImage(p.videoEl, 0, 0, w, h);
+
+  const timestampUs = Math.round(performance.now() * 1000);
+  const frame = new VideoFrame(p.canvas, { timestamp: timestampUs });
   try {
-    const targetDisplay = activeDemand.displayIndices[0] ?? 0;
-    const { jpegQuality, maxWidth } = presetParams(activeDemand.qualityPreset);
+    p.framesSinceKeyframe++;
+    const keyFrame = p.forceNextKeyframe || p.framesSinceKeyframe >= 120;
+    if (keyFrame) {
+      p.forceNextKeyframe = false;
+      p.framesSinceKeyframe = 0;
+    }
+    p.encoder.encode(frame, { keyFrame });
+  } finally {
+    frame.close();
+  }
+  return true;
+}
 
-    if (currentDisplayIndex !== targetDisplay || !videoEl) {
-      await ensureStreamForDisplay(targetDisplay);
+async function captureDisplayWebP(p: DisplayPipeline): Promise<void> {
+  const { jpegQuality, maxWidth } = webpPresetParams(activeDemand.qualityPreset);
+
+  if (p.videoEl && p.videoEl.readyState >= 2 && p.videoEl.videoWidth > 0) {
+    const scale = Math.min(1, maxWidth / p.videoEl.videoWidth);
+    const w = Math.max(2, Math.round(p.videoEl.videoWidth * scale));
+    const h = Math.max(2, Math.round(p.videoEl.videoHeight * scale));
+
+    if (p.canvas.width !== w || p.canvas.height !== h) {
+      p.canvas.width = w;
+      p.canvas.height = h;
+      p.prevImageData = null;
     }
 
-    if (videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
-      const scale = Math.min(1, maxWidth / videoEl.videoWidth);
-      const w = Math.max(2, Math.round(videoEl.videoWidth * scale));
-      const h = Math.max(2, Math.round(videoEl.videoHeight * scale));
+    p.ctx.filter = activeDemand.grayscale ? 'grayscale(100%)' : 'none';
+    p.ctx.drawImage(p.videoEl, 0, 0, w, h);
+    const currentData = p.ctx.getImageData(0, 0, w, h).data;
 
-      if (canvas.width !== w || canvas.height !== h) {
-        canvas.width = w;
-        canvas.height = h;
-        prevImageData = null;
+    p.framesSinceKeyframe++;
+    const forceFull =
+      !p.prevImageData || p.prevWidth !== w || p.prevHeight !== h || p.framesSinceKeyframe >= 60;
+
+    if (forceFull) {
+      p.framesSinceKeyframe = 0;
+      const bytes = await encodeCanvasBytes(p.canvas, 'webp', jpegQuality);
+      if (bytes.length > 0) {
+        const header: FrameHeader = {
+          displayIndex: p.displayIndex,
+          width: w,
+          height: h,
+          tileX: 0,
+          tileY: 0,
+          tileWidth: w,
+          tileHeight: h,
+          isFullFrame: true,
+          format: 'webp',
+          timestampMs: Date.now(),
+          seq: ++frameSeq,
+        };
+        api.pushCapturedFrame(header, bytes);
       }
-
-      ctx.filter = activeDemand.grayscale ? 'grayscale(100%)' : 'none';
-      ctx.drawImage(videoEl, 0, 0, w, h);
-      const currentData = ctx.getImageData(0, 0, w, h).data;
-
-      framesSinceKeyframe++;
-      const forceFull = !prevImageData || prevWidth !== w || prevHeight !== h || framesSinceKeyframe >= 60;
-
-      if (forceFull) {
-        framesSinceKeyframe = 0;
-        const bytes = await encodeCanvasBytes(canvas, 'webp', jpegQuality);
-        if (bytes.length > 0) {
-          const header: FrameHeader = {
-            displayIndex: targetDisplay,
-            width: w,
-            height: h,
-            tileX: 0,
-            tileY: 0,
-            tileWidth: w,
-            tileHeight: h,
-            isFullFrame: true,
-            format: 'webp',
-            timestampMs: Date.now(),
-            seq: ++frameSeq,
-          };
-          api.pushCapturedFrame(header, bytes);
-        }
-      } else if (prevImageData) {
-        const dirty = computeDirtyRect(prevImageData, currentData, w, h);
-        if (dirty) {
-          const areaRatio = (dirty.width * dirty.height) / (w * h);
-          if (areaRatio > 0.65) {
-            const bytes = await encodeCanvasBytes(canvas, 'webp', jpegQuality);
-            if (bytes.length > 0) {
-              api.pushCapturedFrame(
-                {
-                  displayIndex: targetDisplay,
-                  width: w,
-                  height: h,
-                  tileX: 0,
-                  tileY: 0,
-                  tileWidth: w,
-                  tileHeight: h,
-                  isFullFrame: true,
-                  format: 'webp',
-                  timestampMs: Date.now(),
-                  seq: ++frameSeq,
-                } satisfies FrameHeader,
-                bytes
-              );
-            }
-          } else {
-            tileCanvas.width = dirty.width;
-            tileCanvas.height = dirty.height;
-            tileCtx.drawImage(
-              canvas,
-              dirty.x,
-              dirty.y,
-              dirty.width,
-              dirty.height,
-              0,
-              0,
-              dirty.width,
-              dirty.height
+    } else if (p.prevImageData) {
+      const dirty = computeDirtyRect(p.prevImageData, currentData, w, h);
+      if (dirty) {
+        const areaRatio = (dirty.width * dirty.height) / (w * h);
+        if (areaRatio > 0.65) {
+          const bytes = await encodeCanvasBytes(p.canvas, 'webp', jpegQuality);
+          if (bytes.length > 0) {
+            api.pushCapturedFrame(
+              {
+                displayIndex: p.displayIndex,
+                width: w,
+                height: h,
+                tileX: 0,
+                tileY: 0,
+                tileWidth: w,
+                tileHeight: h,
+                isFullFrame: true,
+                format: 'webp',
+                timestampMs: Date.now(),
+                seq: ++frameSeq,
+              } satisfies FrameHeader,
+              bytes
             );
-            const bytes = await encodeCanvasBytes(tileCanvas, 'webp', jpegQuality);
-            if (bytes.length > 0) {
-              api.pushCapturedFrame(
-                {
-                  displayIndex: targetDisplay,
-                  width: w,
-                  height: h,
-                  tileX: dirty.x,
-                  tileY: dirty.y,
-                  tileWidth: dirty.width,
-                  tileHeight: dirty.height,
-                  isFullFrame: false,
-                  format: 'webp',
-                  timestampMs: Date.now(),
-                  seq: ++frameSeq,
-                } satisfies FrameHeader,
-                bytes
-              );
-            }
+          }
+        } else {
+          p.tileCanvas.width = dirty.width;
+          p.tileCanvas.height = dirty.height;
+          p.tileCtx.drawImage(
+            p.canvas,
+            dirty.x,
+            dirty.y,
+            dirty.width,
+            dirty.height,
+            0,
+            0,
+            dirty.width,
+            dirty.height
+          );
+          const bytes = await encodeCanvasBytes(p.tileCanvas, 'webp', jpegQuality);
+          if (bytes.length > 0) {
+            api.pushCapturedFrame(
+              {
+                displayIndex: p.displayIndex,
+                width: w,
+                height: h,
+                tileX: dirty.x,
+                tileY: dirty.y,
+                tileWidth: dirty.width,
+                tileHeight: dirty.height,
+                isFullFrame: false,
+                format: 'webp',
+                timestampMs: Date.now(),
+                seq: ++frameSeq,
+              } satisfies FrameHeader,
+              bytes
+            );
           }
         }
       }
-
-      prevImageData = new Uint8ClampedArray(currentData);
-      prevWidth = w;
-      prevHeight = h;
-    } else {
-      // Fallback: desktopCapturer thumbnail snapshot
-      const { sources } = (await api.getCaptureSources()) as { sources: CaptureSourceInfo[] };
-      const src = sources[targetDisplay] ?? sources[0];
-      if (src?.thumbnailDataUrl) {
-        const b64 = src.thumbnailDataUrl.split(',')[1] || '';
-        const binStr = atob(b64);
-        const bytes = new Uint8Array(binStr.length);
-        for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
-        api.pushCapturedFrame(
-          {
-            displayIndex: targetDisplay,
-            width: 1280,
-            height: 720,
-            tileX: 0,
-            tileY: 0,
-            tileWidth: 1280,
-            tileHeight: 720,
-            isFullFrame: true,
-            format: 'png',
-            timestampMs: Date.now(),
-            seq: ++frameSeq,
-          } satisfies FrameHeader,
-          bytes
-        );
-      }
     }
-  } finally {
-    captureInFlight = false;
+
+    p.prevImageData = new Uint8ClampedArray(currentData);
+    p.prevWidth = w;
+    p.prevHeight = h;
+  } else {
+    // Fallback: desktopCapturer thumbnail snapshot
+    const { sources } = (await api.getCaptureSources()) as CaptureSourcesResponse;
+    const src = sources[p.displayIndex] ?? sources[0];
+    if (src?.thumbnailDataUrl) {
+      const b64 = src.thumbnailDataUrl.split(',')[1] || '';
+      const binStr = atob(b64);
+      const bytes = new Uint8Array(binStr.length);
+      for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+      api.pushCapturedFrame(
+        {
+          displayIndex: p.displayIndex,
+          width: 1280,
+          height: 720,
+          tileX: 0,
+          tileY: 0,
+          tileWidth: 1280,
+          tileHeight: 720,
+          isFullFrame: true,
+          format: 'png',
+          timestampMs: Date.now(),
+          seq: ++frameSeq,
+        } satisfies FrameHeader,
+        bytes
+      );
+    }
   }
+}
+
+async function capturePipelineTick(p: DisplayPipeline, cachedSources?: CaptureSourcesResponse): Promise<void> {
+  if (!activeDemand.needed || p.inFlight) return;
+  p.inFlight = true;
+  try {
+    if (!p.videoEl) {
+      await ensureStreamForPipeline(p, cachedSources);
+    }
+
+    if (shouldUseWebCodecs() && p.videoEl && p.videoEl.readyState >= 2) {
+      const encoded = await captureDisplayWebCodecs(p);
+      if (encoded) return;
+    } else if (p.encoder) {
+      closePipelineEncoder(p);
+    }
+
+    await captureDisplayWebP(p);
+  } finally {
+    p.inFlight = false;
+  }
+}
+
+async function captureAllDisplaysTick(): Promise<void> {
+  if (!activeDemand.needed) return;
+  const targets = activeDemand.displayIndices.length > 0 ? activeDemand.displayIndices : [0];
+
+  // Fetch capture sources once per tick if any pipeline needs initialization
+  let cachedSources: CaptureSourcesResponse | undefined;
+  const needsInit = targets.some((idx) => !pipelines.get(idx)?.videoEl);
+  if (needsInit) {
+    try {
+      cachedSources = (await api.getCaptureSources()) as CaptureSourcesResponse;
+    } catch {
+      cachedSources = undefined;
+    }
+  }
+
+  await Promise.all(
+    targets.map((idx) => {
+      let p = pipelines.get(idx);
+      if (!p) {
+        p = createPipeline(idx);
+        pipelines.set(idx, p);
+      }
+      return capturePipelineTick(p, cachedSources);
+    })
+  );
 }
 
 function reconfigureLoop(): void {
@@ -397,19 +904,58 @@ function reconfigureLoop(): void {
     captureTimer = null;
   }
   if (!activeDemand.needed) {
-    stopVideoStream();
+    for (const p of pipelines.values()) destroyPipeline(p);
+    pipelines.clear();
     stopAudioStream();
     return;
   }
-  const { fps } = presetParams(activeDemand.qualityPreset);
+
+  const wanted = new Set(activeDemand.displayIndices.length > 0 ? activeDemand.displayIndices : [0]);
+  for (const [idx, p] of pipelines.entries()) {
+    if (!wanted.has(idx)) {
+      destroyPipeline(p);
+      pipelines.delete(idx);
+    } else {
+      // Force fresh keyframe when demand changes (e.g., new popout, codec switch, or controller join)
+      p.prevImageData = null;
+      p.forceNextKeyframe = true;
+      p.encoderFailed = false;
+    }
+  }
+
+  const fps = shouldUseWebCodecs()
+    ? videoPresetParams(activeDemand.qualityPreset).fps
+    : webpPresetParams(activeDemand.qualityPreset).fps;
+
   void ensureAudioLoopback(activeDemand.audioNeeded);
   captureTimer = window.setInterval(() => {
-    void captureTick();
+    void captureAllDisplaysTick();
   }, Math.max(16, Math.round(1000 / fps)));
 }
 
 api.on('opendesk:capture-demand', (demand: unknown) => {
   activeDemand = demand as CaptureDemand;
-  prevImageData = null; // Force fresh keyframe on display/quality change
+  if (typeof activeDemand.adaptiveBitrateFactor === 'number') {
+    adaptiveBitrateFactor = Math.max(0.25, Math.min(1, activeDemand.adaptiveBitrateFactor));
+  }
   reconfigureLoop();
+});
+
+api.on('opendesk:capture-bitrate', (payload: unknown) => {
+  const p = payload as { factor?: number };
+  if (typeof p.factor === 'number') {
+    adaptiveBitrateFactor = Math.max(0.25, Math.min(1, p.factor));
+  }
+});
+
+api.on('opendesk:force-keyframe', (payload: unknown) => {
+  const p = payload as { displayIndex?: number };
+  if (typeof p.displayIndex === 'number') {
+    const pipe = pipelines.get(p.displayIndex);
+    if (pipe) pipe.forceNextKeyframe = true;
+  } else {
+    for (const pipe of pipelines.values()) {
+      pipe.forceNextKeyframe = true;
+    }
+  }
 });

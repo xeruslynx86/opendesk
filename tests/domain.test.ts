@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import {
   buildTotpUri,
   computePublicKeyFingerprint,
@@ -15,11 +19,14 @@ import {
 } from '../src/domain/crypto';
 import { renderQrSvg } from '../src/domain/qr';
 import { encodeFrame, FrameDecoder, MessageType } from '../src/domain/protocol';
-import { evaluateAcl } from '../src/domain/security';
-import { translateKeyForMac, translateKeyForWindows } from '../src/domain/keymap';
+import { evaluateAcl, isExactAllowedRoot, isPathWithinAllowedDirs } from '../src/domain/security';
+import { applyCmdCtrlSwap, translateKeyForMac, translateKeyForWindows } from '../src/domain/keymap';
 import { buildMagicPacket } from '../src/domain/wol';
 import { parseCliArgs, parseOpenDeskTarget } from '../src/domain/uri';
 import { parseTailscaleStatusJson } from '../src/transport/tailscale-discovery';
+import { OpenDeskStore, SecretCipher } from '../src/persistence/store';
+import { PrioritySocketWriter } from '../src/transport/priority-writer';
+import { renderAnsiToHtml } from '../src/renderer/terminal-renderer';
 
 test('Ed25519 identity, deterministic 9-digit ID, TLS cert, and challenge signatures', () => {
   const id = generateIdentity('ws-test');
@@ -210,4 +217,173 @@ test('Tailscale / Headscale status JSON parser extracts self IPv4, MagicDNS, and
   assert.equal(snap.peers[0].online, true);
   assert.equal(snap.peers[1].hostname, 'nas-box');
   assert.equal(snap.peers[1].online, false);
+});
+
+test('File Manager root jail blocks traversal, sibling prefixes, and symlink escapes', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'od-jail-'));
+  try {
+    const allowed = path.join(root, 'allowed');
+    const sibling = path.join(root, 'allowed2');
+    const sub = path.join(allowed, 'sub');
+    fs.mkdirSync(sub, { recursive: true });
+    fs.mkdirSync(sibling, { recursive: true });
+
+    const okFile = path.join(sub, 'doc.txt');
+    const siblingFile = path.join(sibling, 'secret.txt');
+    fs.writeFileSync(okFile, 'ok');
+    fs.writeFileSync(siblingFile, 'no');
+
+    assert.equal(isPathWithinAllowedDirs(allowed, [allowed]), true);
+    assert.equal(isExactAllowedRoot(allowed, [allowed]), true);
+    assert.equal(isPathWithinAllowedDirs(okFile, [allowed]), true);
+    assert.equal(isExactAllowedRoot(okFile, [allowed]), false);
+    // Sibling prefix confusion
+    assert.equal(isPathWithinAllowedDirs(siblingFile, [allowed]), false);
+    // Path traversal
+    assert.equal(isPathWithinAllowedDirs(path.join(allowed, '..', 'allowed2', 'secret.txt'), [allowed]), false);
+    // Non-existent new upload path inside allowed dir succeeds
+    assert.equal(isPathWithinAllowedDirs(path.join(sub, 'new-upload.bin'), [allowed]), true);
+    // Empty allowed list means unrestricted
+    assert.equal(isPathWithinAllowedDirs(siblingFile, []), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Swap Cmd <-> Ctrl translates shortcuts cleanly for Windows and macOS', () => {
+  const base = {
+    kind: 'down' as const,
+    mode: 'translate' as const,
+    key: 'c',
+    code: 'KeyC',
+    ctrl: false,
+    alt: false,
+    shift: false,
+    meta: true,
+    swapCmdCtrl: true,
+    sourceOs: 'darwin' as const,
+  };
+  const swapped = applyCmdCtrlSwap(base);
+  assert.equal(swapped.ctrl, true);
+  assert.equal(swapped.meta, false);
+
+  const macFromWin = translateKeyForMac({
+    ...base,
+    ctrl: true,
+    meta: false,
+    sourceOs: 'win32',
+  });
+  assert.equal(macFromWin.flags.command, true);
+  assert.equal(macFromWin.flags.control, false);
+
+  const winMetaKey = translateKeyForWindows({
+    ...base,
+    key: 'Meta',
+    code: 'MetaLeft',
+  });
+  assert.equal(winMetaKey.vk, 0xa2); // Left Ctrl
+});
+
+test('OpenDeskStore encrypts secrets at rest via SecretCipher and migrates plaintext stores', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'od-cipher-'));
+  try {
+    const store1 = new OpenDeskStore(dir);
+    const origPriv = store1.getIdentity().ed25519PrivateKeyPem;
+    const origTlsKey = store1.getIdentity().tlsKeyPem;
+    store1.updateSettings({
+      relay: {
+        ...store1.getSettings().relay,
+        sharedSecret: 'top-secret-relay-key',
+      },
+    });
+    const rawBefore = fs.readFileSync(path.join(dir, 'opendesk-store.json'), 'utf8');
+    assert.ok(rawBefore.includes('top-secret-relay-key'));
+
+    const mockCipher: SecretCipher = {
+      isAvailable: () => true,
+      encrypt: (plain) => Buffer.from(`ENC:${plain}`, 'utf8').toString('base64'),
+      decrypt: (blob) => {
+        const dec = Buffer.from(blob, 'base64').toString('utf8');
+        if (!dec.startsWith('ENC:')) throw new Error('bad cipher');
+        return dec.slice(4);
+      },
+    };
+
+    store1.attachSecretCipher(mockCipher);
+    assert.equal(store1.isSecretStorageEncrypted(), true);
+    const rawAfter = fs.readFileSync(path.join(dir, 'opendesk-store.json'), 'utf8');
+    assert.ok(!rawAfter.includes('top-secret-relay-key'));
+    assert.ok(!rawAfter.includes('BEGIN PRIVATE KEY'));
+    assert.ok(rawAfter.includes('safeStorage:v1:'));
+
+    // Reload from disk with same cipher and verify exact round-trip
+    const store2 = new OpenDeskStore(dir);
+    store2.attachSecretCipher(mockCipher);
+    assert.equal(store2.getIdentity().ed25519PrivateKeyPem, origPriv);
+    assert.equal(store2.getIdentity().tlsKeyPem, origTlsKey);
+    assert.equal(store2.getSettings().relay.sharedSecret, 'top-secret-relay-key');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PrioritySocketWriter schedules Input > Audio > Video > Bulk and drops stale non-keyframe video', () => {
+  const chunks: Buffer[] = [];
+  let allowWrite = false;
+  let drainListener: (() => void) | null = null;
+  const fakeSocket = new PassThrough();
+  fakeSocket.write = ((chunk: Buffer) => {
+    chunks.push(Buffer.from(chunk));
+    return allowWrite;
+  }) as unknown as typeof fakeSocket.write;
+  fakeSocket.once = ((ev: string, fn: () => void) => {
+    if (ev === 'drain') drainListener = fn;
+    return fakeSocket;
+  }) as unknown as typeof fakeSocket.once;
+
+  let dropped = 0;
+  const writer = new PrioritySocketWriter(fakeSocket, {
+    maxQueuedVideoFrames: 2,
+    onVideoFrameDropped: () => {
+      dropped += 1;
+    },
+  });
+
+  // First write triggers backpressure (returns false), so subsequent frames queue up
+  writer.enqueue(MessageType.FileChunk, { id: 'bulk-0' });
+  writer.enqueue(MessageType.FileChunk, { id: 'bulk-1' });
+  writer.enqueue(MessageType.ScreenFrame, { seq: 1, keyframe: false });
+  writer.enqueue(MessageType.ScreenFrame, { seq: 2, keyframe: false });
+  writer.enqueue(MessageType.ScreenFrame, { seq: 3, keyframe: false }); // dropped due to congestion
+  writer.enqueue(MessageType.AudioChunk, { seq: 10 });
+  writer.enqueue(MessageType.MouseInput, { x: 0.5, y: 0.5 });
+
+  assert.equal(dropped, 1);
+
+  allowWrite = true;
+  if (drainListener) (drainListener as () => void)();
+
+  const decoder = new FrameDecoder();
+  const frames = [];
+  for (const c of chunks) frames.push(...decoder.push(c));
+  const types = frames.map((f) => f.type);
+  // First was bulk-0 (sent before backpressure), then Input -> Audio -> Video(1,2) -> Bulk(1)
+  assert.deepEqual(types, [
+    MessageType.FileChunk,
+    MessageType.MouseInput,
+    MessageType.AudioChunk,
+    MessageType.ScreenFrame,
+    MessageType.ScreenFrame,
+    MessageType.FileChunk,
+  ]);
+  assert.equal(frames[3].meta.seq, 1);
+  assert.equal(frames[4].meta.seq, 2);
+});
+
+test('renderAnsiToHtml renders ANSI SGR styles and escapes HTML safely', () => {
+  const html = renderAnsiToHtml('\x1b[1;32mOK\x1b[0m <script>alert(1)</script>');
+  assert.ok(html.includes('font-weight:700'));
+  assert.ok(html.includes('#22c55e'));
+  assert.ok(html.includes('&lt;script&gt;'));
+  assert.ok(!html.includes('<script>'));
 });

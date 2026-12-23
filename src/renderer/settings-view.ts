@@ -1,4 +1,4 @@
-import { ALL_CAPABILITY_KEYS, AuditLogEntry, CapabilityFlags, PermissionProfile } from '../domain/types';
+import { ALL_CAPABILITY_KEYS, AuditLogEntry, CapabilityFlags, CodecMode, PermissionProfile } from '../domain/types';
 import { AppState, CAPABILITY_LABELS } from './state';
 import { escapeHtml, formatDuration, shortFingerprint, showToast } from './utils';
 
@@ -50,7 +50,12 @@ export function renderSettingsView(
   if (state.settingsSubtab === 'general') {
     body.innerHTML = `
       <div class="card">
-        <div class="card-header"><h3 class="card-title">General, Display & Post-Session Hardening</h3></div>
+        <div class="card-header">
+          <h3 class="card-title">General, Display & Post-Session Hardening</h3>
+          <span class="status-pill ${state.secretStorageEncrypted ? 'status-ok' : 'status-muted'}" title="Ed25519 private key, TLS key, TOTP secret, and relay secret encryption status">
+            ${state.secretStorageEncrypted ? '🔐 OS Keychain Encrypted (safeStorage)' : 'Key File 0600'}
+          </span>
+        </div>
         <div class="form-grid">
           <div class="field">
             <label>Theme</label>
@@ -66,6 +71,15 @@ export function renderSettingsView(
               <option value="best" ${settings.qualityPreset === 'best' ? 'selected' : ''}>Best Audio/Video Quality</option>
               <option value="balanced" ${settings.qualityPreset === 'balanced' ? 'selected' : ''}>Balanced</option>
               <option value="fast" ${settings.qualityPreset === 'fast' ? 'selected' : ''}>Optimize Reaction Time</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Default Video Codec</label>
+            <select id="set-codec">
+              <option value="auto" ${(settings.codecMode ?? 'auto') === 'auto' ? 'selected' : ''}>Auto (WebCodecs GPU Video)</option>
+              <option value="h264" ${settings.codecMode === 'h264' ? 'selected' : ''}>H.264 (GPU Accelerated)</option>
+              <option value="vp9" ${settings.codecMode === 'vp9' ? 'selected' : ''}>VP9 (WebCodecs Video)</option>
+              <option value="webp" ${settings.codecMode === 'webp' ? 'selected' : ''}>WebP Dirty-Rect (Text / Lossless)</option>
             </select>
           </div>
           <div class="field">
@@ -91,7 +105,14 @@ export function renderSettingsView(
           <label class="checkbox-row"><input type="checkbox" id="set-lock" ${settings.lockOnDisconnect ? 'checked' : ''}/> Lock Remote Account on Disconnect</label>
           <label class="checkbox-row"><input type="checkbox" id="set-rec-in" ${settings.autoRecordIncoming ? 'checked' : ''}/> Auto-Record Incoming Sessions</label>
           <label class="checkbox-row"><input type="checkbox" id="set-rec-out" ${settings.autoRecordOutgoing ? 'checked' : ''}/> Auto-Record Outgoing Sessions</label>
-          <label class="checkbox-row"><input type="checkbox" id="set-audio" ${settings.audioCaptureEnabled ? 'checked' : ''}/> Enable System Audio Loopback</label>
+          <label class="checkbox-row"><input type="checkbox" id="set-audio" ${settings.audioCaptureEnabled ? 'checked' : ''}/> Enable System Audio Loopback (Opus)</label>
+          <label class="checkbox-row"><input type="checkbox" id="set-swap-cmd" ${settings.swapCmdCtrl ? 'checked' : ''}/> Swap Cmd ↔ Ctrl (macOS ↔ Windows Shortcuts)</label>
+          <label class="checkbox-row"><input type="checkbox" id="set-auto-res" ${settings.autoAdaptResolution ? 'checked' : ''}/> Auto-Adapt Remote Resolution to Viewport</label>
+        </div>
+
+        <div class="field" style="margin-top:14px;">
+          <label>Host File Manager Allowed Folders / Root Jail (Optional — one absolute folder path per line; leave empty for full filesystem access)</label>
+          <textarea id="set-fm-jail" rows="2" class="mono" placeholder="e.g. C:\\Users\\Public\\Dropzone&#10;D:\\SharedSupport">${escapeHtml((settings.fileManagerAllowedDirs ?? []).join('\n'))}</textarea>
         </div>
       </div>
 
@@ -109,14 +130,27 @@ export function renderSettingsView(
         </div>
 
         <h4 style="margin:16px 0 8px;">Optional Self-Hosted Zero-Trust Relay (Your Own VPS)</h4>
-        <label class="checkbox-row" style="margin-bottom:10px;">
+        <label class="checkbox-row" style="margin-bottom:8px;">
           <input type="checkbox" id="set-relay-on" ${settings.relay.enabled ? 'checked' : ''}/>
           Connect to my self-hosted <code>opendesk-relay</code> server (enables 9-digit ID & @alias lookup across NAT)
+        </label>
+        <label class="checkbox-row" style="margin-bottom:8px;">
+          <input type="checkbox" id="set-relay-tls" ${settings.relay.useTls ? 'checked' : ''}/>
+          Encrypt relay control &amp; secret with outer TLS (requires <code>OPENDESK_RELAY_TLS_CERT</code>/<code>KEY</code> on relay)
+        </label>
+        <label class="checkbox-row" style="margin-bottom:8px;">
+          <input type="checkbox" id="set-relay-strict" ${(settings.relay.rejectUnauthorized ?? true) ? 'checked' : ''}/>
+          Strict CA Certificate Verification (uncheck only if using an unpinned self-signed cert)
+        </label>
+        <label class="checkbox-row" style="margin-bottom:10px;">
+          <input type="checkbox" id="set-relay-udp" ${(settings.relay.udpHolePunch ?? true) ? 'checked' : ''}/>
+          Enable P2P UDP NAT Hole-Punching on relay (direct E2EE UDP media/input, automatic TCP fallback)
         </label>
         <div class="form-grid">
           <div class="field"><label>Relay Host / IP</label><input id="set-relay-host" placeholder="relay.example.com" value="${escapeHtml(settings.relay.host)}"/></div>
           <div class="field"><label>Relay Port</label><input id="set-relay-port" type="number" value="${settings.relay.port}"/></div>
           <div class="field"><label>Shared Secret (Optional)</label><input id="set-relay-secret" type="password" value="${escapeHtml(settings.relay.sharedSecret || '')}"/></div>
+          <div class="field"><label>Pinned Relay Cert SHA-256 (Optional)</label><input id="set-relay-pin" class="mono" placeholder="AA:BB:CC:… (logged on relay startup)" value="${escapeHtml(settings.relay.pinnedCertSha256 || '')}"/></div>
         </div>
 
         <h4 style="margin:16px 0 8px;">Outbound Proxy (HTTP CONNECT / SOCKS5)</h4>
@@ -142,12 +176,21 @@ export function renderSettingsView(
     `;
 
     body.querySelector('#save-general')?.addEventListener('click', async () => {
-      const val = (id: string) => (body.querySelector(`#${id}`) as HTMLInputElement | HTMLSelectElement).value;
+      const val = (id: string) =>
+        (body.querySelector(`#${id}`) as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement).value;
       const chk = (id: string) => (body.querySelector(`#${id}`) as HTMLInputElement).checked;
+      const fmAllowed = val('set-fm-jail')
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
       state.settings = (await window.opendesk.updateSettings({
         theme: val('set-theme') as 'system' | 'dark' | 'light',
         qualityPreset: val('set-quality') as 'best' | 'balanced' | 'fast',
+        codecMode: val('set-codec') as CodecMode,
         keyboardMode: val('set-kb') as 'translate' | 'scancode',
+        swapCmdCtrl: chk('set-swap-cmd'),
+        autoAdaptResolution: chk('set-auto-res'),
+        fileManagerAllowedDirs: fmAllowed,
         remotePrintPolicy: val('set-print') as 'auto' | 'prompt' | 'save-pdf' | 'dismiss',
         lanDiscoveryEnabled: chk('set-lan'),
         showSessionBorder: chk('set-border'),
@@ -161,7 +204,10 @@ export function renderSettingsView(
           enabled: chk('set-relay-on'),
           host: val('set-relay-host').trim(),
           port: Number(val('set-relay-port')) || 47691,
-          useTls: false,
+          useTls: chk('set-relay-tls'),
+          rejectUnauthorized: chk('set-relay-strict'),
+          pinnedCertSha256: val('set-relay-pin').trim(),
+          udpHolePunch: chk('set-relay-udp'),
           sharedSecret: val('set-relay-secret'),
         },
         proxy: {
@@ -220,6 +266,10 @@ export function renderSettingsView(
                 `
                 ).join('')}
               </div>
+              <div class="field" style="margin-top:8px;">
+                <label>Profile File Manager Allowed Folders (Optional root jail override, comma-separated)</label>
+                <input class="prof-jail mono" placeholder="Leave blank to inherit global allowed folders" value="${escapeHtml((p.fileManagerAllowedDirs ?? []).join(', '))}" />
+              </div>
             </div>
           `
             )
@@ -256,11 +306,17 @@ export function renderSettingsView(
           caps[k] = cb.checked;
         });
         const newPass = card.querySelector<HTMLInputElement>('.prof-pass')?.value || '';
+        const jailRaw = card.querySelector<HTMLInputElement>('.prof-jail')?.value || '';
+        const fileManagerAllowedDirs = jailRaw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
         const updated: PermissionProfile = {
           ...existing,
           allowUnattended: card.querySelector<HTMLInputElement>('.prof-unatt')?.checked ?? existing.allowUnattended,
           requireTotp: card.querySelector<HTMLInputElement>('.prof-totp')?.checked ?? existing.requireTotp,
           capabilities: caps,
+          fileManagerAllowedDirs,
         };
         state.profiles = (await window.opendesk.upsertProfile(updated, newPass)) as PermissionProfile[];
         showToast(`Saved profile "${updated.name}"`, 'success');
@@ -452,19 +508,37 @@ export function renderSettingsView(
           <p>${escapeHtml(svc.details)}</p>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button id="open-deploy-dir" class="btn-primary">Open Deployment Assets Folder</button>
+            ${
+              state.platform === 'win32'
+                ? `<button id="win-svc-install" class="btn-ok">${svc.installed ? 'Reinstall' : 'Install'} Windows SYSTEM Service (UAC / Lock Screen)</button>
+                   ${svc.installed ? '<button id="win-svc-uninstall" class="btn-danger">Uninstall Windows Service</button>' : ''}`
+                : ''
+            }
           </div>
           <div class="kv-list" style="margin-top:14px;">
-            <div class="kv-row"><span>Windows Service Installer (SYSTEM)</span><code class="mono">deploy/windows/install-service.ps1</code></div>
+            <div class="kv-row"><span>Windows Session-0 SYSTEM Service Host</span><code class="mono">deploy/windows/OpenDeskService.cs + install-service.ps1</code></div>
             <div class="kv-row"><span>Windows Group Policy Templates</span><code class="mono">deploy/windows/opendesk.admx &amp; .adml</code></div>
             <div class="kv-row"><span>macOS Pre-Login LaunchDaemon &amp; Agent</span><code class="mono">deploy/macos/com.opendesk.daemon.plist</code></div>
             <div class="kv-row"><span>macOS MDM Profile (TCC / PPPC)</span><code class="mono">deploy/macos/opendesk-mdm.mobileconfig</code></div>
-            <div class="kv-row"><span>Self-Hosted Zero-Trust Relay</span><code class="mono">npm run relay:start (dist/relay/server.js)</code></div>
+            <div class="kv-row"><span>Self-Hosted Zero-Trust Relay + UDP STUN</span><code class="mono">npm run relay:start (dist/relay/server.js)</code></div>
             <div class="kv-row"><span>CLI Automation Examples</span><code class="mono">opendesk --get-id | --set-password &lt; pass.txt | --connect 10.0.0.5 --file-transfer</code></div>
           </div>
         </div>
       `;
       body.querySelector('#open-deploy-dir')?.addEventListener('click', () => {
         void window.opendesk.openDeployFolder();
+      });
+      body.querySelector('#win-svc-install')?.addEventListener('click', async () => {
+        showToast('Requesting UAC elevation to install OpenDesk Session-0 SYSTEM Service…', 'info');
+        const res = (await window.opendesk.runWindowsServiceAction('install')) as { ok: boolean; message: string };
+        showToast(res.message, res.ok ? 'success' : 'error');
+        rerender();
+      });
+      body.querySelector('#win-svc-uninstall')?.addEventListener('click', async () => {
+        showToast('Requesting UAC elevation to remove OpenDesk Windows Service…', 'info');
+        const res = (await window.opendesk.runWindowsServiceAction('uninstall')) as { ok: boolean; message: string };
+        showToast(res.message, res.ok ? 'success' : 'error');
+        rerender();
       });
     });
   } else if (state.settingsSubtab === 'audit') {

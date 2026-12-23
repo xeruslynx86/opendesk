@@ -15,6 +15,14 @@ import { generateIdentity, generateTotpSecret } from '../domain/crypto';
 import { createBuiltInProfiles } from '../domain/security';
 import { DEFAULT_OPENDESK_PORT } from '../domain/uri';
 
+const SECRET_PREFIX = 'safeStorage:v1:';
+
+export interface SecretCipher {
+  isAvailable(): boolean;
+  encrypt(plainText: string): string;
+  decrypt(cipherText: string): string;
+}
+
 export interface PersistedDatabase {
   schemaVersion: 1;
   workspaceId: string;
@@ -45,13 +53,97 @@ export function resolveDefaultDataDir(portableMode: boolean, customDir?: string)
 export class OpenDeskStore {
   private readonly dataDir: string;
   private readonly dbPath: string;
+  private secretCipher: SecretCipher | null;
   private db: PersistedDatabase;
 
-  constructor(dataDir: string, workspaceId = 'default', portableMode = false) {
+  constructor(dataDir: string, workspaceId = 'default', portableMode = false, secretCipher?: SecretCipher) {
     this.dataDir = dataDir;
+    this.secretCipher = secretCipher ?? null;
     fs.mkdirSync(this.dataDir, { recursive: true });
     this.dbPath = path.join(this.dataDir, 'opendesk-store.json');
     this.db = this.loadOrInitialize(workspaceId, portableMode);
+  }
+
+  /**
+   * Attaches (or activates after Electron `app.whenReady()`) an OS keychain cipher (e.g. Electron safeStorage).
+   * Decrypts any previously sealed fields in memory and migrates any plaintext secrets on disk to encrypted form.
+   */
+  attachSecretCipher(cipher: SecretCipher): boolean {
+    this.secretCipher = cipher;
+    if (!cipher.isAvailable()) return false;
+    this.decryptDatabaseSecretsInPlace(this.db, cipher);
+    this.save();
+    return true;
+  }
+
+  isSecretStorageEncrypted(): boolean {
+    return Boolean(this.secretCipher?.isAvailable());
+  }
+
+  private encryptSecretValue(value: string | undefined, cipher: SecretCipher): string | undefined {
+    if (!value) return value;
+    if (value.startsWith(SECRET_PREFIX)) return value;
+    return `${SECRET_PREFIX}${cipher.encrypt(value)}`;
+  }
+
+  private decryptSecretValue(value: string | undefined, cipher: SecretCipher): string | undefined {
+    if (!value || !value.startsWith(SECRET_PREFIX)) return value;
+    return cipher.decrypt(value.slice(SECRET_PREFIX.length));
+  }
+
+  private decryptDatabaseSecretsInPlace(db: PersistedDatabase, cipher: SecretCipher): boolean {
+    let hadPlaintext = false;
+    const unwrap = (val: string | undefined): string | undefined => {
+      if (!val) return val;
+      if (val.startsWith(SECRET_PREFIX)) {
+        return this.decryptSecretValue(val, cipher);
+      }
+      hadPlaintext = true;
+      return val;
+    };
+
+    db.identity.ed25519PrivateKeyPem = unwrap(db.identity.ed25519PrivateKeyPem) ?? '';
+    db.identity.tlsKeyPem = unwrap(db.identity.tlsKeyPem) ?? '';
+    if (db.settings.totp) {
+      db.settings.totp.secretBase32 = unwrap(db.settings.totp.secretBase32) ?? '';
+    }
+    if (db.settings.relay) {
+      db.settings.relay.sharedSecret = unwrap(db.settings.relay.sharedSecret);
+    }
+    if (db.settings.proxy) {
+      db.settings.proxy.password = unwrap(db.settings.proxy.password);
+    }
+    return hadPlaintext;
+  }
+
+  private buildDiskPayload(): PersistedDatabase {
+    const cipher = this.secretCipher;
+    if (!cipher || !cipher.isAvailable()) {
+      return this.db;
+    }
+    return {
+      ...this.db,
+      identity: {
+        ...this.db.identity,
+        ed25519PrivateKeyPem: this.encryptSecretValue(this.db.identity.ed25519PrivateKeyPem, cipher) ?? '',
+        tlsKeyPem: this.encryptSecretValue(this.db.identity.tlsKeyPem, cipher) ?? '',
+      },
+      settings: {
+        ...this.db.settings,
+        totp: {
+          ...this.db.settings.totp,
+          secretBase32: this.encryptSecretValue(this.db.settings.totp.secretBase32, cipher) ?? '',
+        },
+        relay: {
+          ...this.db.settings.relay,
+          sharedSecret: this.encryptSecretValue(this.db.settings.relay.sharedSecret, cipher),
+        },
+        proxy: {
+          ...this.db.settings.proxy,
+          password: this.encryptSecretValue(this.db.settings.proxy.password, cipher),
+        },
+      },
+    };
   }
 
   getDataDir(): string {
@@ -72,8 +164,11 @@ export class OpenDeskStore {
       lanDiscoveryEnabled: true,
       theme: 'system',
       qualityPreset: 'balanced',
+      codecMode: 'auto',
       scalingMode: 'shrink',
       keyboardMode: 'translate',
+      swapCmdCtrl: false,
+      autoAdaptResolution: false,
       colorDepth: 32,
       grayscale: false,
       showRemoteCursor: true,
@@ -85,6 +180,7 @@ export class OpenDeskStore {
       remotePrintPolicy: 'prompt',
       aclEnabled: false,
       requireTrustedKey: false,
+      fileManagerAllowedDirs: [],
       proxy: {
         mode: 'none',
         host: '',
@@ -95,6 +191,9 @@ export class OpenDeskStore {
         host: '',
         port: 47691,
         useTls: false,
+        rejectUnauthorized: true,
+        pinnedCertSha256: '',
+        udpHolePunch: true,
       },
       totp: {
         enabled: false,
@@ -115,6 +214,17 @@ export class OpenDeskStore {
         const parsed = JSON.parse(raw) as PersistedDatabase;
         if (parsed && parsed.identity && parsed.settings) {
           parsed.settings.portableMode = portableMode;
+          if (!parsed.settings.codecMode) {
+            parsed.settings.codecMode = 'auto';
+          }
+          parsed.settings.swapCmdCtrl = parsed.settings.swapCmdCtrl ?? false;
+          parsed.settings.autoAdaptResolution = parsed.settings.autoAdaptResolution ?? false;
+          parsed.settings.fileManagerAllowedDirs = parsed.settings.fileManagerAllowedDirs ?? [];
+          if (parsed.settings.relay) {
+            if (parsed.settings.relay.udpHolePunch === undefined) {
+              parsed.settings.relay.udpHolePunch = true;
+            }
+          }
           if (!parsed.profiles || parsed.profiles.length === 0) {
             parsed.profiles = createBuiltInProfiles();
           }
@@ -122,6 +232,15 @@ export class OpenDeskStore {
           parsed.trustedPeers = parsed.trustedPeers ?? [];
           parsed.addressBook = parsed.addressBook ?? [];
           parsed.auditLogs = parsed.auditLogs ?? [];
+
+          let shouldMigrateEncryption = false;
+          if (this.secretCipher?.isAvailable()) {
+            shouldMigrateEncryption = this.decryptDatabaseSecretsInPlace(parsed, this.secretCipher);
+          }
+          this.db = parsed;
+          if (shouldMigrateEncryption) {
+            this.save();
+          }
           return parsed;
         }
       } catch {
@@ -154,7 +273,8 @@ export class OpenDeskStore {
 
   private save(): void {
     const tmpPath = `${this.dbPath}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(this.db, null, 2), { encoding: 'utf8', mode: 0o600 });
+    const payload = this.buildDiskPayload();
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmpPath, this.dbPath);
   }
 

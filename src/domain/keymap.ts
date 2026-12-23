@@ -194,11 +194,44 @@ const DOM_CODE_TO_MAC: Record<string, number> = {
 };
 
 /**
+ * Swaps Command/Meta ↔ Control when ergonomic cross-OS shortcut mode is enabled
+ * (e.g. macOS controller pressing Cmd+C/V/Z sends Ctrl+C/V/Z to a Windows host, or vice versa).
+ */
+export function applyCmdCtrlSwap(ev: KeyInputEvent): KeyInputEvent {
+  if (!ev.swapCmdCtrl) return ev;
+
+  let code = ev.code;
+  let key = ev.key;
+  if (code === 'MetaLeft') {
+    code = 'ControlLeft';
+    key = 'Control';
+  } else if (code === 'MetaRight') {
+    code = 'ControlRight';
+    key = 'Control';
+  } else if (code === 'ControlLeft') {
+    code = 'MetaLeft';
+    key = 'Meta';
+  } else if (code === 'ControlRight') {
+    code = 'MetaRight';
+    key = 'Meta';
+  }
+
+  return {
+    ...ev,
+    code,
+    key,
+    ctrl: ev.meta,
+    meta: ev.ctrl,
+  };
+}
+
+/**
  * Translates a KeyInputEvent for a Windows host, respecting:
  * - Translate mode (Unicode character injection when no Ctrl/Alt/Meta chord) vs 1:1 Scancode mode
- * - macOS -> Windows cross-OS ergonomic mapping (Option -> Alt, Command -> Win)
+ * - Optional Cmd ↔ Ctrl swap for macOS ↔ Windows ergonomic shortcuts
  */
-export function translateKeyForWindows(ev: KeyInputEvent): TranslatedWinKey {
+export function translateKeyForWindows(rawEv: KeyInputEvent): TranslatedWinKey {
+  const ev = applyCmdCtrlSwap(rawEv);
   const mapped = DOM_CODE_TO_WIN[ev.code];
 
   if (ev.mode === 'scancode' && mapped) {
@@ -233,8 +266,10 @@ export function translateKeyForWindows(ev: KeyInputEvent): TranslatedWinKey {
 /**
  * Translates a KeyInputEvent for a macOS host, respecting:
  * - Windows -> macOS cross-OS mapping (Win -> Command, Alt -> Option, Ctrl -> Control, Backspace -> Delete)
+ * - Optional Cmd ↔ Ctrl swap for Windows ↔ macOS ergonomic shortcuts
  */
-export function translateKeyForMac(ev: KeyInputEvent): TranslatedMacKey {
+export function translateKeyForMac(rawEv: KeyInputEvent): TranslatedMacKey {
+  const ev = applyCmdCtrlSwap(rawEv);
   const macKeyCode = DOM_CODE_TO_MAC[ev.code];
   const flags = {
     command: ev.meta,

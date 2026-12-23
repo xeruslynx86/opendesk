@@ -4,6 +4,7 @@ import {
   AddressBookEntry,
   AppSettings,
   CapabilityFlags,
+  CodecMode,
   ConnectRequest,
   KeyInputEvent,
   MouseInputEvent,
@@ -52,6 +53,8 @@ const api = {
   disconnect: (sessionId: string) => ipcRenderer.invoke('opendesk:disconnect', sessionId),
   resolveConsent: (requestId: string, accepted: boolean, capabilities?: CapabilityFlags, trustPeer?: boolean) =>
     ipcRenderer.invoke('opendesk:resolve-consent', requestId, accepted, capabilities, trustPeer),
+  resolveSwitchSides: (requestId: string, accepted: boolean, capabilities?: CapabilityFlags) =>
+    ipcRenderer.invoke('opendesk:resolve-switch-sides', requestId, accepted, capabilities),
   updateSessionCapabilities: (sessionId: string, capabilities: CapabilityFlags) =>
     ipcRenderer.invoke('opendesk:update-session-caps', sessionId, capabilities),
   saveSessionComment: (auditLogId: string, comment: string, tags: string[]) =>
@@ -66,15 +69,29 @@ const api = {
     ipcRenderer.invoke('opendesk:select-display', sessionId, displayIndex),
   openMonitorPopout: (sessionId: string, displayIndex: number) =>
     ipcRenderer.invoke('opendesk:open-monitor-popout', sessionId, displayIndex),
-  setQuality: (sessionId: string, qualityPreset: QualityPreset, colorDepth: number, grayscale: boolean) =>
-    ipcRenderer.invoke('opendesk:set-quality', sessionId, qualityPreset, colorDepth, grayscale),
+  setQuality: (
+    sessionId: string,
+    qualityPreset: QualityPreset,
+    colorDepth: number,
+    grayscale: boolean,
+    codecMode?: CodecMode
+  ) => ipcRenderer.invoke('opendesk:set-quality', sessionId, qualityPreset, colorDepth, grayscale, codecMode),
   setAudioEnabled: (sessionId: string, enabled: boolean) =>
     ipcRenderer.invoke('opendesk:set-audio', sessionId, enabled),
   setRemoteInputLock: (sessionId: string, locked: boolean) =>
     ipcRenderer.invoke('opendesk:set-input-lock', sessionId, locked),
   setPrivacyMode: (sessionId: string, enabled: boolean) =>
     ipcRenderer.invoke('opendesk:set-privacy-mode', sessionId, enabled),
-  switchSides: (sessionId: string) => ipcRenderer.invoke('opendesk:switch-sides', sessionId),
+  switchSides: (sessionId: string, proposedHostCapabilities?: CapabilityFlags) =>
+    ipcRenderer.invoke('opendesk:switch-sides', sessionId, proposedHostCapabilities),
+  requestKeyframe: (sessionId: string, displayIndex: number) =>
+    ipcRenderer.send('opendesk:request-keyframe', sessionId, displayIndex),
+  requestDisplayResolution: (sessionId: string, displayIndex: number, width: number, height: number) =>
+    ipcRenderer.invoke('opendesk:request-display-res', sessionId, displayIndex, width, height),
+  restoreDisplayResolution: (sessionId: string) =>
+    ipcRenderer.invoke('opendesk:restore-display-res', sessionId),
+  runWindowsServiceAction: (action: 'install' | 'uninstall') =>
+    ipcRenderer.invoke('opendesk:win-service-action', action),
   saveScreenshot: (dataUrl: string, defaultName: string) =>
     ipcRenderer.invoke('opendesk:save-screenshot', dataUrl, defaultName),
 
@@ -91,9 +108,12 @@ const api = {
   relayWol: (sessionId: string, macAddress: string) => ipcRenderer.invoke('opendesk:relay-wol', sessionId, macAddress),
   sendRemotePrint: (sessionId: string) => ipcRenderer.invoke('opendesk:send-remote-print', sessionId),
 
-  // Headless Remote Terminal
-  startTerminal: (sessionId: string) => ipcRenderer.invoke('opendesk:term-start', sessionId),
+  // Headless Remote Terminal (Real PTY)
+  startTerminal: (sessionId: string, cols = 100, rows = 30) =>
+    ipcRenderer.invoke('opendesk:term-start', sessionId, cols, rows),
   sendTerminalInput: (sessionId: string, data: string) => ipcRenderer.send('opendesk:term-input', sessionId, data),
+  resizeTerminal: (sessionId: string, cols: number, rows: number) =>
+    ipcRenderer.send('opendesk:term-resize', sessionId, cols, rows),
   stopTerminal: (sessionId: string) => ipcRenderer.invoke('opendesk:term-stop', sessionId),
 
   // File Manager
@@ -110,8 +130,10 @@ const api = {
     ipcRenderer.invoke('opendesk:remote-delete', sessionId, targetPath),
   uploadFile: (sessionId: string, localPath: string, remoteTargetDir: string) =>
     ipcRenderer.invoke('opendesk:upload-file', sessionId, localPath, remoteTargetDir),
-  downloadFile: (sessionId: string, remoteFilePath: string, localTargetDir: string) =>
-    ipcRenderer.invoke('opendesk:download-file', sessionId, remoteFilePath, localTargetDir),
+  downloadFile: (sessionId: string, remoteFilePath: string, localTargetDir: string, isDirectory = false) =>
+    ipcRenderer.invoke('opendesk:download-file', sessionId, remoteFilePath, localTargetDir, isDirectory),
+  cancelTransfer: (sessionId: string, transferId: string) =>
+    ipcRenderer.invoke('opendesk:cancel-transfer', sessionId, transferId),
 
   // TCP Tunnels
   addForwardTunnel: (

@@ -13,6 +13,9 @@ export class MacOsInputBridge {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private ready = false;
   private queue: string[] = [];
+  private resolutionAdapted = false;
+  private stdoutBuf = '';
+  private pendingRes = new Map<string, (res: { ok: boolean; width?: number; height?: number; message?: string }) => void>();
 
   private resolveHelperCommand(): { cmd: string; args: string[] } | null {
     const candidates = [
@@ -45,17 +48,43 @@ export class MacOsInputBridge {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.proc.stdout.on('data', (chunk: Buffer) => {
-      if (chunk.toString('utf8').includes('READY')) {
-        this.ready = true;
-        for (const line of this.queue) {
-          this.proc?.stdin.write(line);
+      this.stdoutBuf += chunk.toString('utf8');
+      while (this.stdoutBuf.includes('\n')) {
+        const idx = this.stdoutBuf.indexOf('\n');
+        const line = this.stdoutBuf.slice(0, idx).trim();
+        this.stdoutBuf = this.stdoutBuf.slice(idx + 1);
+        if (line === 'READY') {
+          this.ready = true;
+          for (const queued of this.queue) {
+            this.proc?.stdin.write(queued);
+          }
+          this.queue = [];
+        } else if (line.startsWith('RES:')) {
+          const parts = line.split(':');
+          const reqId = parts[1];
+          const status = parts[2];
+          const detail = parts.slice(3).join(':');
+          const resolver = this.pendingRes.get(reqId);
+          if (resolver) {
+            this.pendingRes.delete(reqId);
+            if (status === 'OK') {
+              const [wStr, hStr] = detail.split('x');
+              this.resolutionAdapted = true;
+              resolver({ ok: true, width: Number(wStr), height: Number(hStr) });
+            } else {
+              resolver({ ok: false, message: detail || status });
+            }
+          }
         }
-        this.queue = [];
       }
     });
     this.proc.on('exit', () => {
       this.proc = null;
       this.ready = false;
+      for (const resolve of this.pendingRes.values()) {
+        resolve({ ok: false, message: 'macOS helper exited' });
+      }
+      this.pendingRes.clear();
     });
   }
 
@@ -126,9 +155,53 @@ export class MacOsInputBridge {
   }
 
   lockWorkstation(): void {
-    execFile('/usr/bin/pmset', ['displaysleepnow'], () => {
-      // best effort lock
+    // Primary: invoke macOS native SACLockScreenImmediate / Ctrl+Cmd+Q via helper
+    this.send({ op: 'special', action: 'lock-screen' });
+    // Fallback if helper isn't running: switch to Login Window immediately regardless of sleep password setting
+    if (!this.ready) {
+      execFile(
+        '/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession',
+        ['-suspend'],
+        (err) => {
+          if (err) {
+            execFile('/usr/bin/pmset', ['displaysleepnow'], () => {
+              // best effort fallback
+            });
+          }
+        }
+      );
+    }
+  }
+
+  async setDisplayResolution(
+    displayIndex: number,
+    width: number,
+    height: number
+  ): Promise<{ ok: boolean; width?: number; height?: number; message?: string }> {
+    const reqId = String(Date.now()) + '-' + Math.random().toString(36).slice(2, 6);
+    return await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingRes.delete(reqId);
+        resolve({ ok: false, message: 'Timed out adapting macOS display resolution' });
+      }, 5000);
+      this.pendingRes.set(reqId, (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+      this.send({
+        op: 'setResolution',
+        reqId,
+        displayIndex,
+        width: Math.max(800, Math.round(width)),
+        height: Math.max(600, Math.round(height)),
+      });
     });
+  }
+
+  async restoreDisplayResolution(): Promise<void> {
+    if (!this.resolutionAdapted) return;
+    this.resolutionAdapted = false;
+    this.send({ op: 'restoreResolution' });
   }
 
   async triggerPowerAction(action: 'restart' | 'restart-safemode'): Promise<{ ok: boolean; message: string }> {
@@ -150,6 +223,9 @@ export class MacOsInputBridge {
   }
 
   stop(): void {
+    if (this.resolutionAdapted) {
+      void this.restoreDisplayResolution();
+    }
     if (this.proc) {
       try {
         this.proc.stdin.end();

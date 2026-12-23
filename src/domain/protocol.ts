@@ -33,6 +33,11 @@ export enum MessageType {
   QualityConfig = 0x13,
   AudioChunk = 0x14,
   AudioControl = 0x15,
+  KeyframeRequest = 0x16,
+  UdpPunchOffer = 0x18,
+  UdpPunchAnswer = 0x19,
+  DisplayModeRequest = 0x1a,
+  DisplayModeRestore = 0x1b,
 
   // Input & Controls
   MouseInput = 0x20,
@@ -55,6 +60,11 @@ export enum MessageType {
   FileDownloadRequest = 0x37,
   FileChunk = 0x38,
   FileTransferCancel = 0x39,
+  ClipboardImage = 0x3a,
+  FileTreeRequest = 0x3b,
+  FileTreeResponse = 0x3c,
+  FileResumeQuery = 0x3d,
+  FileResumeReply = 0x3e,
 
   // Collaboration & Diagnostics
   ChatMessage = 0x40,
@@ -75,6 +85,7 @@ export enum MessageType {
   TerminalInput = 0x56,
   TerminalOutput = 0x57,
   TerminalStop = 0x58,
+  TerminalResize = 0x59,
 
   // Encrypted TCP Port Forwarding (L4 Tunnel)
   TunnelOpen = 0x60,

@@ -75,3 +75,36 @@ export function resolveDeployAssetPath(...segments: string[]): string {
   if (fs.existsSync(packaged)) return packaged;
   return path.join(process.cwd(), 'deploy', ...segments);
 }
+
+export async function runWindowsServiceAction(
+  action: 'install' | 'uninstall',
+  executablePath: string
+): Promise<{ ok: boolean; message: string }> {
+  if (process.platform !== 'win32') {
+    return { ok: false, message: 'Windows Service actions are only available on Windows.' };
+  }
+  const scriptName = action === 'install' ? 'install-service.ps1' : 'uninstall-service.ps1';
+  const scriptPath = resolveDeployAssetPath('windows', scriptName);
+  if (!fs.existsSync(scriptPath)) {
+    return { ok: false, message: `Deploy script not found: ${scriptPath}` };
+  }
+
+  return await new Promise((resolve) => {
+    const escapedScript = scriptPath.replace(/'/g, "''");
+    const escapedExe = executablePath.replace(/'/g, "''");
+    const psCmd = `Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','${escapedScript}','-ExecutablePath','${escapedExe}') -Verb RunAs -Wait`;
+    execFile('powershell.exe', ['-NoProfile', '-Command', psCmd], { windowsHide: true }, (err) => {
+      if (err) {
+        resolve({ ok: false, message: `Elevated service ${action} failed or canceled: ${err.message}` });
+      } else {
+        resolve({
+          ok: true,
+          message:
+            action === 'install'
+              ? 'OpenDesk Session-0 SYSTEM Service installed and started.'
+              : 'OpenDesk Windows Service removed.',
+        });
+      }
+    });
+  });
+}

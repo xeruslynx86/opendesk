@@ -6,6 +6,7 @@ import {
   AuditLogEntry,
   CapabilityFlags,
   ChatMessage,
+  CodecMode,
   DiscoveredPeer,
   FileEntry,
   IdentityData,
@@ -33,7 +34,11 @@ export interface SessionUiState {
   summary: ActiveSessionSummary;
   scalingMode: ScalingMode;
   keyboardMode: 'translate' | 'scancode';
+  swapCmdCtrl: boolean;
+  autoAdaptResolution: boolean;
   qualityPreset: 'best' | 'balanced' | 'fast';
+  codecMode: CodecMode;
+  activeCodecLabel: string;
   grayscale: boolean;
   audioMuted: boolean;
   whiteboardEnabled: boolean;
@@ -50,10 +55,15 @@ export interface SessionUiState {
   localEntries: FileEntry[];
   remoteDir: string;
   remoteEntries: FileEntry[];
+  selectedLocalPaths: Set<string>;
+  selectedRemotePaths: Set<string>;
   transfers: Map<string, FileTransferState>;
   fps: number;
   frameCountWindow: number;
   lastFpsSampleMs: number;
+  rttMs: number;
+  transportMode: 'tcp' | 'udp-p2p';
+  adaptiveBitrateKbps?: number;
   canvasWidth: number;
   canvasHeight: number;
 }
@@ -71,6 +81,7 @@ export interface AppState {
   listenPort: number;
   platform: PlatformOS;
   version: string;
+  secretStorageEncrypted: boolean;
   relayConnected: boolean;
   relayHost: string;
   activeTab: string; // 'dashboard' | 'recordings' | 'settings' | `session:${id}`
@@ -118,7 +129,8 @@ export function createInitialState(): AppState {
     localIps: [],
     listenPort: 47690,
     platform: 'win32',
-    version: '1.0.0',
+    version: '1.1.0',
+    secretStorageEncrypted: false,
     relayConnected: false,
     relayHost: '',
     activeTab: popoutSessionId ? `session:${popoutSessionId}` : 'dashboard',

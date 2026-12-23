@@ -12,6 +12,8 @@ import {
   IncomingConsentRequest,
   RecordingMetadata,
   SessionMode,
+  SessionStatsUpdate,
+  SwitchSidesConsentRequest,
   SystemInfoSnapshot,
   TailscalePeer,
   TailscaleStatusSnapshot,
@@ -22,6 +24,7 @@ import { AppState, CAPABILITY_LABELS, createInitialState, SessionUiState } from 
 import {
   disposeSessionCanvases,
   drawIncomingScreenFrame,
+  formatTelemetryLabel,
   loadLocalFiles,
   playAudioChunk,
   redrawWhiteboard,
@@ -29,6 +32,7 @@ import {
 } from './session-view';
 import { renderSettingsView } from './settings-view';
 import { renderRecordingsView } from './recordings-view';
+import { renderAnsiToHtml } from './terminal-renderer';
 import { escapeHtml, formatId, shortFingerprint, showToast } from './utils';
 
 const state: AppState = createInitialState();
@@ -49,7 +53,11 @@ function createSessionUi(summary: ActiveSessionSummary): SessionUiState {
     summary,
     scalingMode: state.settings?.scalingMode ?? 'shrink',
     keyboardMode: state.settings?.keyboardMode ?? 'translate',
+    swapCmdCtrl: state.settings?.swapCmdCtrl ?? false,
+    autoAdaptResolution: state.settings?.autoAdaptResolution ?? false,
     qualityPreset: state.settings?.qualityPreset ?? 'balanced',
+    codecMode: state.settings?.codecMode ?? 'auto',
+    activeCodecLabel: '',
     grayscale: state.settings?.grayscale ?? false,
     audioMuted: false,
     whiteboardEnabled: false,
@@ -65,10 +73,15 @@ function createSessionUi(summary: ActiveSessionSummary): SessionUiState {
     localEntries: [],
     remoteDir: '',
     remoteEntries: [],
+    selectedLocalPaths: new Set(),
+    selectedRemotePaths: new Set(),
     transfers: new Map(),
     fps: 0,
     frameCountWindow: 0,
     lastFpsSampleMs: performance.now(),
+    rttMs: summary.rttMs ?? 0,
+    transportMode: summary.transportMode ?? 'tcp',
+    adaptiveBitrateKbps: summary.adaptiveBitrateKbps,
     canvasWidth: 1280,
     canvasHeight: 720,
   };
@@ -691,6 +704,139 @@ function showConsentModal(req: IncomingConsentRequest): void {
   });
 }
 
+function showSwitchSidesModal(req: SwitchSidesConsentRequest): void {
+  const backdrop = document.getElementById('modal-backdrop')!;
+  backdrop.classList.remove('hidden');
+  const becomingHost = req.proposedRole === 'host';
+  backdrop.innerHTML = `
+    <div class="modal-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <h3 style="margin:0;">Switch Sides Request</h3>
+        <span class="status-pill ${becomingHost ? 'status-warn' : 'status-ok'}">
+          ${becomingHost ? 'Remote Wants Control of THIS Desk' : 'Switch to Controlling Remote'}
+        </span>
+      </div>
+      <p class="muted" style="margin:0;">
+        ${
+          becomingHost
+            ? `<strong>${escapeHtml(req.peerAlias)}</strong> is requesting to reverse session roles so they can view and control <strong>your screen</strong>. Choose which permissions to grant before accepting.`
+            : `<strong>${escapeHtml(req.peerAlias)}</strong> is offering to reverse session roles so you become the controller of their desk.`
+        }
+      </p>
+      <div class="kv-list" style="margin-top:0;">
+        <div class="kv-row"><span>Peer</span><strong>${escapeHtml(req.peerAlias)} (${escapeHtml(formatId(req.peerId))})</strong></div>
+        <div class="kv-row"><span>Address</span><span class="mono">${escapeHtml(req.peerAddress)} (${escapeHtml(req.peerOs)})</span></div>
+        <div class="kv-row"><span>Ed25519 Fingerprint</span><span class="mono" style="font-size:11px;">${escapeHtml(shortFingerprint(req.peerFingerprint))}</span></div>
+      </div>
+
+      ${
+        becomingHost
+          ? `<div>
+              <strong style="font-size:12px;">Permissions to Grant (Live Toggleable)</strong>
+              <div class="cap-grid" style="margin-top:8px;">
+                ${ALL_CAPABILITY_KEYS.map(
+                  (key) => `
+                  <label class="checkbox-row">
+                    <input type="checkbox" class="switch-cap" data-cap="${key}" ${req.capabilities[key] ? 'checked' : ''} />
+                    ${CAPABILITY_LABELS[key]}
+                  </label>
+                `
+                ).join('')}
+              </div>
+            </div>`
+          : ''
+      }
+
+      <div class="modal-actions">
+        <button id="switch-decline" class="btn-danger">Decline</button>
+        <button id="switch-accept" class="btn-ok">Accept Switch Sides</button>
+      </div>
+    </div>
+  `;
+
+  backdrop.querySelector('#switch-decline')?.addEventListener('click', () => {
+    void window.opendesk.resolveSwitchSides(req.requestId, false);
+    closeModal();
+  });
+
+  backdrop.querySelector('#switch-accept')?.addEventListener('click', () => {
+    let caps: CapabilityFlags | undefined;
+    if (becomingHost) {
+      caps = { ...req.capabilities };
+      backdrop.querySelectorAll<HTMLInputElement>('.switch-cap').forEach((cb) => {
+        caps![cb.dataset.cap as keyof CapabilityFlags] = cb.checked;
+      });
+    }
+    void window.opendesk.resolveSwitchSides(req.requestId, true, caps);
+    closeModal();
+  });
+}
+
+function showOutgoingSwitchSidesModal(session: SessionUiState): void {
+  const backdrop = document.getElementById('modal-backdrop')!;
+  backdrop.classList.remove('hidden');
+  const sid = session.summary.sessionId;
+  const becomingHost = session.summary.role === 'controller';
+  const defaultProfile =
+    state.profiles.find((p) => p.id === (state.settings?.defaultProfileId ?? 'default')) ?? state.profiles[0];
+  const initialCaps: CapabilityFlags = defaultProfile
+    ? { ...defaultProfile.capabilities }
+    : { ...session.summary.capabilities };
+
+  backdrop.innerHTML = `
+    <div class="modal-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <h3 style="margin:0;">Confirm Switch Sides</h3>
+        <span class="status-pill ${becomingHost ? 'status-warn' : 'status-ok'}">
+          ${becomingHost ? 'You Will Become Host (Sharing THIS Desk)' : 'Request Control of Remote Desk'}
+        </span>
+      </div>
+      <p class="muted" style="margin:0;">
+        ${
+          becomingHost
+            ? `You are about to offer <strong>${escapeHtml(session.summary.peerAlias)}</strong> access to <strong>your own screen</strong>. Choose the exact permissions to grant before sending the request.`
+            : `Ask <strong>${escapeHtml(session.summary.peerAlias)}</strong> to switch roles so you control their screen instead (they must explicitly accept on their end).`
+        }
+      </p>
+      ${
+        becomingHost
+          ? `<div>
+              <strong style="font-size:12px;">Permissions to Grant Once Accepted</strong>
+              <div class="cap-grid" style="margin-top:8px;">
+                ${ALL_CAPABILITY_KEYS.map(
+                  (key) => `
+                  <label class="checkbox-row">
+                    <input type="checkbox" class="out-switch-cap" data-cap="${key}" ${initialCaps[key] ? 'checked' : ''} />
+                    ${CAPABILITY_LABELS[key]}
+                  </label>
+                `
+                ).join('')}
+              </div>
+            </div>`
+          : ''
+      }
+      <div class="modal-actions">
+        <button id="out-switch-cancel" class="btn-ghost">Cancel</button>
+        <button id="out-switch-send" class="${becomingHost ? 'btn-ok' : 'btn-primary'}">Send Switch Sides Request</button>
+      </div>
+    </div>
+  `;
+
+  backdrop.querySelector('#out-switch-cancel')?.addEventListener('click', () => closeModal());
+  backdrop.querySelector('#out-switch-send')?.addEventListener('click', () => {
+    let caps: CapabilityFlags | undefined;
+    if (becomingHost) {
+      caps = { ...initialCaps };
+      backdrop.querySelectorAll<HTMLInputElement>('.out-switch-cap').forEach((cb) => {
+        caps![cb.dataset.cap as keyof CapabilityFlags] = cb.checked;
+      });
+    }
+    void window.opendesk.switchSides(sid, caps);
+    showToast('Switch Sides request sent — waiting for peer approval…', 'info');
+    closeModal();
+  });
+}
+
 function openAddDeviceModal(): void {
   const backdrop = document.getElementById('modal-backdrop')!;
   backdrop.classList.remove('hidden');
@@ -793,7 +939,7 @@ function render(): void {
     const sid = state.activeTab.slice('session:'.length);
     const session = state.sessions.get(sid);
     if (session) {
-      renderSessionView(root, session, state, render);
+      renderSessionView(root, session, state, render, showOutgoingSwitchSidesModal);
       return;
     }
     state.activeTab = 'dashboard';
@@ -828,6 +974,19 @@ function subscribeIpcEvents(): void {
 
   window.opendesk.on('opendesk:consent-expired', () => closeModal());
 
+  window.opendesk.on('opendesk:switch-sides-request', (req: unknown) => {
+    if (!state.popoutSessionId) {
+      showSwitchSidesModal(req as SwitchSidesConsentRequest);
+    }
+  });
+
+  window.opendesk.on('opendesk:switch-sides-expired', () => closeModal());
+
+  window.opendesk.on('opendesk:switch-sides-declined', (payload: unknown) => {
+    const p = payload as { sessionId: string; reason?: string };
+    showToast(p.reason || 'Remote peer declined Switch Sides', 'info');
+  });
+
   window.opendesk.on('opendesk:session-started', (summary: unknown) => {
     openSessionTab(summary as ActiveSessionSummary);
   });
@@ -856,10 +1015,17 @@ function subscribeIpcEvents(): void {
 
   window.opendesk.on('opendesk:screen-frame', (payload: unknown) => {
     const p = payload as { sessionId: string; header: FrameHeader; bytes: Uint8Array };
-    const ui = state.sessions.get(p.sessionId);
-    if (ui) {
-      drawIncomingScreenFrame(ui, p.header, p.bytes);
+    if (state.popoutSessionId) {
+      if (p.sessionId !== state.popoutSessionId || p.header.displayIndex !== state.popoutDisplayIndex) {
+        return;
+      }
     }
+    const ui = state.sessions.get(p.sessionId);
+    if (!ui) return;
+    if (!state.popoutSessionId && p.header.displayIndex !== ui.summary.activeDisplayIndex) {
+      return;
+    }
+    drawIncomingScreenFrame(ui, p.header, p.bytes);
   });
 
   window.opendesk.on('opendesk:audio-chunk', (payload: unknown) => {
@@ -968,8 +1134,25 @@ function subscribeIpcEvents(): void {
       if (ui.terminalText.length > 60_000) ui.terminalText = ui.terminalText.slice(-60_000);
       const outEl = document.getElementById(`term-out-${p.sessionId}`);
       if (outEl) {
-        outEl.textContent = ui.terminalText;
+        outEl.innerHTML = renderAnsiToHtml(ui.terminalText);
         outEl.scrollTop = outEl.scrollHeight;
+      }
+    }
+  });
+
+  window.opendesk.on('opendesk:session-stats', (payload: unknown) => {
+    const p = payload as SessionStatsUpdate;
+    const ui = state.sessions.get(p.sessionId);
+    if (ui) {
+      ui.rttMs = p.rttMs;
+      ui.transportMode = p.transportMode;
+      ui.adaptiveBitrateKbps = p.adaptiveBitrateKbps;
+      ui.summary.rttMs = p.rttMs;
+      ui.summary.transportMode = p.transportMode;
+      ui.summary.adaptiveBitrateKbps = p.adaptiveBitrateKbps;
+      const fpsEl = document.getElementById(`fps-${p.sessionId}`);
+      if (fpsEl) {
+        fpsEl.textContent = formatTelemetryLabel(ui);
       }
     }
   });
@@ -999,6 +1182,7 @@ async function init(): Promise<void> {
     localIps: string[];
     platform: AppState['platform'];
     version: string;
+    secretStorageEncrypted?: boolean;
   };
 
   state.identity = boot.identity;
@@ -1013,6 +1197,7 @@ async function init(): Promise<void> {
   state.localIps = boot.localIps;
   state.platform = boot.platform;
   state.version = boot.version;
+  state.secretStorageEncrypted = Boolean(boot.secretStorageEncrypted);
 
   for (const s of boot.activeSessions) {
     state.sessions.set(s.sessionId, createSessionUi(s));

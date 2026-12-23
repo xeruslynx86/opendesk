@@ -1,10 +1,13 @@
 import Foundation
 import CoreGraphics
 import ApplicationServices
+import Darwin
 
 // OpenDesk macOS Native Input & Accessibility Helper
 // Compile universal binary on macOS:
 //   swiftc -O deploy/macos/opendesk-helper.swift -o deploy/macos/opendesk-helper
+
+let OPENDESK_EVENT_MAGIC: Int64 = 0x4F44_534B // "ODSK"
 
 struct InputCommand: Decodable {
     let op: String
@@ -22,6 +25,221 @@ struct InputCommand: Decodable {
     let shift: Bool?
     let action: String?
     let locked: Bool?
+    let reqId: String?
+    let displayIndex: Int?
+    let width: Int?
+    let height: Int?
+}
+
+final class DisplayModeManager {
+    static let shared = DisplayModeManager()
+    private var savedDisplayId: CGDirectDisplayID?
+    private var savedMode: CGDisplayMode?
+
+    func setBestResolution(displayIndex: Int, reqW: Int, reqH: Int) -> String {
+        var displayCount: UInt32 = 0
+        var activeDisplays = [CGDirectDisplayID](repeating: 0, count: 16)
+        CGGetActiveDisplayList(16, &activeDisplays, &displayCount)
+        let idx = max(0, min(displayIndex, Int(displayCount) - 1))
+        let displayId = displayCount > 0 ? activeDisplays[idx] : CGMainDisplayID()
+
+        if savedDisplayId == nil, let cur = CGDisplayCopyDisplayMode(displayId) {
+            savedDisplayId = displayId
+            savedMode = cur
+        }
+
+        let options: CFDictionary = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue!] as CFDictionary
+        guard let modes = CGDisplayCopyAllDisplayModes(displayId, options) as? [CGDisplayMode] else {
+            return "ERR:NO_MODES"
+        }
+
+        let targetAspect = Double(reqW) / Double(max(1, reqH))
+        var bestMode: CGDisplayMode?
+        var bestScore = Double.greatestFiniteMagnitude
+
+        for m in modes {
+            if !m.isUsableForDesktopGUI() { continue }
+            let w = m.width
+            let h = m.height
+            if w < 800 || h < 600 { continue }
+            let aspect = Double(w) / Double(max(1, h))
+            let score = Double(abs(w - reqW) + abs(h - reqH)) + abs(aspect - targetAspect) * 600.0
+            if score < bestScore {
+                bestScore = score
+                bestMode = m
+            }
+        }
+
+        guard let chosen = bestMode else { return "ERR:NO_MATCH" }
+        var config: CGDisplayConfigRef?
+        if CGBeginDisplayConfiguration(&config) != .success || config == nil {
+            return "ERR:BEGIN_CFG"
+        }
+        CGConfigureDisplayWithDisplayMode(config, displayId, chosen, nil)
+        let status = CGCompleteDisplayConfiguration(config, .forSession)
+        if status != .success {
+            return "ERR:APPLY_\(status.rawValue)"
+        }
+        return "OK:\(chosen.width)x\(chosen.height)"
+    }
+
+    func restore() {
+        guard let did = savedDisplayId, let mode = savedMode else { return }
+        var config: CGDisplayConfigRef?
+        if CGBeginDisplayConfiguration(&config) == .success, config != nil {
+            CGConfigureDisplayWithDisplayMode(config, did, mode, nil)
+            CGCompleteDisplayConfiguration(config, .forSession)
+        }
+        savedDisplayId = nil
+        savedMode = nil
+    }
+}
+
+final class InputBlocker {
+    static let shared = InputBlocker()
+    private let lock = NSLock()
+    private var enabled = false
+    private var eventTap: CFMachPort?
+    private var runLoop: CFRunLoop?
+    private var thread: Thread?
+
+    func setBlocked(_ blocked: Bool) {
+        lock.lock()
+        let wasEnabled = enabled
+        enabled = blocked
+        let tap = eventTap
+        lock.unlock()
+
+        if blocked && !wasEnabled {
+            startTapIfNeeded()
+        } else if let tap = tap {
+            CGEvent.tapEnable(tap: tap, enable: blocked)
+        }
+    }
+
+    func isBlocked() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return enabled
+    }
+
+    func reenableTapIfNeeded() {
+        lock.lock()
+        let shouldEnable = enabled
+        let tap = eventTap
+        lock.unlock()
+        if shouldEnable, let tap = tap {
+            CGEvent.tapEnable(tap: tap, enable: true)
+        }
+    }
+
+    private func startTapIfNeeded() {
+        lock.lock()
+        if eventTap != nil {
+            if let tap = eventTap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+
+        let worker = Thread { [weak self] in
+            guard let self = self else { return }
+            let maskTypes: [CGEventType] = [
+                .keyDown,
+                .keyUp,
+                .flagsChanged,
+                .leftMouseDown,
+                .leftMouseUp,
+                .rightMouseDown,
+                .rightMouseUp,
+                .otherMouseDown,
+                .otherMouseUp,
+                .mouseMoved,
+                .leftMouseDragged,
+                .rightMouseDragged,
+                .otherMouseDragged,
+                .scrollWheel,
+            ]
+            var mask: CGEventMask = 0
+            for t in maskTypes {
+                mask |= (1 << t.rawValue)
+            }
+
+            let callback: CGEventTapCallBack = { _, type, event, _ in
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    InputBlocker.shared.reenableTapIfNeeded()
+                    return Unmanaged.passUnretained(event)
+                }
+                if !InputBlocker.shared.isBlocked() {
+                    return Unmanaged.passUnretained(event)
+                }
+                // Allow OpenDesk's own injected remote operator events through while blocking physical input
+                if event.getIntegerValueField(.eventSourceUserData) == OPENDESK_EVENT_MAGIC {
+                    return Unmanaged.passUnretained(event)
+                }
+                return nil
+            }
+
+            guard let tap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: mask,
+                callback: callback,
+                userInfo: nil
+            ) else {
+                return
+            }
+
+            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+            let rl = CFRunLoopGetCurrent()
+
+            self.lock.lock()
+            self.eventTap = tap
+            self.runLoop = rl
+            let shouldEnable = self.enabled
+            self.lock.unlock()
+
+            CFRunLoopAddSource(rl, source, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: shouldEnable)
+            CFRunLoopRun()
+        }
+        lock.lock()
+        thread = worker
+        lock.unlock()
+        worker.start()
+    }
+}
+
+func postTaggedEvent(_ ev: CGEvent) {
+    ev.setIntegerValueField(.eventSourceUserData, value: OPENDESK_EVENT_MAGIC)
+    ev.post(tap: .cghidEventTap)
+}
+
+func postKeyChord(virtualKey: CGKeyCode, flags: CGEventFlags) {
+    if let down = CGEvent(keyboardEventSource: nil, virtualKey: virtualKey, keyDown: true),
+       let up = CGEvent(keyboardEventSource: nil, virtualKey: virtualKey, keyDown: false) {
+        down.flags = flags
+        up.flags = flags
+        postTaggedEvent(down)
+        postTaggedEvent(up)
+    }
+}
+
+func lockScreenImmediately() {
+    typealias SACLockScreenImmediateFn = @convention(c) () -> Void
+    if let handle = dlopen("/System/Library/PrivateFrameworks/login.framework/login", RTLD_LAZY) {
+        defer { dlclose(handle) }
+        if let sym = dlsym(handle, "SACLockScreenImmediate") {
+            let fn = unsafeBitCast(sym, to: SACLockScreenImmediateFn.self)
+            fn()
+            return
+        }
+    }
+    // Fallback: macOS standard Lock Screen shortcut (Control + Command + Q)
+    postKeyChord(virtualKey: 0x0C, flags: [.maskCommand, .maskControl])
 }
 
 func mouseTypes(for btn: String?, down: Bool) -> (CGEventType, CGMouseButton) {
@@ -40,17 +258,17 @@ func handleCommand(_ cmd: InputCommand) {
     switch cmd.op {
     case "move":
         if let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
-            ev.post(tap: .cghidEventTap)
+            postTaggedEvent(ev)
         }
     case "mousedown":
         let (etype, mbtn) = mouseTypes(for: cmd.btn, down: true)
         if let ev = CGEvent(mouseEventSource: nil, mouseType: etype, mouseCursorPosition: pt, mouseButton: mbtn) {
-            ev.post(tap: .cghidEventTap)
+            postTaggedEvent(ev)
         }
     case "mouseup":
         let (etype, mbtn) = mouseTypes(for: cmd.btn, down: false)
         if let ev = CGEvent(mouseEventSource: nil, mouseType: etype, mouseCursorPosition: pt, mouseButton: mbtn) {
-            ev.post(tap: .cghidEventTap)
+            postTaggedEvent(ev)
         }
     case "wheel":
         if let ev = CGEvent(
@@ -61,7 +279,7 @@ func handleCommand(_ cmd: InputCommand) {
             wheel2: cmd.deltaX ?? 0,
             wheel3: 0
         ) {
-            ev.post(tap: .cghidEventTap)
+            postTaggedEvent(ev)
         }
     case "key":
         let isDown = cmd.down ?? true
@@ -77,18 +295,39 @@ func handleCommand(_ cmd: InputCommand) {
                 var chars = Array(uni.utf16)
                 ev.keyboardSetUnicodeString(stringLength: chars.count, unicodeString: &chars)
             }
-            ev.post(tap: .cghidEventTap)
+            postTaggedEvent(ev)
         }
+    case "blockInput":
+        InputBlocker.shared.setBlocked(cmd.locked ?? false)
+    case "setResolution":
+        let reqId = cmd.reqId ?? "0"
+        let res = DisplayModeManager.shared.setBestResolution(
+            displayIndex: cmd.displayIndex ?? 0,
+            reqW: cmd.width ?? 1920,
+            reqH: cmd.height ?? 1080
+        )
+        print("RES:\(reqId):\(res)")
+        fflush(stdout)
+    case "restoreResolution":
+        DisplayModeManager.shared.restore()
     case "special":
-        if cmd.action == "alt-tab" {
-            // Command+Tab app switcher on macOS
-            if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0x30, keyDown: true),
-               let up = CGEvent(keyboardEventSource: nil, virtualKey: 0x30, keyDown: false) {
-                down.flags = [.maskCommand]
-                up.flags = [.maskCommand]
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
-            }
+        switch cmd.action {
+        case "alt-tab":
+            // Command+Tab app switcher
+            postKeyChord(virtualKey: 0x30, flags: [.maskCommand])
+        case "win-cmd":
+            // Command+Space Spotlight launcher
+            postKeyChord(virtualKey: 0x31, flags: [.maskCommand])
+        case "print-screen":
+            // Command+Shift+3 full screen capture
+            postKeyChord(virtualKey: 0x14, flags: [.maskCommand, .maskShift])
+        case "task-manager", "ctrl-alt-del":
+            // Command+Option+Escape Force Quit Applications dialog
+            postKeyChord(virtualKey: 0x35, flags: [.maskCommand, .maskAlternate])
+        case "lock-screen":
+            lockScreenImmediately()
+        default:
+            break
         }
     default:
         break

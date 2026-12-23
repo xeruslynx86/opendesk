@@ -55,6 +55,127 @@ public static class OpenDeskWin32 {
     [DllImport("sas.dll")]
     public static extern void SendSAS(bool asUser);
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct DEVMODE {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string dmDeviceName;
+        public ushort dmSpecVersion;
+        public ushort dmDriverVersion;
+        public ushort dmSize;
+        public ushort dmDriverExtra;
+        public uint dmFields;
+        public int dmPositionX;
+        public int dmPositionY;
+        public uint dmDisplayOrientation;
+        public uint dmDisplayFixedOutput;
+        public short dmColor;
+        public short dmDuplex;
+        public short dmYResolution;
+        public short dmTTOption;
+        public short dmCollate;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string dmFormName;
+        public ushort dmLogPixels;
+        public uint dmBitsPerPel;
+        public uint dmPelsWidth;
+        public uint dmPelsHeight;
+        public uint dmDisplayFlags;
+        public uint dmDisplayFrequency;
+        public uint dmICMMethod;
+        public uint dmICMIntent;
+        public uint dmMediaType;
+        public uint dmDitherType;
+        public uint dmReserved1;
+        public uint dmReserved2;
+        public uint dmPanningWidth;
+        public uint dmPanningHeight;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct DISPLAY_DEVICE {
+        public int cb;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string DeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string DeviceString;
+        public uint StateFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string DeviceID;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string DeviceKey;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern bool EnumDisplayDevicesW(string lpDevice, uint iDevNum, ref DISPLAY_DEVICE lpDisplayDevice, uint dwFlags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern bool EnumDisplaySettingsW(string lpszDeviceName, int iModeNum, ref DEVMODE lpDevMode);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int ChangeDisplaySettingsExW(string lpszDeviceName, ref DEVMODE lpDevMode, IntPtr hwnd, uint dwflags, IntPtr lParam);
+
+    private static string savedDeviceName = null;
+    private static DEVMODE savedDevMode;
+    private static bool hasSavedMode = false;
+
+    public static string GetDisplayDeviceName(int displayIndex) {
+        int activeIdx = 0;
+        for (uint i = 0; i < 32; i++) {
+            DISPLAY_DEVICE dd = new DISPLAY_DEVICE();
+            dd.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));
+            if (!EnumDisplayDevicesW(null, i, ref dd, 0)) break;
+            if ((dd.StateFlags & 0x1) != 0) { // DISPLAY_DEVICE_ATTACHED_TO_DESKTOP
+                if (activeIdx == displayIndex) return dd.DeviceName;
+                activeIdx++;
+            }
+        }
+        return null;
+    }
+
+    public static string SetBestResolution(int displayIndex, int reqW, int reqH) {
+        string devName = GetDisplayDeviceName(displayIndex);
+        DEVMODE current = new DEVMODE();
+        current.dmSize = (ushort)Marshal.SizeOf(typeof(DEVMODE));
+        if (!EnumDisplaySettingsW(devName, -1, ref current)) return "ERR:ENUM_CURRENT";
+        if (!hasSavedMode) {
+            savedDeviceName = devName;
+            savedDevMode = current;
+            hasSavedMode = true;
+        }
+        DEVMODE best = current;
+        double bestScore = double.MaxValue;
+        bool found = false;
+        double targetAspect = (double)reqW / Math.Max(1, reqH);
+        for (int i = 0; i < 512; i++) {
+            DEVMODE mode = new DEVMODE();
+            mode.dmSize = (ushort)Marshal.SizeOf(typeof(DEVMODE));
+            if (!EnumDisplaySettingsW(devName, i, ref mode)) break;
+            if (mode.dmPelsWidth < 800 || mode.dmPelsHeight < 600) continue;
+            if (mode.dmBitsPerPel < 32) continue;
+            double aspect = (double)mode.dmPelsWidth / Math.Max(1, mode.dmPelsHeight);
+            double score = Math.Abs((int)mode.dmPelsWidth - reqW) + Math.Abs((int)mode.dmPelsHeight - reqH) + Math.Abs(aspect - targetAspect) * 600.0;
+            if (mode.dmDisplayFrequency >= 60) score -= 5.0;
+            if (score < bestScore) {
+                bestScore = score;
+                best = mode;
+                found = true;
+            }
+        }
+        if (!found) return "ERR:NO_MODE";
+        best.dmFields = 0x00080000 | 0x00100000; // DM_PELSWIDTH | DM_PELSHEIGHT
+        int res = ChangeDisplaySettingsExW(devName, ref best, IntPtr.Zero, 0, IntPtr.Zero);
+        if (res != 0) return "ERR:CHANGE_" + res;
+        return "OK:" + best.dmPelsWidth + "x" + best.dmPelsHeight;
+    }
+
+    public static void RestoreResolution() {
+        if (!hasSavedMode) return;
+        DEVMODE orig = savedDevMode;
+        orig.dmFields = 0x00080000 | 0x00100000;
+        ChangeDisplaySettingsExW(savedDeviceName, ref orig, IntPtr.Zero, 0, IntPtr.Zero);
+        hasSavedMode = false;
+    }
+
     public const uint INPUT_MOUSE = 0;
     public const uint INPUT_KEYBOARD = 1;
 
@@ -195,6 +316,14 @@ while ($true) {
             "blockInput" {
                 [OpenDeskWin32]::BlockInput([bool]$cmd.locked) | Out-Null
             }
+            "setResolution" {
+                $r = [OpenDeskWin32]::SetBestResolution([int]$cmd.displayIndex, [int]$cmd.width, [int]$cmd.height)
+                [Console]::Out.WriteLine("RES:$($cmd.reqId):$r")
+                [Console]::Out.Flush()
+            }
+            "restoreResolution" {
+                [OpenDeskWin32]::RestoreResolution()
+            }
         }
     } catch {}
 }
@@ -205,6 +334,9 @@ export class Win32InputBridge {
   private ready = false;
   private queue: string[] = [];
   private inputLocked = false;
+  private resolutionAdapted = false;
+  private pendingRes = new Map<string, (res: { ok: boolean; width?: number; height?: number; message?: string }) => void>();
+  private stdoutBuf = '';
 
   start(): void {
     if (this.proc) return;
@@ -215,12 +347,34 @@ export class Win32InputBridge {
     });
 
     this.proc.stdout.on('data', (chunk: Buffer) => {
-      if (chunk.toString('utf8').includes('READY')) {
-        this.ready = true;
-        for (const line of this.queue) {
-          this.proc?.stdin.write(line);
+      this.stdoutBuf += chunk.toString('utf8');
+      while (this.stdoutBuf.includes('\n')) {
+        const idx = this.stdoutBuf.indexOf('\n');
+        const line = this.stdoutBuf.slice(0, idx).trim();
+        this.stdoutBuf = this.stdoutBuf.slice(idx + 1);
+        if (line === 'READY') {
+          this.ready = true;
+          for (const queued of this.queue) {
+            this.proc?.stdin.write(queued);
+          }
+          this.queue = [];
+        } else if (line.startsWith('RES:')) {
+          const parts = line.split(':');
+          const reqId = parts[1];
+          const status = parts[2];
+          const detail = parts.slice(3).join(':');
+          const resolver = this.pendingRes.get(reqId);
+          if (resolver) {
+            this.pendingRes.delete(reqId);
+            if (status === 'OK') {
+              const [wStr, hStr] = detail.split('x');
+              this.resolutionAdapted = true;
+              resolver({ ok: true, width: Number(wStr), height: Number(hStr) });
+            } else {
+              resolver({ ok: false, message: detail || status });
+            }
+          }
         }
-        this.queue = [];
       }
     });
 
@@ -228,6 +382,10 @@ export class Win32InputBridge {
       this.proc = null;
       this.ready = false;
       this.inputLocked = false;
+      for (const resolve of this.pendingRes.values()) {
+        resolve({ ok: false, message: 'Win32 helper exited' });
+      }
+      this.pendingRes.clear();
     });
   }
 
@@ -300,6 +458,37 @@ export class Win32InputBridge {
     this.send({ op: 'special', action: 'lock-screen' });
   }
 
+  async setDisplayResolution(
+    displayIndex: number,
+    width: number,
+    height: number
+  ): Promise<{ ok: boolean; width?: number; height?: number; message?: string }> {
+    const reqId = String(Date.now()) + '-' + Math.random().toString(36).slice(2, 6);
+    return await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingRes.delete(reqId);
+        resolve({ ok: false, message: 'Timed out adapting Windows display resolution' });
+      }, 5000);
+      this.pendingRes.set(reqId, (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+      this.send({
+        op: 'setResolution',
+        reqId,
+        displayIndex,
+        width: Math.max(800, Math.round(width)),
+        height: Math.max(600, Math.round(height)),
+      });
+    });
+  }
+
+  async restoreDisplayResolution(): Promise<void> {
+    if (!this.resolutionAdapted) return;
+    this.resolutionAdapted = false;
+    this.send({ op: 'restoreResolution' });
+  }
+
   async triggerPowerAction(action: 'restart' | 'restart-safemode'): Promise<{ ok: boolean; message: string }> {
     if (action === 'restart') {
       return await new Promise((resolve) => {
@@ -348,6 +537,9 @@ export class Win32InputBridge {
   stop(): void {
     if (this.inputLocked) {
       this.setInputLock(false);
+    }
+    if (this.resolutionAdapted) {
+      void this.restoreDisplayResolution();
     }
     if (this.proc) {
       try {
