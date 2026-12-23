@@ -9,7 +9,7 @@ APP_NAME = "OpenDesk"
 BUNDLE_ID = "org.opendesk.desktop"
 
 with open(os.path.join(os.path.dirname(__file__), "..", "package.json"), "r", encoding="utf-8") as _pkg_f:
-    VERSION = json.load(_pkg_f).get("version", "1.2.0")
+    VERSION = json.load(_pkg_f).get("version", "1.2.1")
 
 HELPER_MAP = [
     ("Electron Helper (Renderer).app", "OpenDesk Helper (Renderer).app", "Electron Helper (Renderer)", "OpenDesk Helper (Renderer)", f"{BUNDLE_ID}.helper.Renderer"),

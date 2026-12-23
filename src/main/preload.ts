@@ -62,6 +62,7 @@ const api = {
     ipcRenderer.invoke('opendesk:send-wol', macAddress, broadcastAddress),
   createShortcutFile: (shortcut: OpenDeskShortcut) => ipcRenderer.invoke('opendesk:create-shortcut', shortcut),
   copyText: (text: string) => ipcRenderer.invoke('opendesk:copy-text', text),
+  syncClipboardNow: (sessionId?: string) => ipcRenderer.invoke('opendesk:sync-clipboard-now', sessionId),
 
   // In-App Live Updater (OTA + In-Place Binary)
   checkForUpdates: () => ipcRenderer.invoke('opendesk:check-updates'),

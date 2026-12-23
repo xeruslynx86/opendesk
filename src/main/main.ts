@@ -12,6 +12,7 @@ import {
   shell,
   Tray,
 } from 'electron';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -256,6 +257,28 @@ const sessionManager = new SessionManager(store, osBridge, {
   getDisplays,
   getClipboardText: () => clipboard.readText(),
   setClipboardText: (text: string) => clipboard.writeText(text),
+  hasClipboardImage: () => {
+    try {
+      return clipboard.availableFormats().some((fmt) => fmt.toLowerCase().startsWith('image/'));
+    } catch {
+      return false;
+    }
+  },
+  getClipboardImageHash: () => {
+    try {
+      const img = clipboard.readImage();
+      if (!img || img.isEmpty()) return null;
+      const size = img.getSize();
+      const bitmap = img.toBitmap();
+      return crypto
+        .createHash('sha256')
+        .update(`${size.width}x${size.height}:`)
+        .update(bitmap)
+        .digest('hex');
+    } catch {
+      return null;
+    }
+  },
   getClipboardImagePng: () => {
     try {
       const img = clipboard.readImage();
@@ -350,6 +373,14 @@ function createMainWindow(): void {
 
   mainWindow.setMenuBarVisibility(false);
   void mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+
+  mainWindow.on('focus', () => {
+    sessionManager.syncClipboardNow();
+  });
+
+  mainWindow.on('blur', () => {
+    sessionManager.syncClipboardNow();
+  });
 
   mainWindow.on('close', (ev) => {
     if (tray && !appIsQuitting) {
@@ -638,6 +669,9 @@ function registerIpcHandlers(): void {
     clipboard.writeText(text);
     return true;
   });
+  ipcMain.handle('opendesk:sync-clipboard-now', (_ev, sessionId?: string) =>
+    sessionManager.syncClipboardNow(sessionId, true)
+  );
 
   ipcMain.handle('opendesk:create-shortcut', async (_ev, shortcut: OpenDeskShortcut) => {
     const res = await dialog.showSaveDialog({

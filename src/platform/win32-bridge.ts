@@ -1,4 +1,8 @@
 import { ChildProcessWithoutNullStreams, spawn, execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { DisplayInfo, KeyInputEvent, MouseInputEvent, SpecialKeyAction } from '../domain/types';
 import { translateKeyForWindows } from '../domain/keymap';
 
@@ -338,12 +342,80 @@ export class Win32InputBridge {
   private pendingRes = new Map<string, (res: { ok: boolean; width?: number; height?: number; message?: string }) => void>();
   private stdoutBuf = '';
 
+  private scriptPath: string | null = null;
+
+  ensureHelperScriptPath(): string {
+    if (this.scriptPath && fs.existsSync(this.scriptPath)) {
+      return this.scriptPath;
+    }
+    const hash = crypto.createHash('sha256').update(WIN32_HELPER_PS1, 'utf8').digest('hex').slice(0, 12);
+    const target = path.join(os.tmpdir(), `opendesk-win32-helper-${hash}.ps1`);
+    try {
+      if (!fs.existsSync(target)) {
+        const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+        fs.writeFileSync(tmp, WIN32_HELPER_PS1, 'utf8');
+        try {
+          fs.renameSync(tmp, target);
+        } catch {
+          try {
+            fs.unlinkSync(tmp);
+          } catch {
+            // ignore
+          }
+          if (!fs.existsSync(target)) {
+            fs.writeFileSync(target, WIN32_HELPER_PS1, 'utf8');
+          }
+        }
+      }
+      this.scriptPath = target;
+      return target;
+    } catch {
+      const fallback = path.join(os.tmpdir(), `opendesk-win32-helper-${process.pid}-${hash}.ps1`);
+      fs.writeFileSync(fallback, WIN32_HELPER_PS1, 'utf8');
+      this.scriptPath = fallback;
+      return fallback;
+    }
+  }
+
+  private resetProcessState(reason: string): void {
+    this.proc = null;
+    this.ready = false;
+    this.inputLocked = false;
+    for (const resolve of this.pendingRes.values()) {
+      resolve({ ok: false, message: reason });
+    }
+    this.pendingRes.clear();
+  }
+
   start(): void {
     if (this.proc) return;
-    const encoded = Buffer.from(WIN32_HELPER_PS1, 'utf16le').toString('base64');
-    this.proc = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
+    let helperScript: string;
+    try {
+      helperScript = this.ensureHelperScriptPath();
+    } catch {
+      return;
+    }
+
+    try {
+      this.proc = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', helperScript],
+        {
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        }
+      );
+    } catch {
+      this.resetProcessState('Failed to spawn Win32 helper');
+      return;
+    }
+
+    this.proc.stdin.on('error', () => {
+      // Ignore EPIPE if helper exits while stdin is being flushed
+    });
+
+    this.proc.on('error', () => {
+      this.resetProcessState('Win32 helper process error');
     });
 
     this.proc.stdout.on('data', (chunk: Buffer) => {
@@ -379,20 +451,15 @@ export class Win32InputBridge {
     });
 
     this.proc.on('exit', () => {
-      this.proc = null;
-      this.ready = false;
-      this.inputLocked = false;
-      for (const resolve of this.pendingRes.values()) {
-        resolve({ ok: false, message: 'Win32 helper exited' });
-      }
-      this.pendingRes.clear();
+      this.resetProcessState('Win32 helper exited');
     });
   }
 
   private send(payload: object): void {
     if (!this.proc) this.start();
+    if (!this.proc) return;
     const line = JSON.stringify(payload) + '\n';
-    if (this.ready && this.proc?.stdin.writable) {
+    if (this.ready && this.proc.stdin.writable) {
       this.proc.stdin.write(line);
     } else if (this.queue.length < 256) {
       this.queue.push(line);
@@ -450,6 +517,7 @@ export class Win32InputBridge {
   }
 
   setInputLock(locked: boolean): void {
+    if (!locked && !this.inputLocked) return;
     this.inputLocked = locked;
     this.send({ op: 'blockInput', locked });
   }

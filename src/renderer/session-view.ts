@@ -960,6 +960,7 @@ export function renderSessionView(
                     <div class="popcard__sec">
                       <span class="popcard__lbl">System & Privileged Keys</span>
                       <div class="popcard__menu-grid">
+                        <button id="btn-sync-clip-${sid}" class="popcard__action" ${!s.capabilities.accessClipboard ? 'disabled' : ''}>${icon('copy', 13)} ${s.capabilities.accessClipboard ? 'Sync Clipboard (2-Way)' : 'Clipboard Disabled'}</button>
                         <button class="popcard__action sys-act" data-act="ctrl-alt-del">Ctrl + Alt + Del</button>
                         <button class="popcard__action sys-act" data-act="task-manager">Task Manager</button>
                         <button class="popcard__action sys-act" data-act="alt-tab">Alt + Tab</button>
@@ -1359,6 +1360,16 @@ function wireToolbarHandlers(
 
   container.querySelector(`#sw-privacy-${sid}`)?.addEventListener('click', () => {
     void window.opendesk.setPrivacyMode(sid, !session.summary.privacyMode);
+  });
+
+  container.querySelector(`#btn-sync-clip-${sid}`)?.addEventListener('click', async () => {
+    const pushed = await window.opendesk.syncClipboardNow(sid);
+    session.openPopover = 'none';
+    rerender();
+    showToast(
+      pushed ? 'Clipboard synced to remote device' : 'Clipboard is empty (live 2-way sync is active)',
+      pushed ? 'success' : 'info'
+    );
   });
 
   // System & Privileged Actions

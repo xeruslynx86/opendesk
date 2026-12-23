@@ -8,6 +8,7 @@ import path from 'node:path';
 import { OpenDeskStore } from '../src/persistence/store';
 import { SessionManager, SessionManagerHooks } from '../src/transport/session-manager';
 import { createOsInputBridge } from '../src/platform/os-bridge';
+import { Win32InputBridge } from '../src/platform/win32-bridge';
 import { computeTotpCode, generateSelfSignedTlsCert, hashPassword } from '../src/domain/crypto';
 import { encodeFrame, MessageType } from '../src/domain/protocol';
 import { screenSharingCapabilities } from '../src/domain/security';
@@ -881,6 +882,143 @@ test('Unattended Auto-Login: saved encrypted password reconnect & Trusted Ed2551
     assert.equal(s3.mode, 'terminal');
     assert.equal(clientStore.getRecentConnections()[0].mode, 'terminal');
     clientMgr.disconnectSession(s3.sessionId);
+  } finally {
+    await clientMgr.stopAll();
+    await hostMgr.stopAll();
+    fs.rmSync(hostDir, { recursive: true, force: true });
+    fs.rmSync(clientDir, { recursive: true, force: true });
+  }
+});
+
+test('Win32InputBridge avoids ENAMETOOLONG by using a cached .ps1 file and skips spawning on no-op unlock', async () => {
+  const bridge = new Win32InputBridge();
+  // Disconnecting when input was never locked must NOT spawn PowerShell
+  bridge.setInputLock(false);
+  const scriptPath = bridge.ensureHelperScriptPath();
+  assert.ok(scriptPath.endsWith('.ps1'));
+  assert.ok(fs.existsSync(scriptPath));
+  assert.ok(scriptPath.length < 512, 'Helper script file path must be short and well below Windows CreateProcessW limit');
+
+  if (process.platform === 'win32') {
+    bridge.start();
+    // Wait briefly for powershell.exe -File to compile and emit READY without ENAMETOOLONG
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 12_000;
+      const poll = setInterval(() => {
+        const internal = bridge as unknown as { ready: boolean; proc: unknown };
+        if (internal.ready) {
+          clearInterval(poll);
+          resolve();
+        } else if (Date.now() > deadline) {
+          clearInterval(poll);
+          reject(new Error('Win32InputBridge did not become READY in time'));
+        }
+      }, 100);
+    });
+    bridge.stop();
+  }
+});
+
+test('Bidirectional live clipboard sync: initial sync, 2-way text/image, repeat-copy, and OS re-encoding loop prevention', async () => {
+  const hostDir = makeTempDir('opendesk-clip-host-');
+  const clientDir = makeTempDir('opendesk-clip-client-');
+
+  const hostStore = new OpenDeskStore(hostDir, 'host-ws', true);
+  const clientStore = new OpenDeskStore(clientDir, 'client-ws', true);
+
+  hostStore.updateSettings({ listenPort: 0, bindAddress: '127.0.0.1', lanDiscoveryEnabled: false });
+  const unatt = hostStore.getProfile('unattended')!;
+  unatt.allowUnattended = true;
+  unatt.requireTotp = false;
+  unatt.passwordHash = hashPassword('clip-pass');
+  hostStore.upsertProfile(unatt);
+
+  clientStore.updateSettings({ listenPort: 0, bindAddress: '127.0.0.1', lanDiscoveryEnabled: false });
+
+  // Simulate realistic OS clipboard behavior:
+  // - writing text clears image
+  // - writing image clears text AND re-encodes PNG bytes (like macOS TIFF->PNG / Windows DIB->PNG)
+  const hostState = { text: '', png: null as Buffer | null, imageWrites: 0, textWrites: 0 };
+  const clientState = { text: 'pre-existing-on-mac', png: null as Buffer | null, imageWrites: 0, textWrites: 0 };
+
+  const makeOsClipboardHooks = (state: typeof hostState, reencodeTag: string): SessionManagerHooks => ({
+    ...makeStubHooks(state),
+    getClipboardText: () => state.text,
+    setClipboardText: (t: string) => {
+      state.textWrites++;
+      // Simulate Windows CRLF normalization on host
+      state.text = reencodeTag === 'win' ? t.replace(/\r?\n/g, '\r\n') : t;
+      state.png = null;
+    },
+    hasClipboardImage: () => Boolean(state.png && state.png.length > 0),
+    getClipboardImagePng: () => state.png,
+    setClipboardImagePng: (buf: Buffer) => {
+      state.imageWrites++;
+      // Simulate OS re-encoding PNG bytes to different metadata bytes!
+      state.png = Buffer.concat([buf, Buffer.from(`:${reencodeTag}`)]);
+      state.text = '';
+    },
+  });
+
+  const waitUntil = (pred: () => boolean, label: string, timeoutMs = 2500) =>
+    new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + timeoutMs;
+      const poll = setInterval(() => {
+        if (pred()) {
+          clearInterval(poll);
+          resolve();
+        } else if (Date.now() > deadline) {
+          clearInterval(poll);
+          reject(new Error(`Timed out waiting for: ${label}`));
+        }
+      }, 30);
+    });
+
+  const hostMgr = new SessionManager(hostStore, createOsInputBridge(true), makeOsClipboardHooks(hostState, 'win'));
+  const clientMgr = new SessionManager(clientStore, createOsInputBridge(true), makeOsClipboardHooks(clientState, 'mac'));
+  const hostPort = await hostMgr.startServer();
+
+  try {
+    // 1. Connect (note: clientMgr did NOT call startServer() - outgoing session must still start clipboard watcher!)
+    const session = await clientMgr.connectOutgoing({
+      host: '127.0.0.1',
+      port: hostPort,
+      mode: 'desktop',
+      unattendedPassword: 'clip-pass',
+    });
+
+    // Pre-existing controller clipboard syncs immediately to target on connect
+    await waitUntil(() => hostState.text === 'pre-existing-on-mac', 'initial controller -> host clipboard sync');
+
+    // 2. Host copies multiline text -> reflects on controller (even with CRLF normalization)
+    hostState.text = 'line1\nline2-from-windows';
+    await waitUntil(() => clientState.text === 'line1\nline2-from-windows', 'host -> controller text sync');
+
+    // 3. Controller copies PNG image -> reflects on host WITHOUT causing an infinite echo loop despite re-encoding!
+    const img1 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xaa, 0xbb, 0xcc]);
+    clientState.text = '';
+    clientState.png = img1;
+    await waitUntil(() => Boolean(hostState.png && hostState.png.subarray(0, img1.length).equals(img1)), 'controller -> host image sync');
+
+    const writesBefore = { host: hostState.imageWrites, client: clientState.imageWrites };
+    await new Promise((r) => setTimeout(r, 550));
+    assert.equal(hostState.imageWrites, writesBefore.host, 'Host image clipboard must not echo-loop');
+    assert.equal(clientState.imageWrites, writesBefore.client, 'Client image clipboard must not echo-loop');
+
+    // 4. Re-copying previously-seen text after an image MUST sync again!
+    clientState.png = null;
+    clientState.text = 'pre-existing-on-mac';
+    await waitUntil(() => hostState.text === 'pre-existing-on-mac', 'repeat text copy after image sync');
+
+    // 5. Re-copying previously-seen image on host -> reflects back on controller!
+    hostState.text = '';
+    hostState.png = img1;
+    await waitUntil(
+      () => Boolean(clientState.png && clientState.png.subarray(0, img1.length).equals(img1)),
+      'host -> controller repeat image sync'
+    );
+
+    clientMgr.disconnectSession(session.sessionId);
   } finally {
     await clientMgr.stopAll();
     await hostMgr.stopAll();

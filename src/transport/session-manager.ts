@@ -109,6 +109,8 @@ export interface SessionManagerHooks {
   getDisplays: () => DisplayInfo[];
   getClipboardText: () => string;
   setClipboardText: (text: string) => void;
+  hasClipboardImage?: () => boolean;
+  getClipboardImageHash?: () => string | null;
   getClipboardImagePng?: () => Buffer | null;
   setClipboardImagePng?: (pngBytes: Buffer) => void;
   setPrivacyCurtain: (enabled: boolean) => void;
@@ -130,7 +132,9 @@ export class SessionManager extends EventEmitter {
   private listenPort = 0;
   private lastClipboard = '';
   private lastClipboardImageHash = '';
+  private lastAppliedImageHashes = new Set<string>();
   private clipboardTimer: NodeJS.Timeout | null = null;
+  private clipboardQuickTimers = new Set<NodeJS.Timeout>();
 
   constructor(store: OpenDeskStore, osBridge: OsInputBridge, hooks: SessionManagerHooks) {
     super();
@@ -169,6 +173,10 @@ export class SessionManager extends EventEmitter {
       clearInterval(this.clipboardTimer);
       this.clipboardTimer = null;
     }
+    for (const t of this.clipboardQuickTimers) {
+      clearTimeout(t);
+    }
+    this.clipboardQuickTimers.clear();
     for (const [reqId, pending] of this.pendingConsents.entries()) {
       pending.resolve({ accepted: false });
       pending.socket.destroy();
@@ -1064,6 +1072,11 @@ export class SessionManager extends EventEmitter {
       this.cleanupSession(summary.sessionId, 'error');
     });
 
+    this.startClipboardWatcher();
+    if (summary.role === 'controller' && summary.capabilities.accessClipboard) {
+      this.pushCurrentClipboardToSession(session);
+    }
+
     this.emit('session-started', { ...summary });
     return session;
   }
@@ -1403,7 +1416,19 @@ export class SessionManager extends EventEmitter {
 
       case MessageType.KeyInput: {
         if (session.summary.role === 'host' && cap.controlInput) {
-          this.osBridge.injectKey(frame.meta as unknown as KeyInputEvent);
+          const ev = frame.meta as unknown as KeyInputEvent;
+          this.osBridge.injectKey(ev);
+          if (
+            cap.accessClipboard &&
+            ev.kind === 'down' &&
+            (ev.ctrl || ev.meta) &&
+            (ev.code === 'KeyC' ||
+              ev.code === 'KeyX' ||
+              ev.key.toLowerCase() === 'c' ||
+              ev.key.toLowerCase() === 'x')
+          ) {
+            this.scheduleQuickClipboardSync();
+          }
         }
         break;
       }
@@ -1539,8 +1564,13 @@ export class SessionManager extends EventEmitter {
 
       case MessageType.ClipboardText: {
         if (cap.accessClipboard && typeof frame.meta.text === 'string') {
-          this.lastClipboard = frame.meta.text;
           this.hooks.setClipboardText(frame.meta.text);
+          // Read back OS-normalized text (e.g. Windows CRLF vs macOS LF) to prevent echo loops
+          const readBack = this.safeGetClipboardText();
+          this.lastClipboard = readBack || frame.meta.text;
+          // Writing text replaces any prior clipboard image so re-copying the same image later will sync again
+          this.lastClipboardImageHash = '';
+          this.lastAppliedImageHashes.clear();
         }
         break;
       }
@@ -1552,8 +1582,19 @@ export class SessionManager extends EventEmitter {
           frame.binary.length > 0 &&
           frame.binary.length <= MAX_CLIPBOARD_IMAGE_BYTES
         ) {
-          this.lastClipboardImageHash = crypto.createHash('sha256').update(frame.binary).digest('hex');
+          const incomingHash = crypto.createHash('sha256').update(frame.binary).digest('hex');
           this.hooks.setClipboardImagePng(frame.binary);
+          // Record both incoming PNG hash and post-write OS readback hash so macOS TIFF/Windows DIB re-encoding never loops
+          const readBackHash = this.readLocalClipboardImageHash();
+          this.lastAppliedImageHashes = new Set([incomingHash]);
+          if (readBackHash) {
+            this.lastAppliedImageHashes.add(readBackHash);
+            this.lastClipboardImageHash = readBackHash;
+          } else {
+            this.lastClipboardImageHash = incomingHash;
+          }
+          // Writing an image clears OS clipboard text; update snapshot so re-copying prior text syncs again
+          this.lastClipboard = this.safeGetClipboardText();
         }
         break;
       }
@@ -1993,7 +2034,18 @@ export class SessionManager extends EventEmitter {
   sendKeyInput(sessionId: string, ev: KeyInputEvent): void {
     const s = this.sessions.get(sessionId);
     if (!s || s.summary.role !== 'controller' || !s.summary.capabilities.controlInput) return;
-    if (s.udpChannel?.isConnected() && s.udpChannel.sendFrame(MessageType.KeyInput, ev)) return;
+    let clipboardPushed = false;
+    if (
+      s.summary.capabilities.accessClipboard &&
+      ev.kind === 'down' &&
+      (ev.ctrl || ev.meta) &&
+      (ev.code === 'KeyV' || ev.key.toLowerCase() === 'v')
+    ) {
+      clipboardPushed = this.syncClipboardNow();
+    }
+    // If we just pushed a clipboard frame over TCP right before Ctrl/Cmd+V, keep this KeyInput on TCP too
+    // so the remote host applies the clipboard update strictly before executing Paste.
+    if (!clipboardPushed && s.udpChannel?.isConnected() && s.udpChannel.sendFrame(MessageType.KeyInput, ev)) return;
     s.writer.enqueue(MessageType.KeyInput, ev);
   }
 
@@ -3162,36 +3214,189 @@ export class SessionManager extends EventEmitter {
     });
   }
 
-  private startClipboardWatcher(): void {
-    if (this.clipboardTimer) return;
-    this.lastClipboard = this.hooks.getClipboardText();
-    this.clipboardTimer = setInterval(() => {
-      if (this.sessions.size === 0) return;
+  private safeGetClipboardText(): string {
+    try {
+      return this.hooks.getClipboardText() || '';
+    } catch {
+      return '';
+    }
+  }
 
-      const currentText = this.hooks.getClipboardText();
-      if (currentText && currentText !== this.lastClipboard) {
-        this.lastClipboard = currentText;
-        for (const s of this.sessions.values()) {
-          if (s.summary.capabilities.accessClipboard && !s.socket.destroyed) {
-            s.writer.enqueue(MessageType.ClipboardText, { text: currentText });
-          }
-        }
+  private hasLocalClipboardImage(): boolean {
+    if (!this.hooks.getClipboardImagePng) return false;
+    if (this.hooks.hasClipboardImage) {
+      try {
+        return this.hooks.hasClipboardImage();
+      } catch {
+        return false;
       }
+    }
+    return true;
+  }
 
-      if (this.hooks.getClipboardImagePng) {
+  private readLocalClipboardImageHash(): string {
+    if (!this.hasLocalClipboardImage()) return '';
+    if (this.hooks.getClipboardImageHash) {
+      try {
+        return this.hooks.getClipboardImageHash() || '';
+      } catch {
+        return '';
+      }
+    }
+    if (!this.hooks.getClipboardImagePng) return '';
+    try {
+      const png = this.hooks.getClipboardImagePng();
+      if (!png || png.length === 0 || png.length > MAX_CLIPBOARD_IMAGE_BYTES) return '';
+      return crypto.createHash('sha256').update(png).digest('hex');
+    } catch {
+      return '';
+    }
+  }
+
+  private pushCurrentClipboardToSession(session: ActiveSessionInternal): boolean {
+    if (!session.summary.capabilities.accessClipboard || session.socket.destroyed) return false;
+    const currentText = this.safeGetClipboardText();
+    if (currentText.length > 0) {
+      this.lastClipboard = currentText;
+      this.lastClipboardImageHash = this.readLocalClipboardImageHash();
+      session.writer.enqueue(MessageType.ClipboardText, { text: currentText });
+      return true;
+    }
+    if (this.hooks.getClipboardImagePng && this.hasLocalClipboardImage()) {
+      try {
         const imgPng = this.hooks.getClipboardImagePng();
         if (imgPng && imgPng.length > 0 && imgPng.length <= MAX_CLIPBOARD_IMAGE_BYTES) {
-          const hash = crypto.createHash('sha256').update(imgPng).digest('hex');
-          if (hash !== this.lastClipboardImageHash) {
-            this.lastClipboardImageHash = hash;
-            for (const s of this.sessions.values()) {
-              if (s.summary.capabilities.accessClipboard && !s.socket.destroyed) {
+          const hash = this.readLocalClipboardImageHash() || crypto.createHash('sha256').update(imgPng).digest('hex');
+          this.lastClipboard = '';
+          this.lastClipboardImageHash = hash;
+          this.lastAppliedImageHashes.clear();
+          session.writer.enqueue(MessageType.ClipboardImage, { mime: 'image/png', size: imgPng.length }, imgPng);
+          return true;
+        }
+      } catch {
+        // ignore clipboard read errors
+      }
+    }
+    return false;
+  }
+
+  private scheduleQuickClipboardSync(): void {
+    for (const delayMs of [70, 220]) {
+      const t = setTimeout(() => {
+        this.clipboardQuickTimers.delete(t);
+        this.syncClipboardNow();
+      }, delayMs);
+      t.unref?.();
+      this.clipboardQuickTimers.add(t);
+    }
+  }
+
+  /**
+   * Immediately inspects local clipboard and broadcasts any changes (or forces a push when `forcePush` is true)
+   * to connected peers with `accessClipboard` enabled.
+   */
+  syncClipboardNow(targetSessionId?: string, forcePush = false): boolean {
+    if (this.sessions.size === 0) return false;
+
+    const targets = targetSessionId
+      ? [this.sessions.get(targetSessionId)].filter((s): s is ActiveSessionInternal => Boolean(s))
+      : Array.from(this.sessions.values());
+    const eligible = targets.filter((s) => s.summary.capabilities.accessClipboard && !s.socket.destroyed);
+    if (eligible.length === 0) return false;
+
+    if (forcePush) {
+      let pushed = false;
+      for (const s of eligible) {
+        if (this.pushCurrentClipboardToSession(s)) pushed = true;
+      }
+      return pushed;
+    }
+
+    const currentText = this.safeGetClipboardText();
+    if (currentText !== this.lastClipboard) {
+      this.lastClipboard = currentText;
+      if (currentText.length > 0) {
+        // Snapshot current image hash too (e.g. Word/Excel put both text + preview bitmap)
+        // without broadcasting a competing image frame that would wipe out the text on the peer.
+        this.lastClipboardImageHash = this.readLocalClipboardImageHash();
+        this.lastAppliedImageHashes.clear();
+        for (const s of eligible) {
+          s.writer.enqueue(MessageType.ClipboardText, { text: currentText });
+        }
+        return true;
+      }
+    }
+
+    if (this.hooks.getClipboardImagePng) {
+      if (!this.hasLocalClipboardImage()) {
+        this.lastClipboardImageHash = '';
+        this.lastAppliedImageHashes.clear();
+        return false;
+      }
+
+      if (this.hooks.getClipboardImageHash) {
+        const fastHash = this.readLocalClipboardImageHash();
+        if (!fastHash) {
+          this.lastClipboardImageHash = '';
+          this.lastAppliedImageHashes.clear();
+          return false;
+        }
+        if (fastHash === this.lastClipboardImageHash || this.lastAppliedImageHashes.has(fastHash)) {
+          return false;
+        }
+        try {
+          const imgPng = this.hooks.getClipboardImagePng();
+          if (imgPng && imgPng.length > 0 && imgPng.length <= MAX_CLIPBOARD_IMAGE_BYTES) {
+            const pngHash = crypto.createHash('sha256').update(imgPng).digest('hex');
+            if (this.lastAppliedImageHashes.has(pngHash)) {
+              this.lastClipboardImageHash = fastHash;
+              return false;
+            }
+            this.lastClipboardImageHash = fastHash;
+            this.lastAppliedImageHashes.clear();
+            for (const s of eligible) {
+              s.writer.enqueue(MessageType.ClipboardImage, { mime: 'image/png', size: imgPng.length }, imgPng);
+            }
+            return true;
+          }
+        } catch {
+          return false;
+        }
+      } else {
+        try {
+          const imgPng = this.hooks.getClipboardImagePng();
+          if (!imgPng || imgPng.length === 0) {
+            this.lastClipboardImageHash = '';
+            this.lastAppliedImageHashes.clear();
+            return false;
+          }
+          if (imgPng.length <= MAX_CLIPBOARD_IMAGE_BYTES) {
+            const hash = crypto.createHash('sha256').update(imgPng).digest('hex');
+            if (hash !== this.lastClipboardImageHash && !this.lastAppliedImageHashes.has(hash)) {
+              this.lastClipboardImageHash = hash;
+              this.lastAppliedImageHashes.clear();
+              for (const s of eligible) {
                 s.writer.enqueue(MessageType.ClipboardImage, { mime: 'image/png', size: imgPng.length }, imgPng);
               }
+              return true;
             }
           }
+        } catch {
+          return false;
         }
       }
-    }, 800);
+    }
+
+    return false;
+  }
+
+  private startClipboardWatcher(): void {
+    if (this.clipboardTimer) return;
+    this.lastClipboard = this.safeGetClipboardText();
+    this.lastClipboardImageHash = this.readLocalClipboardImageHash();
+    this.clipboardTimer = setInterval(() => {
+      this.syncClipboardNow();
+    }, 200);
+    this.clipboardTimer.unref?.();
   }
 }

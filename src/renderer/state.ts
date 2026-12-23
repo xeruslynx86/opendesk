@@ -142,7 +142,7 @@ export function createInitialState(): AppState {
     localIps: [],
     listenPort: 47690,
     platform: 'win32',
-    version: '1.2.0',
+    version: '1.2.1',
     rosettaDetected: false,
     updateStatus: null,
     secretStorageEncrypted: false,

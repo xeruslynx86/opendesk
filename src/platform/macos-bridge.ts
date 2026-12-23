@@ -44,6 +44,7 @@ export class MacOsInputBridge {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private ready = false;
   private queue: string[] = [];
+  private inputLocked = false;
   private resolutionAdapted = false;
   private stdoutBuf = '';
   private pendingRes = new Map<string, (res: { ok: boolean; width?: number; height?: number; message?: string }) => void>();
@@ -130,8 +131,26 @@ export class MacOsInputBridge {
     const resolved = this.resolveHelperCommand();
     if (!resolved) return;
 
-    this.proc = spawn(resolved.cmd, resolved.args, {
-      stdio: ['pipe', 'pipe', 'pipe'],
+    try {
+      this.proc = spawn(resolved.cmd, resolved.args, {
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch {
+      this.proc = null;
+      this.ready = false;
+      return;
+    }
+    this.proc.stdin.on('error', () => {
+      // Ignore EPIPE if helper exits while stdin is flushing
+    });
+    this.proc.on('error', () => {
+      this.proc = null;
+      this.ready = false;
+      this.inputLocked = false;
+      for (const resolve of this.pendingRes.values()) {
+        resolve({ ok: false, message: 'macOS helper process error' });
+      }
+      this.pendingRes.clear();
     });
     this.proc.stdout.on('data', (chunk: Buffer) => {
       this.stdoutBuf += chunk.toString('utf8');
@@ -167,6 +186,7 @@ export class MacOsInputBridge {
     this.proc.on('exit', () => {
       this.proc = null;
       this.ready = false;
+      this.inputLocked = false;
       for (const resolve of this.pendingRes.values()) {
         resolve({ ok: false, message: 'macOS helper exited' });
       }
@@ -237,6 +257,8 @@ export class MacOsInputBridge {
   }
 
   setInputLock(locked: boolean): void {
+    if (!locked && !this.inputLocked) return;
+    this.inputLocked = locked;
     this.send({ op: 'blockInput', locked });
   }
 
