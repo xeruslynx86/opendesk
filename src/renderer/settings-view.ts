@@ -1,4 +1,5 @@
-import { ALL_CAPABILITY_KEYS, AuditLogEntry, CapabilityFlags, CodecMode, PermissionProfile } from '../domain/types';
+import { ALL_CAPABILITY_KEYS, AuditLogEntry, CapabilityFlags, CodecMode, PermissionProfile, UpdateStatus } from '../domain/types';
+import { icon } from './icons';
 import { AppState, CAPABILITY_LABELS } from './state';
 import { escapeHtml, formatDuration, shortFingerprint, showToast } from './utils';
 
@@ -48,12 +49,57 @@ export function renderSettingsView(
   const body = container.querySelector<HTMLElement>('#settings-body')!;
 
   if (state.settingsSubtab === 'general') {
+    const up = state.updateStatus;
+    const isBusyUpdate = up?.stage === 'checking' || up?.stage === 'downloading' || up?.stage === 'applying';
+    const hasUpdate = up?.stage === 'available';
+
     body.innerHTML = `
       <div class="card">
         <div class="card-header">
+          <div>
+            <h3 class="card-title">Software Updates & Architecture</h3>
+            <div class="muted" style="font-size:12px;margin-top:2px;">
+              OpenDesk v${escapeHtml(state.version)} · ${escapeHtml(state.platform)} ${state.rosettaDetected ? '· <strong style="color:var(--warn)">Intel x64 (Rosetta 2)</strong>' : '· Native'}
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <span class="refresh-wrap">
+              <button id="set-check-updates" class="btn-sm" ${isBusyUpdate ? 'disabled' : ''}>
+                ${up?.stage === 'checking' ? '<span class="btnspin"></span> Checking…' : icon('refresh', 13) + ' Check Updates'}
+              </button>
+              ${isBusyUpdate ? '<span class="loadbar"></span>' : ''}
+            </span>
+            ${
+              hasUpdate || state.rosettaDetected
+                ? `<button id="set-apply-update" class="btn-sm btn-primary" ${isBusyUpdate ? 'disabled' : ''}>
+                     ${icon('download', 13)}
+                     ${
+                       state.rosettaDetected
+                         ? 'Switch to Native Apple Silicon (arm64)'
+                         : `Update Now to v${escapeHtml(up?.latestVersion || '')}`
+                     }
+                   </button>`
+                : ''
+            }
+          </div>
+        </div>
+        <div class="muted" style="font-size:12.5px;">
+          ${
+            up?.stage === 'downloading'
+              ? `Downloading update (${up.progressPercent ?? 0}%)…`
+              : escapeHtml(
+                  up?.message ||
+                    'Updates apply on the fly without uninstalling or resetting your identity, history, or macOS permissions.'
+                )
+          }
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
           <h3 class="card-title">General, Display & Post-Session Hardening</h3>
-          <span class="status-pill ${state.secretStorageEncrypted ? 'status-ok' : 'status-muted'}" title="Ed25519 private key, TLS key, TOTP secret, and relay secret encryption status">
-            ${state.secretStorageEncrypted ? '🔐 OS Keychain Encrypted (safeStorage)' : 'Key File 0600'}
+          <span class="status-pill ${state.secretStorageEncrypted ? 'status-ok' : 'status-muted'}" title="Ed25519 private key, TLS key, TOTP secret, saved auto-logins, and relay secret encryption status">
+            ${state.secretStorageEncrypted ? icon('shield', 12) + ' Keychain Encrypted' : 'Key File 0600'}
           </span>
         </div>
         <div class="form-grid">
@@ -175,7 +221,19 @@ export function renderSettingsView(
       </div>
     `;
 
-    body.querySelector('#save-general')?.addEventListener('click', async () => {
+    body.querySelector('#set-check-updates')?.addEventListener('click', async () => {
+      state.updateStatus = (await window.opendesk.checkForUpdates()) as UpdateStatus | null;
+      rerender();
+    });
+
+    body.querySelector('#set-apply-update')?.addEventListener('click', async () => {
+      showToast('Downloading and applying update…', 'info');
+      state.updateStatus = (await window.opendesk.installUpdate()) as UpdateStatus | null;
+      rerender();
+    });
+
+    body.querySelector('#save-general')?.addEventListener('click', async (ev) => {
+      const saveBtn = ev.currentTarget as HTMLButtonElement;
       const val = (id: string) =>
         (body.querySelector(`#${id}`) as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement).value;
       const chk = (id: string) => (body.querySelector(`#${id}`) as HTMLInputElement).checked;
@@ -219,8 +277,9 @@ export function renderSettingsView(
         },
       })) as AppState['settings'];
       applyTheme();
+      saveBtn.textContent = 'Saved';
       showToast('Settings saved', 'success');
-      rerender();
+      setTimeout(() => rerender(), 550);
     });
   } else if (state.settingsSubtab === 'profiles') {
     body.innerHTML = `
@@ -453,24 +512,31 @@ export function renderSettingsView(
     body.innerHTML = `
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">Trusted Peer Keys (TOFU / authorized_keys)</h3>
+          <h3 class="card-title">Trusted Peer Keys (TOFU / Auto-Login)</h3>
           <label class="checkbox-row">
             <input type="checkbox" id="req-trusted" ${settings.requireTrustedKey ? 'checked' : ''}/>
             Reject unknown keys automatically
           </label>
         </div>
+        <p class="muted" style="margin-top:0;">Enable <strong>Unattended Auto-Accept</strong> on your own trusted laptops/workstations to connect immediately without entering a password or clicking Accept.</p>
         <table class="data-table">
-          <thead><tr><th>Alias / ID</th><th>Ed25519 SHA-256 Fingerprint</th><th>Last Seen</th><th></th></tr></thead>
+          <thead><tr><th>Alias / ID</th><th>Ed25519 Fingerprint</th><th>Unattended Auto-Accept</th><th>Last Seen</th><th></th></tr></thead>
           <tbody>
             ${
               state.trustedPeers.length === 0
-                ? '<tr><td colspan="4" class="muted">No pinned peer fingerprints yet. Peers are pinned on verified connection or consent approval.</td></tr>'
+                ? '<tr><td colspan="5" class="muted">No pinned peer fingerprints yet. Peers are pinned on verified connection or consent approval.</td></tr>'
                 : state.trustedPeers
                     .map(
                       (p) => `
                   <tr>
                     <td><strong>${escapeHtml(p.alias)}</strong><div class="mono muted">${escapeHtml(p.numericId)}</div></td>
                     <td class="mono" title="${escapeHtml(p.fingerprint)}">${escapeHtml(shortFingerprint(p.fingerprint))}</td>
+                    <td>
+                      <label class="checkbox-row">
+                        <input type="checkbox" class="trusted-auto-cb" data-fp="${escapeHtml(p.fingerprint)}" ${p.autoAcceptUnattended ? 'checked' : ''} />
+                        <span>${p.autoAcceptUnattended ? 'Auto-Accept On' : 'Prompt / Password'}</span>
+                      </label>
+                    </td>
                     <td class="muted">${new Date(p.lastSeen).toLocaleString()}</td>
                     <td><button class="btn-sm btn-danger revoke-fp" data-fp="${escapeHtml(p.fingerprint)}">Revoke</button></td>
                   </tr>
@@ -487,6 +553,22 @@ export function renderSettingsView(
       const checked = (ev.target as HTMLInputElement).checked;
       state.settings = (await window.opendesk.updateSettings({ requireTrustedKey: checked })) as AppState['settings'];
       showToast(checked ? 'Strict trusted-key mode enabled' : 'Strict trusted-key mode disabled', 'info');
+    });
+
+    body.querySelectorAll<HTMLInputElement>('.trusted-auto-cb').forEach((cb) => {
+      cb.addEventListener('change', async () => {
+        state.trustedPeers = (await window.opendesk.setTrustedAutoAccept(
+          cb.dataset.fp!,
+          cb.checked
+        )) as AppState['trustedPeers'];
+        showToast(
+          cb.checked
+            ? 'Enabled passwordless unattended auto-login for this key'
+            : 'Disabled passwordless auto-accept for this key',
+          'success'
+        );
+        rerender();
+      });
     });
 
     body.querySelectorAll<HTMLButtonElement>('.revoke-fp').forEach((btn) => {

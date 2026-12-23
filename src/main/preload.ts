@@ -27,17 +27,34 @@ const api = {
   upsertProfile: (profile: PermissionProfile, newPlainPassword?: string) =>
     ipcRenderer.invoke('opendesk:upsert-profile', profile, newPlainPassword),
   deleteProfile: (id: string) => ipcRenderer.invoke('opendesk:delete-profile', id),
+  setQuickUnattendedPassword: (password: string, enabled: boolean) =>
+    ipcRenderer.invoke('opendesk:set-quick-unattended', password, enabled),
   upsertAclRule: (rule: Omit<AclRule, 'id'> & { id?: string }) => ipcRenderer.invoke('opendesk:upsert-acl', rule),
   deleteAclRule: (id: string) => ipcRenderer.invoke('opendesk:delete-acl', id),
   revokeTrustedPeer: (fingerprint: string) => ipcRenderer.invoke('opendesk:revoke-trusted', fingerprint),
+  setTrustedAutoAccept: (fingerprint: string, autoAccept: boolean) =>
+    ipcRenderer.invoke('opendesk:set-trusted-auto-accept', fingerprint, autoAccept),
   generateTotpSetup: () => ipcRenderer.invoke('opendesk:totp-setup'),
   verifyAndEnableTotp: (code: string, enabled: boolean) =>
     ipcRenderer.invoke('opendesk:totp-toggle', code, enabled),
 
-  // Address Book, LAN Discovery, Tailscale, WoL, Shortcuts
-  upsertAddressBook: (entry: Omit<AddressBookEntry, 'id' | 'workspaceId'> & { id?: string }) =>
-    ipcRenderer.invoke('opendesk:upsert-address-book', entry),
+  // Address Book, History, Saved Auto-Login Credentials, LAN Discovery, Tailscale, WoL, Shortcuts
+  upsertAddressBook: (
+    entry: Omit<AddressBookEntry, 'id' | 'workspaceId' | 'hasSavedPassword'> & {
+      id?: string;
+      unattendedPassword?: string;
+    }
+  ) => ipcRenderer.invoke('opendesk:upsert-address-book', entry),
   deleteAddressBook: (id: string) => ipcRenderer.invoke('opendesk:delete-address-book', id),
+  getRecentConnections: () => ipcRenderer.invoke('opendesk:recent-connections'),
+  deleteRecentConnection: (id: string) => ipcRenderer.invoke('opendesk:delete-recent', id),
+  clearRecentConnections: () => ipcRenderer.invoke('opendesk:clear-recent'),
+  savePeerPassword: (
+    lookup: { fingerprint?: string; host?: string; port?: number; targetId?: string },
+    password: string
+  ) => ipcRenderer.invoke('opendesk:save-peer-password', lookup, password),
+  clearSavedPassword: (lookup: { fingerprint?: string; host?: string; port?: number; targetId?: string }) =>
+    ipcRenderer.invoke('opendesk:clear-saved-password', lookup),
   probePeer: (host: string, port: number) => ipcRenderer.invoke('opendesk:probe-peer', host, port),
   refreshTailscale: () => ipcRenderer.invoke('opendesk:refresh-tailscale'),
   restrictAclToTailscale: () => ipcRenderer.invoke('opendesk:restrict-acl-tailscale'),
@@ -46,13 +63,22 @@ const api = {
   createShortcutFile: (shortcut: OpenDeskShortcut) => ipcRenderer.invoke('opendesk:create-shortcut', shortcut),
   copyText: (text: string) => ipcRenderer.invoke('opendesk:copy-text', text),
 
+  // In-App Live Updater (OTA + In-Place Binary)
+  checkForUpdates: () => ipcRenderer.invoke('opendesk:check-updates'),
+  installUpdate: () => ipcRenderer.invoke('opendesk:install-update'),
+
   // Sessions
   connect: (req: ConnectRequest) => ipcRenderer.invoke('opendesk:connect', req),
   connectTargetString: (target: string, extra?: Partial<ConnectRequest>) =>
     ipcRenderer.invoke('opendesk:connect-target', target, extra),
   disconnect: (sessionId: string) => ipcRenderer.invoke('opendesk:disconnect', sessionId),
-  resolveConsent: (requestId: string, accepted: boolean, capabilities?: CapabilityFlags, trustPeer?: boolean) =>
-    ipcRenderer.invoke('opendesk:resolve-consent', requestId, accepted, capabilities, trustPeer),
+  resolveConsent: (
+    requestId: string,
+    accepted: boolean,
+    capabilities?: CapabilityFlags,
+    trustPeer?: boolean,
+    autoAcceptUnattended?: boolean
+  ) => ipcRenderer.invoke('opendesk:resolve-consent', requestId, accepted, capabilities, trustPeer, autoAcceptUnattended),
   resolveSwitchSides: (requestId: string, accepted: boolean, capabilities?: CapabilityFlags) =>
     ipcRenderer.invoke('opendesk:resolve-switch-sides', requestId, accepted, capabilities),
   updateSessionCapabilities: (sessionId: string, capabilities: CapabilityFlags) =>

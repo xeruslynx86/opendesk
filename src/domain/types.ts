@@ -72,6 +72,7 @@ export interface TrustedPeer {
   firstSeen: string;
   lastSeen: string;
   notes?: string;
+  autoAcceptUnattended?: boolean;
 }
 
 export interface IdentityData {
@@ -162,6 +163,22 @@ export interface AddressBookEntry {
   defaultMode: SessionMode;
   lastConnectedAt?: string;
   thumbnailDataUrl?: string;
+  hasSavedPassword?: boolean;
+}
+
+export interface RecentConnectionEntry {
+  id: string;
+  workspaceId: string;
+  peerId: string;
+  peerAlias: string;
+  host: string;
+  port: number;
+  useRelay: boolean;
+  os: PlatformOS;
+  mode: SessionMode;
+  fingerprint: string;
+  lastConnectedAt: string;
+  hasSavedPassword?: boolean;
 }
 
 export interface DiscoveredPeer {
@@ -414,6 +431,7 @@ export interface ConnectRequest {
   targetId?: string;
   mode: SessionMode;
   unattendedPassword?: string;
+  rememberPassword?: boolean;
   profileId?: string;
   totpCode?: string;
   expectedFingerprint?: string;
@@ -453,4 +471,31 @@ export interface TailscaleStatusSnapshot {
   tailnetName?: string;
   peers: TailscalePeer[];
   checkedAt: string;
+  source?: 'localapi' | 'unix-socket' | 'cli';
+  diagnosticMessage?: string;
+}
+
+export type UpdateStage =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'up-to-date'
+  | 'downloading'
+  | 'applying'
+  | 'ready-to-restart'
+  | 'error';
+
+export interface UpdateStatus {
+  stage: UpdateStage;
+  currentVersion: string;
+  latestVersion?: string;
+  releaseNotes?: string;
+  releaseUrl?: string;
+  deliveryKind?: 'ota-live' | 'binary-inplace';
+  rosettaDetected?: boolean;
+  progressPercent?: number;
+  transferredBytes?: number;
+  totalBytes?: number;
+  message?: string;
+  checkedAt?: string;
 }

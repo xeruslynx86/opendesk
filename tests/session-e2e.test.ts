@@ -807,3 +807,85 @@ test('OpenDesk v2 E2E: root jail, recursive folder & resume transfers, image cli
     fs.rmSync(clientDir, { recursive: true, force: true });
   }
 });
+
+test('Unattended Auto-Login: saved encrypted password reconnect & Trusted Ed25519 Key passwordless auto-accept', async () => {
+  const hostDir = makeTempDir('opendesk-autologin-host-');
+  const clientDir = makeTempDir('opendesk-autologin-client-');
+
+  const hostStore = new OpenDeskStore(hostDir, 'host-ws', true);
+  const clientStore = new OpenDeskStore(clientDir, 'client-ws', true);
+
+  hostStore.updateSettings({
+    listenPort: 0,
+    bindAddress: '127.0.0.1',
+    lanDiscoveryEnabled: false,
+  });
+  const unatt = hostStore.getProfile('unattended')!;
+  unatt.allowUnattended = true;
+  unatt.requireTotp = false;
+  unatt.passwordHash = hashPassword('auto-pass-2026');
+  hostStore.upsertProfile(unatt);
+
+  clientStore.updateSettings({
+    listenPort: 0,
+    bindAddress: '127.0.0.1',
+    lanDiscoveryEnabled: false,
+  });
+
+  const hostMgr = new SessionManager(hostStore, createOsInputBridge(true), makeStubHooks({ text: '' }));
+  const clientMgr = new SessionManager(clientStore, createOsInputBridge(true), makeStubHooks({ text: '' }));
+  const hostPort = await hostMgr.startServer();
+  await clientMgr.startServer();
+
+  try {
+    // 1. Connect once with rememberPassword=true
+    const s1 = await clientMgr.connectOutgoing({
+      host: '127.0.0.1',
+      port: hostPort,
+      mode: 'desktop',
+      unattendedPassword: 'auto-pass-2026',
+      rememberPassword: true,
+    });
+    assert.ok(s1.sessionId);
+    assert.equal(clientStore.getRecentConnections().length, 1);
+    assert.equal(clientStore.getRecentConnections()[0].hasSavedPassword, true);
+    clientMgr.disconnectSession(s1.sessionId);
+
+    // 2. Reconnect WITHOUT passing unattendedPassword -> auto-logins seamlessly using saved credential!
+    const s2 = await clientMgr.connectOutgoing({
+      host: '127.0.0.1',
+      port: hostPort,
+      mode: 'desktop',
+    });
+    assert.ok(s2.sessionId);
+    clientMgr.disconnectSession(s2.sessionId);
+
+    // 3. Clear saved password, enable Trusted Key passwordless auto-accept on Host -> zero consent dialog needed!
+    clientStore.clearSavedPeerPassword({
+      fingerprint: hostStore.getIdentity().fingerprint,
+      host: '127.0.0.1',
+      port: hostPort,
+    });
+    hostStore.trustPeer({
+      fingerprint: clientStore.getIdentity().fingerprint,
+      numericId: clientStore.getIdentity().numericId,
+      alias: clientStore.getIdentity().alias,
+      autoAcceptUnattended: true,
+    });
+
+    const s3 = await clientMgr.connectOutgoing({
+      host: '127.0.0.1',
+      port: hostPort,
+      mode: 'terminal',
+    });
+    assert.equal(s3.mode, 'terminal');
+    assert.equal(clientStore.getRecentConnections()[0].mode, 'terminal');
+    clientMgr.disconnectSession(s3.sessionId);
+  } finally {
+    await clientMgr.stopAll();
+    await hostMgr.stopAll();
+    fs.rmSync(hostDir, { recursive: true, force: true });
+    fs.rmSync(clientDir, { recursive: true, force: true });
+  }
+});
+

@@ -7,6 +7,7 @@ import {
   SpecialKeyAction,
   WhiteboardStroke,
 } from '../domain/types';
+import { icon } from './icons';
 import { AppState, CAPABILITY_LABELS, SessionUiState } from './state';
 import { encodeTerminalKeyEvent, renderAnsiToHtml } from './terminal-renderer';
 import { escapeHtml, formatBytes, formatDuration, showToast } from './utils';
@@ -187,9 +188,20 @@ export function formatTelemetryLabel(session: SessionUiState, width?: number, he
   const parts = [`${session.fps} FPS`];
   if (session.activeCodecLabel) parts.push(session.activeCodecLabel);
   if (width && height) parts.push(`${width}×${height}`);
-  parts.push(session.transportMode === 'udp-p2p' ? 'P2P UDP' : 'TCP');
+  parts.push(session.transportMode === 'udp-p2p' ? 'UDP' : 'TCP');
   if (session.rttMs > 0) parts.push(`${session.rttMs} ms`);
   return parts.join(' · ');
+}
+
+export function updateTelemetryDom(session: SessionUiState, width?: number, height?: number): void {
+  const sid = session.summary.sessionId;
+  const label = formatTelemetryLabel(session, width, height);
+  const fpsEl = document.getElementById(`fps-${sid}`);
+  if (fpsEl) fpsEl.textContent = label;
+  const pillEl = document.getElementById(`fps-pill-${sid}`);
+  if (pillEl) {
+    pillEl.textContent = `${session.fps} FPS${session.rttMs > 0 ? ` · ${session.rttMs} ms` : ''}`;
+  }
 }
 
 export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHeader, bytes: Uint8Array): void {
@@ -202,13 +214,11 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
     session.fps = session.frameCountWindow;
     session.frameCountWindow = 0;
     session.lastFpsSampleMs = now;
-    const fpsEl = document.getElementById(`fps-${sid}`);
-    if (fpsEl) fpsEl.textContent = formatTelemetryLabel(session, header.width, header.height);
+    updateTelemetryDom(session, header.width, header.height);
   }
 
   if (!canvas) return;
 
-  // WebCodecs hardware-accelerated H.264 / VP9 / AV1 stream path
   if (header.format === 'h264' || header.format === 'vp9' || header.format === 'av1') {
     if (typeof VideoDecoder === 'undefined' || typeof EncodedVideoChunk === 'undefined') {
       return;
@@ -288,7 +298,6 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
     };
 
     const isKey = Boolean(header.keyframe || header.isFullFrame);
-    // Detect dropped UDP/congested delta frames via sequence gap and trigger instant keyframe recovery
     if (!isKey && entry.lastSeq > 0 && header.seq > entry.lastSeq + 1) {
       entry.waitingForKey = true;
       requestKeyIfNeeded();
@@ -321,7 +330,6 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
     return;
   }
 
-  // Dirty-rectangle WebP / JPEG / PNG path
   if (liveDecoders.has(sid)) {
     closeSessionDecoder(sid);
   }
@@ -431,6 +439,15 @@ function syncWhiteboardDimensions(session: SessionUiState): void {
   }
 }
 
+function renderSwitch(id: string, label: string, on: boolean, disabled = false): string {
+  return `
+    <div id="${id}" class="fx-switch ${on ? 'is-on' : ''}" data-disabled="${disabled ? '1' : '0'}" style="${disabled ? 'opacity:0.42;pointer-events:none;' : ''}">
+      <span>${escapeHtml(label)}</span>
+      <span class="fx-switch__track"><span class="fx-switch__knob"></span></span>
+    </div>
+  `;
+}
+
 function renderDrawerContent(session: SessionUiState, state: AppState, rerender: () => void): string {
   const sid = session.summary.sessionId;
   if (session.drawer === 'chat') {
@@ -438,13 +455,13 @@ function renderDrawerContent(session: SessionUiState, state: AppState, rerender:
       <div class="side-drawer">
         <div class="drawer-header">
           <span>Session Chat</span>
-          <button class="btn-sm drawer-close">✕</button>
+          <button class="iconbtn drawer-close" title="Close">${icon('close', 14)}</button>
         </div>
         <div class="drawer-body">
           <div class="chat-messages" id="chat-list-${sid}">
             ${
               session.chat.length === 0
-                ? '<div class="muted">End-to-end encrypted session chat. Messages are ephemeral and stay within this TLS tunnel.</div>'
+                ? '<div class="muted">End-to-end encrypted session chat. Messages remain inside this TLS tunnel.</div>'
                 : session.chat
                     .map(
                       (m) => `
@@ -472,9 +489,9 @@ function renderDrawerContent(session: SessionUiState, state: AppState, rerender:
       <div class="side-drawer">
         <div class="drawer-header">
           <span>Remote System Info</span>
-          <div style="display:flex;gap:4px;">
-            <button id="sysinfo-refresh-${sid}" class="btn-sm">Refresh</button>
-            <button class="btn-sm drawer-close">✕</button>
+          <div style="display:flex;gap:5px;">
+            <button id="sysinfo-refresh-${sid}" class="iconbtn" title="Refresh">${icon('refresh', 14)}</button>
+            <button class="iconbtn drawer-close" title="Close">${icon('close', 14)}</button>
           </div>
         </div>
         <div class="drawer-body">
@@ -488,27 +505,27 @@ function renderDrawerContent(session: SessionUiState, state: AppState, rerender:
                   <div class="kv-row"><span>CPU</span><span>${escapeHtml(info.cpuModel)} (${info.cpuCores} cores, ${info.arch})</span></div>
                   <div class="kv-row"><span>Memory</span><span class="mono">${formatBytes(info.totalMemoryBytes - info.freeMemoryBytes)} / ${formatBytes(info.totalMemoryBytes)}</span></div>
                   <div class="kv-row"><span>Uptime</span><span class="mono">${formatDuration(info.uptimeSeconds)}</span></div>
-                  <div class="kv-row"><span>Service / Elevation</span><span>${info.serviceMode} · ${info.elevated ? 'Elevated' : 'Standard User'}</span></div>
+                  <div class="kv-row"><span>Mode</span><span>${info.serviceMode} · ${info.elevated ? 'Elevated' : 'Standard'}</span></div>
                   ${
                     info.tccPermissions
                       ? `<div class="kv-row"><span>macOS TCC</span><span class="mono">FDA: ${info.tccPermissions.fullDiskAccess}</span></div>`
                       : ''
                   }
                 </div>
-                <strong style="margin-top:8px;">Disk Volumes</strong>
+                <span class="eyebrow" style="margin-top:10px;">Disk Volumes</span>
                 ${info.disks
                   .map(
                     (d) =>
                       `<div class="kv-row"><span class="mono">${escapeHtml(d.mount)}</span><span class="mono">${formatBytes(d.freeBytes)} free / ${formatBytes(d.sizeBytes)}</span></div>`
                   )
                   .join('')}
-                <strong style="margin-top:8px;">Network Interfaces</strong>
+                <span class="eyebrow" style="margin-top:10px;">Network Interfaces</span>
                 ${info.networkInterfaces
                   .filter((n) => !n.internal)
                   .slice(0, 8)
                   .map(
                     (n) =>
-                      `<div class="kv-row"><span>${escapeHtml(n.name)}</span><span class="mono">${escapeHtml(n.address)} (${escapeHtml(n.mac)})</span></div>`
+                      `<div class="kv-row"><span>${escapeHtml(n.name)}</span><span class="mono">${escapeHtml(n.address)}</span></div>`
                   )
                   .join('')}
               `
@@ -522,23 +539,23 @@ function renderDrawerContent(session: SessionUiState, state: AppState, rerender:
     const termHtml = session.terminalText
       ? renderAnsiToHtml(session.terminalText)
       : escapeHtml(
-          'Click "Start PTY Shell" to open an interactive ConPTY / openpty terminal (supports arrow keys, Ctrl+C, ANSI colors, vim, htop, ssh).'
+          'Click "Start PTY Shell" to open an interactive ConPTY / openpty terminal (arrow keys, Ctrl+C, ANSI colors, vim, htop, ssh).'
         );
     return `
       <div class="side-drawer wide">
         <div class="drawer-header">
-          <span>Headless PTY Terminal</span>
-          <div style="display:flex;gap:6px;">
+          <span>Remote PTY Shell</span>
+          <div style="display:flex;gap:5px;">
             <button id="term-start-${sid}" class="btn-sm btn-primary">${session.terminalStarted ? 'Restart PTY' : 'Start PTY Shell'}</button>
             <button id="term-ctrlc-${sid}" class="btn-sm" title="Send Ctrl+C (SIGINT)">^C</button>
             <button id="term-clear-${sid}" class="btn-sm" title="Clear buffer">Clear</button>
-            <button class="btn-sm drawer-close">✕</button>
+            <button class="iconbtn drawer-close" title="Close">${icon('close', 14)}</button>
           </div>
         </div>
         <div class="drawer-body">
           <div id="term-out-${sid}" class="terminal-output" tabindex="0" title="Click here and type directly — full arrow keys, Tab, Esc &amp; Ctrl+C supported">${termHtml}</div>
           <div style="display:flex;gap:6px;">
-            <input id="term-in-${sid}" class="mono" placeholder="Or type a line and press Enter…" style="flex:1;" />
+            <input id="term-in-${sid}" class="mono" placeholder="Type command and press Enter…" style="flex:1;" />
             <button id="term-send-${sid}" class="btn-primary btn-sm">Run</button>
           </div>
         </div>
@@ -550,11 +567,11 @@ function renderDrawerContent(session: SessionUiState, state: AppState, rerender:
     return `
       <div class="side-drawer wide">
         <div class="drawer-header">
-          <span>Encrypted L4 TCP Tunnels (Port Forwarding)</span>
-          <button class="btn-sm drawer-close">✕</button>
+          <span>Encrypted L4 TCP Tunnels</span>
+          <button class="iconbtn drawer-close" title="Close">${icon('close', 14)}</button>
         </div>
         <div class="drawer-body">
-          <p class="muted" style="margin:0;">Tunnel internal remote services (SSH, HTTP, SQL, RDP, SMB) over this TLS 1.3 OpenDesk session with zero firewall rules.</p>
+          <p class="muted" style="margin:0;">Tunnel internal services (SSH, HTTP, SQL, RDP, SMB) over this TLS 1.3 session with zero firewall rules.</p>
           <div class="form-grid">
             <div class="field"><label>Direction</label>
               <select id="tun-dir-${sid}">
@@ -566,7 +583,7 @@ function renderDrawerContent(session: SessionUiState, state: AppState, rerender:
             <div class="field"><label>Remote Host</label><input id="tun-rhost-${sid}" value="127.0.0.1" /></div>
             <div class="field"><label>Remote Port</label><input id="tun-rport-${sid}" type="number" value="80" /></div>
           </div>
-          <button id="tun-add-${sid}" class="btn-primary btn-sm" style="align-self:flex-start;">+ Open Encrypted Tunnel</button>
+          <button id="tun-add-${sid}" class="btn-primary btn-sm" style="align-self:flex-start;">${icon('plus', 13)} Open Tunnel</button>
 
           <table class="data-table">
             <thead><tr><th>Dir</th><th>Local</th><th>Remote</th><th>Traffic</th><th></th></tr></thead>
@@ -578,7 +595,7 @@ function renderDrawerContent(session: SessionUiState, state: AppState, rerender:
                       .map(
                         (t) => `
                     <tr>
-                      <td><span class="tag">${t.direction}</span></td>
+                      <td><span class="tag">${escapeHtml(t.direction)}</span></td>
                       <td class="mono">${escapeHtml(t.localHost)}:${t.localPort}</td>
                       <td class="mono">${escapeHtml(t.remoteHost)}:${t.remotePort}</td>
                       <td class="mono muted">↓${formatBytes(t.bytesIn)} ↑${formatBytes(t.bytesOut)}</td>
@@ -601,22 +618,22 @@ function renderDrawerContent(session: SessionUiState, state: AppState, rerender:
       <div class="side-drawer wide" style="width:760px;">
         <div class="drawer-header">
           <span>Dual-Pane File Manager</span>
-          <button class="btn-sm drawer-close">✕</button>
+          <button class="iconbtn drawer-close" title="Close">${icon('close', 14)}</button>
         </div>
         <div class="drawer-body">
           ${renderDualPaneFileManagerHtml(session)}
           ${
             transfers.length > 0
-              ? `<div style="border-top:1px solid var(--border);padding-top:8px;display:flex;flex-direction:column;gap:4px;">
-                  <strong style="font-size:11.5px;">Transfer Queue (Resumable .odpart)</strong>
+              ? `<div style="border-top:1px solid var(--line);padding-top:8px;display:flex;flex-direction:column;gap:4px;">
+                  <span class="eyebrow">Transfer Queue (Resumable .odpart)</span>
                   ${transfers
                     .map((tr) => {
                       const pct = tr.total > 0 ? Math.min(100, Math.round((tr.transferred / tr.total) * 100)) : 100;
                       return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11.5px;">
-                        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${tr.direction === 'upload' ? '⬆' : '⬇'} ${escapeHtml(tr.fileName)}</span>
+                        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${tr.direction === 'upload' ? '↑' : '↓'} ${escapeHtml(tr.fileName)}</span>
                         <span style="display:flex;align-items:center;gap:6px;">
                           <span class="mono">${pct}% (${formatBytes(tr.transferred)} / ${formatBytes(tr.total)}) ${tr.done ? '✓' : ''}</span>
-                          ${!tr.done ? `<button class="btn-sm btn-danger fm-cancel-tr" data-tid="${escapeHtml(tr.transferId)}" title="Cancel Transfer">✕</button>` : ''}
+                          ${!tr.done ? `<button class="iconbtn is-danger fm-cancel-tr" data-tid="${escapeHtml(tr.transferId)}" title="Cancel Transfer">${icon('close', 12)}</button>` : ''}
                         </span>
                       </div>`;
                     })
@@ -640,12 +657,12 @@ function renderDualPaneFileManagerHtml(session: SessionUiState): string {
     <div class="fm-split">
       <div class="fm-pane">
         <div class="fm-bar">
-          <button class="btn-sm" id="fm-local-up-${sid}" title="Up">↑</button>
+          <button class="btn-sm" id="fm-local-up-${sid}" title="Parent Folder">↑</button>
           <input id="fm-local-path-${sid}" class="mono" value="${escapeHtml(session.localDir)}" style="flex:1;padding:4px 7px;" />
           <button class="btn-sm" id="fm-local-mkdir-${sid}" title="New Folder">+Dir</button>
           ${
             session.selectedLocalPaths.size > 0
-              ? `<button class="btn-sm btn-primary" id="fm-upload-sel-${sid}" title="Upload all selected files & folders">→ ${session.selectedLocalPaths.size}</button>`
+              ? `<button class="btn-sm btn-primary" id="fm-upload-sel-${sid}" title="Upload selected">→ ${session.selectedLocalPaths.size}</button>`
               : ''
           }
         </div>
@@ -654,14 +671,15 @@ function renderDualPaneFileManagerHtml(session: SessionUiState): string {
             .map(
               (e) => `
             <div class="fm-row fm-local-item" data-path="${escapeHtml(e.path)}" data-dir="${e.isDirectory}">
-              <span style="display:flex;align-items:center;gap:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+              <span style="display:flex;align-items:center;gap:7px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                 <input type="checkbox" class="fm-local-chk" data-path="${escapeHtml(e.path)}" ${session.selectedLocalPaths.has(e.path) ? 'checked' : ''} />
-                <span style="overflow:hidden;text-overflow:ellipsis;">${e.isDirectory ? '📁' : '📄'} ${escapeHtml(e.name)}</span>
+                <span class="muted" style="display:inline-grid;place-items:center;">${e.isDirectory ? icon('folder', 13) : ''}</span>
+                <span style="overflow:hidden;text-overflow:ellipsis;">${escapeHtml(e.name)}</span>
               </span>
               <span class="mono muted">${e.isDirectory ? 'DIR' : formatBytes(e.size)}</span>
-              <span>
-                <button class="btn-sm fm-upload" data-path="${escapeHtml(e.path)}" title="${e.isDirectory ? 'Upload Folder Recursively' : 'Upload to Remote'}">→</button>
-                <button class="btn-sm btn-danger fm-local-del" data-path="${escapeHtml(e.path)}" title="Delete">✕</button>
+              <span style="display:flex;gap:4px;justify-content:flex-end;">
+                <button class="iconbtn fm-upload" data-path="${escapeHtml(e.path)}" title="Upload to Remote">→</button>
+                <button class="iconbtn fm-local-del" data-path="${escapeHtml(e.path)}" title="Delete">${icon('trash', 13)}</button>
               </span>
             </div>
           `
@@ -672,12 +690,12 @@ function renderDualPaneFileManagerHtml(session: SessionUiState): string {
 
       <div class="fm-pane">
         <div class="fm-bar">
-          <button class="btn-sm" id="fm-remote-up-${sid}" title="Up">↑</button>
+          <button class="btn-sm" id="fm-remote-up-${sid}" title="Parent Folder">↑</button>
           <input id="fm-remote-path-${sid}" class="mono" value="${escapeHtml(session.remoteDir)}" style="flex:1;padding:4px 7px;" />
           <button class="btn-sm" id="fm-remote-mkdir-${sid}" title="New Folder">+Dir</button>
           ${
             session.selectedRemotePaths.size > 0
-              ? `<button class="btn-sm btn-primary" id="fm-download-sel-${sid}" title="Download all selected files & folders">← ${session.selectedRemotePaths.size}</button>`
+              ? `<button class="btn-sm btn-primary" id="fm-download-sel-${sid}" title="Download selected">← ${session.selectedRemotePaths.size}</button>`
               : ''
           }
         </div>
@@ -686,14 +704,15 @@ function renderDualPaneFileManagerHtml(session: SessionUiState): string {
             .map(
               (e) => `
             <div class="fm-row fm-remote-item" data-path="${escapeHtml(e.path)}" data-dir="${e.isDirectory}">
-              <span style="display:flex;align-items:center;gap:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+              <span style="display:flex;align-items:center;gap:7px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                 <input type="checkbox" class="fm-remote-chk" data-path="${escapeHtml(e.path)}" data-dir="${e.isDirectory}" ${session.selectedRemotePaths.has(e.path) ? 'checked' : ''} />
-                <span style="overflow:hidden;text-overflow:ellipsis;">${e.isDirectory ? '📁' : '📄'} ${escapeHtml(e.name)}</span>
+                <span class="muted" style="display:inline-grid;place-items:center;">${e.isDirectory ? icon('folder', 13) : ''}</span>
+                <span style="overflow:hidden;text-overflow:ellipsis;">${escapeHtml(e.name)}</span>
               </span>
               <span class="mono muted">${e.isDirectory ? 'DIR' : formatBytes(e.size)}</span>
-              <span>
-                <button class="btn-sm fm-download" data-path="${escapeHtml(e.path)}" data-dir="${e.isDirectory}" title="${e.isDirectory ? 'Download Folder Recursively' : 'Download to Local (Resumable)'}">←</button>
-                <button class="btn-sm btn-danger fm-remote-del" data-path="${escapeHtml(e.path)}" title="Delete">✕</button>
+              <span style="display:flex;gap:4px;justify-content:flex-end;">
+                <button class="iconbtn fm-download" data-path="${escapeHtml(e.path)}" data-dir="${e.isDirectory}" title="Download to Local">←</button>
+                <button class="iconbtn fm-remote-del" data-path="${escapeHtml(e.path)}" title="Delete">${icon('trash', 13)}</button>
               </span>
             </div>
           `
@@ -716,15 +735,15 @@ export function renderSessionView(
   const sid = s.sessionId;
   const isController = s.role === 'controller';
 
-  // Standalone File Transfer Mode renders full-screen dual-pane File Manager with zero video overhead
+  // Standalone File Transfer Mode
   if (s.mode === 'file-transfer') {
     container.innerHTML = `
       <div class="session-view">
-        <div class="session-toolbar">
-          <strong>File Transfer Mode · ${escapeHtml(s.peerAlias)} (${escapeHtml(s.peerId)})</strong>
-          <span class="status-pill status-ok">TLS 1.3 · Ed25519 Verified</span>
+        <div class="sess-hud">
+          <strong>File Transfer · ${escapeHtml(s.peerAlias)} (${escapeHtml(s.peerId)})</strong>
+          <span class="status-pill status-ok">TLS 1.3 · Ed25519</span>
           <div style="flex:1;"></div>
-          <button id="fm-refresh-both-${sid}" class="btn-sm">Refresh</button>
+          <button id="fm-refresh-both-${sid}" class="btn-sm">${icon('refresh', 13)} Refresh</button>
           <button id="sess-disconnect-${sid}" class="btn-sm btn-danger">Disconnect</button>
         </div>
         <div style="flex:1;padding:12px;display:flex;flex-direction:column;gap:10px;overflow:hidden;">
@@ -747,28 +766,28 @@ export function renderSessionView(
   if (!isController) {
     container.innerHTML = `
       <div class="session-view">
-        <div class="session-toolbar">
-          <span class="status-pill status-warn">HOSTING REMOTE OPERATOR</span>
+        <div class="sess-hud">
+          <span class="status-pill status-warn">Hosting Operator</span>
           <strong>${escapeHtml(s.peerAlias)} (${escapeHtml(s.peerId)})</strong>
-          <span class="muted mono">${escapeHtml(s.peerAddress)}</span>
+          <span class="muted mono" style="font-size:12px;">${escapeHtml(s.peerAddress)}</span>
           <div style="flex:1;"></div>
-          <button id="sess-switch-${sid}" class="btn-sm">⇄ Switch Sides</button>
-          <button id="sess-chat-${sid}" class="btn-sm ${session.drawer === 'chat' ? 'btn-active' : ''}">Chat</button>
-          <button id="sess-rec-${sid}" class="btn-sm ${s.recording ? 'btn-danger' : ''}">${s.recording ? '⏹ Stop Rec' : '⏺ Record'}</button>
-          <button id="sess-disconnect-${sid}" class="btn-sm btn-danger">Terminate Session</button>
+          <button id="sess-switch-${sid}" class="btn-sm">${icon('swap', 13)} Switch Sides</button>
+          <button id="sess-chat-${sid}" class="btn-sm ${session.drawer === 'chat' ? 'btn-active' : ''}">${icon('chat', 13)} Chat</button>
+          <button id="sess-rec-${sid}" class="btn-sm ${s.recording ? 'btn-danger' : ''}">${s.recording ? icon('stop', 12) + ' Stop Rec' : icon('record', 12) + ' Record'}</button>
+          <button id="sess-disconnect-${sid}" class="btn-sm btn-danger">Terminate</button>
         </div>
         <div class="session-body">
           <div class="dashboard" style="flex:1;">
             <div class="card" style="max-width:720px;">
-              <h3 class="card-title">Active Incoming Session Controls</h3>
-              <p class="muted">Remote operator <strong>${escapeHtml(s.peerAlias)}</strong> is currently connected over TLS 1.3. You can dynamically revoke or grant capabilities live below.</p>
+              <h3 class="card-title" style="margin-bottom:8px;">Active Incoming Session Controls</h3>
+              <p class="muted" style="margin-top:0;">Operator <strong>${escapeHtml(s.peerAlias)}</strong> is connected over TLS 1.3. Toggle permissions live below.</p>
               <div class="kv-list">
                 <div class="kv-row"><span>Peer Ed25519 Fingerprint</span><span class="mono">${escapeHtml(s.peerFingerprint)}</span></div>
                 <div class="kv-row"><span>Privacy Curtain</span><span>${s.privacyMode ? 'ACTIVE' : 'Off'}</span></div>
                 <div class="kv-row"><span>Local Input Lock</span><span>${s.remoteInputLocked ? 'LOCKED' : 'Unlocked'}</span></div>
               </div>
               <div style="margin-top:16px;">
-                <strong style="font-size:12.5px;">Live Session Capabilities</strong>
+                <span class="eyebrow">Live Session Capabilities</span>
                 <div class="cap-grid" style="margin-top:8px;">
                   ${ALL_CAPABILITY_KEYS.map(
                     (key) => `
@@ -809,90 +828,186 @@ export function renderSessionView(
       session.drawer = session.drawer === 'chat' ? 'none' : 'chat';
       rerender();
     });
-    container.querySelector(`#sess-rec-${sid}`)?.addEventListener('click', () => void window.opendesk.toggleRecording(sid, !s.recording));
+    container.querySelector(`#sess-rec-${sid}`)?.addEventListener('click', () =>
+      void window.opendesk.toggleRecording(sid, !s.recording)
+    );
     container.querySelector(`#sess-disconnect-${sid}`)?.addEventListener('click', () => void window.opendesk.disconnect(sid));
     wireDrawerEvents(container, session, rerender);
     return;
   }
 
-  // Controller View (Full Interactive Remote Desktop)
-  const displays = s.displays.length > 0 ? s.displays : [{ id: '0', index: 0, name: 'Display 1', width: 1920, height: 1080, scaleFactor: 1, x: 0, y: 0, isPrimary: true }];
+  // Controller View (Clean, Collapsible HUD Top Controls)
+  const displays =
+    s.displays.length > 0
+      ? s.displays
+      : [{ id: '0', index: 0, name: 'Display 1', width: 1920, height: 1080, scaleFactor: 1, x: 0, y: 0, isPrimary: true }];
+
+  const scaleShort = session.scalingMode === 'shrink' ? 'Fit' : session.scalingMode === 'original' ? '1:1' : 'Stretch';
+  const codecShort = session.codecMode === 'auto' ? 'Auto' : session.codecMode.toUpperCase();
 
   container.innerHTML = `
     <div class="session-view" id="session-root-${sid}">
-      <div class="session-toolbar">
-        ${displays
-          .map(
-            (d) =>
-              `<button class="btn-sm mon-btn ${s.activeDisplayIndex === d.index ? 'btn-active' : ''}" data-idx="${d.index}" title="${escapeHtml(d.name)} (${d.width}×${d.height})">Mon ${d.index + 1}</button>`
-          )
-          .join('')}
-        ${displays.length > 1 ? `<button id="btn-popout-${sid}" class="btn-sm" title="Open Monitor in Separate Window">⧉ Popout</button>` : ''}
-        <span class="toolbar-sep"></span>
+      <div class="sess-hud-wrap" id="hud-wrap-${sid}">
+        <!-- Collapsed Top-Center Handle Pill -->
+        <button
+          id="hud-expand-pill-${sid}"
+          class="sess-hud-pill ${session.toolbarCollapsed ? '' : 'hidden'}"
+          title="Expand Session Controls"
+        >
+          <span class="tab-dot"></span>
+          <strong>${escapeHtml(s.peerAlias || s.peerId)}</strong>
+          <span id="fps-pill-${sid}" class="mono">${session.fps} FPS${session.rttMs > 0 ? ` · ${session.rttMs} ms` : ''}</span>
+          ${icon('chevron-down', 13)}
+        </button>
 
-        <select id="sel-scale-${sid}" title="Viewport Scaling">
-          <option value="shrink" ${session.scalingMode === 'shrink' ? 'selected' : ''}>Fit (Shrink)</option>
-          <option value="original" ${session.scalingMode === 'original' ? 'selected' : ''}>Original (1:1)</option>
-          <option value="stretch" ${session.scalingMode === 'stretch' ? 'selected' : ''}>Stretch</option>
-        </select>
+        <!-- Clean Single-Row Collapsible HUD Bar -->
+        <div id="hud-bar-${sid}" class="sess-hud ${session.toolbarCollapsed ? 'is-collapsed' : ''}">
+          ${
+            displays.length > 1
+              ? `<div class="sess-hud__group">
+                  ${displays
+                    .map(
+                      (d) =>
+                        `<button class="chip mon-btn ${s.activeDisplayIndex === d.index ? 'is-on' : ''}" data-idx="${d.index}" title="${escapeHtml(d.name)} (${d.width}×${d.height})">M${d.index + 1}</button>`
+                    )
+                    .join('')}
+                </div>
+                <span class="toolbar-sep"></span>`
+              : ''
+          }
 
-        <select id="sel-quality-${sid}" title="Codec Quality Preset">
-          <option value="best" ${session.qualityPreset === 'best' ? 'selected' : ''}>Best Quality</option>
-          <option value="balanced" ${session.qualityPreset === 'balanced' ? 'selected' : ''}>Balanced</option>
-          <option value="fast" ${session.qualityPreset === 'fast' ? 'selected' : ''}>Fast Reaction</option>
-        </select>
+          <!-- Display & Stream Popover -->
+          <div class="pop-anchor">
+            <button id="pop-btn-display-${sid}" class="btn-sm ${session.openPopover === 'display' ? 'btn-active' : ''}" title="Display, Scaling & Video Codec">
+              ${icon('sliders', 13)}
+              <span>${scaleShort} · ${codecShort}</span>
+              ${icon('chevron-down', 12)}
+            </button>
+            ${
+              session.openPopover === 'display'
+                ? `<div class="popcard" id="pop-display-${sid}">
+                    ${
+                      displays.length > 1
+                        ? `<div class="popcard__sec">
+                            <span class="popcard__lbl">Monitors</span>
+                            <div class="popcard__chips">
+                              ${displays
+                                .map(
+                                  (d) =>
+                                    `<button class="chip mon-btn ${s.activeDisplayIndex === d.index ? 'is-on' : ''}" data-idx="${d.index}">Display ${d.index + 1} (${d.width}×${d.height})</button>`
+                                )
+                                .join('')}
+                              <button id="btn-popout-${sid}" class="chip">${icon('external', 12)} Popout</button>
+                            </div>
+                          </div>`
+                        : ''
+                    }
+                    <div class="popcard__sec">
+                      <span class="popcard__lbl">Viewport Scaling</span>
+                      <div class="popcard__chips">
+                        <button class="chip scale-chip ${session.scalingMode === 'shrink' ? 'is-on' : ''}" data-scale="shrink">Fit Window</button>
+                        <button class="chip scale-chip ${session.scalingMode === 'original' ? 'is-on' : ''}" data-scale="original">Original 1:1</button>
+                        <button class="chip scale-chip ${session.scalingMode === 'stretch' ? 'is-on' : ''}" data-scale="stretch">Stretch</button>
+                      </div>
+                    </div>
+                    <div class="popcard__sec">
+                      <span class="popcard__lbl">Quality Preset</span>
+                      <div class="popcard__chips">
+                        <button class="chip qual-chip ${session.qualityPreset === 'best' ? 'is-on' : ''}" data-qual="best">Best</button>
+                        <button class="chip qual-chip ${session.qualityPreset === 'balanced' ? 'is-on' : ''}" data-qual="balanced">Balanced</button>
+                        <button class="chip qual-chip ${session.qualityPreset === 'fast' ? 'is-on' : ''}" data-qual="fast">Fast</button>
+                      </div>
+                    </div>
+                    <div class="popcard__sec">
+                      <span class="popcard__lbl">Video Codec</span>
+                      <div class="popcard__chips">
+                        <button class="chip codec-chip ${session.codecMode === 'auto' ? 'is-on' : ''}" data-codec="auto">Auto GPU</button>
+                        <button class="chip codec-chip ${session.codecMode === 'h264' ? 'is-on' : ''}" data-codec="h264">H.264</button>
+                        <button class="chip codec-chip ${session.codecMode === 'vp9' ? 'is-on' : ''}" data-codec="vp9">VP9</button>
+                        <button class="chip codec-chip ${session.codecMode === 'webp' ? 'is-on' : ''}" data-codec="webp">WebP Text</button>
+                      </div>
+                    </div>
+                    <div class="popcard__sec">
+                      ${renderSwitch(`sw-autores-${sid}`, 'Auto-Adapt Remote Resolution', session.autoAdaptResolution)}
+                    </div>
+                  </div>`
+                : ''
+            }
+          </div>
 
-        <select id="sel-codec-${sid}" title="Video Codec Mode">
-          <option value="auto" ${session.codecMode === 'auto' ? 'selected' : ''}>Codec: Auto (GPU)</option>
-          <option value="h264" ${session.codecMode === 'h264' ? 'selected' : ''}>Codec: H.264</option>
-          <option value="vp9" ${session.codecMode === 'vp9' ? 'selected' : ''}>Codec: VP9</option>
-          <option value="webp" ${session.codecMode === 'webp' ? 'selected' : ''}>Codec: WebP Text</option>
-        </select>
+          <!-- Input & System Actions Popover -->
+          <div class="pop-anchor">
+            <button id="pop-btn-actions-${sid}" class="btn-sm ${session.openPopover === 'actions' || session.swapCmdCtrl || s.remoteInputLocked || s.privacyMode ? 'btn-active' : ''}" title="Keyboard, Security & System Actions">
+              ${icon('bolt', 13)}
+              <span>Actions</span>
+              ${icon('chevron-down', 12)}
+            </button>
+            ${
+              session.openPopover === 'actions'
+                ? `<div class="popcard" id="pop-actions-${sid}" style="width:336px;">
+                    <div class="popcard__sec">
+                      <span class="popcard__lbl">Keyboard Mapping</span>
+                      <div class="popcard__chips">
+                        <button class="chip kb-chip ${session.keyboardMode === 'translate' ? 'is-on' : ''}" data-kb="translate">Auto Translate</button>
+                        <button class="chip kb-chip ${session.keyboardMode === 'scancode' ? 'is-on' : ''}" data-kb="scancode">1:1 Scancode</button>
+                      </div>
+                      <div style="margin-top:4px;display:flex;flex-direction:column;gap:8px;">
+                        ${renderSwitch(`sw-swapcmd-${sid}`, 'Swap Cmd ↔ Ctrl (Mac/Win)', session.swapCmdCtrl)}
+                        ${renderSwitch(`sw-lockinput-${sid}`, 'Lock Remote Mouse & Keyboard', s.remoteInputLocked, !s.capabilities.lockRemoteInput)}
+                        ${renderSwitch(`sw-privacy-${sid}`, 'Privacy Curtain (Black Remote Screen)', s.privacyMode, !s.capabilities.enablePrivacyMode)}
+                      </div>
+                    </div>
+                    <div class="popcard__sec">
+                      <span class="popcard__lbl">System & Privileged Keys</span>
+                      <div class="popcard__menu-grid">
+                        <button class="popcard__action sys-act" data-act="ctrl-alt-del">Ctrl + Alt + Del</button>
+                        <button class="popcard__action sys-act" data-act="task-manager">Task Manager</button>
+                        <button class="popcard__action sys-act" data-act="alt-tab">Alt + Tab</button>
+                        <button class="popcard__action sys-act" data-act="win-cmd">Win / Cmd Key</button>
+                        <button class="popcard__action sys-act" data-act="lock-screen">Lock Screen</button>
+                        <button class="popcard__action sys-act" data-act="print-screen">PrintScreen</button>
+                        <button class="popcard__action sys-act" data-act="uac-elevate">UAC Elevate</button>
+                        <button id="btn-print-${sid}" class="popcard__action" ${!s.capabilities.useRemotePrint ? 'disabled' : ''}>${icon('printer', 13)} Remote Print</button>
+                        <button class="popcard__action sys-act btn-danger" data-act="restart" ${!s.capabilities.triggerRestart ? 'disabled' : ''}>Restart Host</button>
+                        <button class="popcard__action sys-act btn-danger" data-act="restart-safemode" ${!s.capabilities.triggerRestart ? 'disabled' : ''}>Safe Mode Reboot</button>
+                      </div>
+                    </div>
+                  </div>`
+                : ''
+            }
+          </div>
 
-        <select id="sel-kb-${sid}" title="Keyboard Translation Mode">
-          <option value="translate" ${session.keyboardMode === 'translate' ? 'selected' : ''}>KB: Translate</option>
-          <option value="scancode" ${session.keyboardMode === 'scancode' ? 'selected' : ''}>KB: 1:1 Scancode</option>
-        </select>
+          <span class="toolbar-sep"></span>
 
-        <button id="btn-swap-cmd-${sid}" class="btn-sm ${session.swapCmdCtrl ? 'btn-active' : ''}" title="Swap Cmd ↔ Ctrl for macOS ↔ Windows ergonomic shortcuts">Cmd↔Ctrl</button>
-        <button id="btn-autores-${sid}" class="btn-sm ${session.autoAdaptResolution ? 'btn-active' : ''}" title="Auto-Adapt Remote Display Resolution to match local viewport (restores on disconnect)">Auto-Res</button>
+          <!-- Compact Icon Tools -->
+          <div class="sess-hud__group">
+            <button id="btn-fs-${sid}" class="iconbtn" title="Toggle Fullscreen">${icon('maximize', 14)}</button>
+            <button id="btn-audio-${sid}" class="iconbtn ${!session.audioMuted ? 'is-on' : ''}" title="${session.audioMuted ? 'Unmute Remote Audio' : 'Mute Remote Audio'}">${icon(session.audioMuted ? 'volume-mute' : 'volume', 14)}</button>
+            <button id="btn-wb-${sid}" class="iconbtn ${session.whiteboardEnabled ? 'is-on' : ''}" ${!s.capabilities.useWhiteboard ? 'disabled' : ''} title="Whiteboard Annotation">${icon('pencil', 14)}</button>
+            <button id="btn-shot-${sid}" class="iconbtn" title="Save PNG Screenshot">${icon('camera', 14)}</button>
+            <button id="btn-rec-${sid}" class="iconbtn ${s.recording ? 'is-danger' : ''}" ${!s.capabilities.recordSession ? 'disabled' : ''} title="${s.recording ? 'Stop Recording' : 'Record Session'}">${icon(s.recording ? 'stop' : 'record', 13)}</button>
+            <button id="btn-switch-${sid}" class="iconbtn" title="Switch Sides (Role Reversal)">${icon('swap', 14)}</button>
+          </div>
 
-        <select id="sel-special-${sid}" title="Send Special / Privileged Action">
-          <option value="">⚡ Actions…</option>
-          <option value="ctrl-alt-del">Send Ctrl+Alt+Del (SAS)</option>
-          <option value="alt-tab">Send Alt+Tab</option>
-          <option value="win-cmd">Send Win / Cmd Key</option>
-          <option value="print-screen">Send PrintScreen</option>
-          <option value="task-manager">Open Task Manager</option>
-          <option value="lock-screen">Lock Remote Screen</option>
-          <option value="uac-elevate">Request UAC Elevation</option>
-          <option value="restart">Remote Restart</option>
-          <option value="restart-safemode">Reboot Safe Mode (Net)</option>
-        </select>
+          <span class="toolbar-sep"></span>
 
-        <span class="toolbar-sep"></span>
+          <!-- Workspace Drawers -->
+          <div class="sess-hud__group">
+            <button id="btn-files-${sid}" class="chip ${session.drawer === 'files' ? 'is-on' : ''}" ${!s.capabilities.useFileManager ? 'disabled' : ''}>${icon('folder', 13)} Files</button>
+            <button id="btn-term-${sid}" class="chip ${session.drawer === 'terminal' ? 'is-on' : ''}">${icon('terminal', 13)} Shell</button>
+            <button id="btn-tunnels-${sid}" class="chip ${session.drawer === 'tunnels' ? 'is-on' : ''}" ${!s.capabilities.createTcpTunnels ? 'disabled' : ''}>${icon('tunnels', 13)} Tunnels</button>
+            <button id="btn-chat-${sid}" class="chip ${session.drawer === 'chat' ? 'is-on' : ''}">${icon('chat', 13)} Chat</button>
+            <button id="btn-sysinfo-${sid}" class="chip ${session.drawer === 'sysinfo' ? 'is-on' : ''}" ${!s.capabilities.querySysInfo ? 'disabled' : ''}>${icon('sysinfo', 13)} Info</button>
+          </div>
 
-        <button id="btn-fs-${sid}" class="btn-sm" title="Fullscreen">⛶</button>
-        <button id="btn-audio-${sid}" class="btn-sm ${!session.audioMuted ? 'btn-active' : ''}" title="Toggle Remote Audio">${session.audioMuted ? '🔇' : '🔊'}</button>
-        <button id="btn-lock-${sid}" class="btn-sm ${s.remoteInputLocked ? 'btn-active' : ''}" ${!s.capabilities.lockRemoteInput ? 'disabled' : ''} title="Lock Remote Keyboard & Mouse">🔒 Input</button>
-        <button id="btn-privacy-${sid}" class="btn-sm ${s.privacyMode ? 'btn-active' : ''}" ${!s.capabilities.enablePrivacyMode ? 'disabled' : ''} title="Privacy Mode (Screen Curtain)">🕶 Privacy</button>
-        <button id="btn-wb-${sid}" class="btn-sm ${session.whiteboardEnabled ? 'btn-active' : ''}" ${!s.capabilities.useWhiteboard ? 'disabled' : ''} title="Whiteboard Annotation">✏ Draw</button>
-        <button id="btn-shot-${sid}" class="btn-sm" title="Capture PNG Screenshot">📷</button>
-        <button id="btn-rec-${sid}" class="btn-sm ${s.recording ? 'btn-danger' : ''}" ${!s.capabilities.recordSession ? 'disabled' : ''} title="Record Session">${s.recording ? '⏹ Rec' : '⏺'}</button>
-        <button id="btn-switch-${sid}" class="btn-sm" title="Switch Sides (Role Reversal)">⇄</button>
+          <div style="flex:1;"></div>
 
-        <span class="toolbar-sep"></span>
-
-        <button id="btn-files-${sid}" class="btn-sm ${session.drawer === 'files' ? 'btn-active' : ''}" ${!s.capabilities.useFileManager ? 'disabled' : ''}>Files</button>
-        <button id="btn-tunnels-${sid}" class="btn-sm ${session.drawer === 'tunnels' ? 'btn-active' : ''}" ${!s.capabilities.createTcpTunnels ? 'disabled' : ''}>Tunnels</button>
-        <button id="btn-term-${sid}" class="btn-sm ${session.drawer === 'terminal' ? 'btn-active' : ''}">Shell</button>
-        <button id="btn-sysinfo-${sid}" class="btn-sm ${session.drawer === 'sysinfo' ? 'btn-active' : ''}" ${!s.capabilities.querySysInfo ? 'disabled' : ''}>SysInfo</button>
-        <button id="btn-print-${sid}" class="btn-sm" ${!s.capabilities.useRemotePrint ? 'disabled' : ''} title="Send PDF to Remote Print">🖨</button>
-        <button id="btn-chat-${sid}" class="btn-sm ${session.drawer === 'chat' ? 'btn-active' : ''}">Chat</button>
-
-        <div style="flex:1;"></div>
-        <span id="fps-${sid}" class="mono muted" style="font-size:11.5px;">${escapeHtml(formatTelemetryLabel(session))}</span>
-        <button id="sess-disconnect-${sid}" class="btn-sm btn-danger">Disconnect</button>
+          <!-- Telemetry + Pin/Collapse + Disconnect -->
+          <span id="fps-${sid}" class="mono muted" style="font-size:11.5px;">${escapeHtml(formatTelemetryLabel(session))}</span>
+          <button id="hud-pin-${sid}" class="iconbtn ${session.toolbarPinned ? 'is-on' : ''}" title="${session.toolbarPinned ? 'Pinned (click to auto-hide when controlling screen)' : 'Auto-hide active (click to pin bar open)'}">${icon('pin', 13)}</button>
+          <button id="hud-collapse-${sid}" class="iconbtn" title="Collapse Top Controls">${icon('chevron-up', 15)}</button>
+          <button id="sess-disconnect-${sid}" class="btn-sm btn-danger">Disconnect</button>
+        </div>
       </div>
 
       <div class="session-body">
@@ -904,11 +1019,11 @@ export function renderSessionView(
           ${
             session.whiteboardEnabled
               ? `<div class="wb-bar">
-                   <button class="btn-sm wb-tool ${session.whiteboardTool === 'pen' ? 'btn-active' : ''}" data-tool="pen">Pen</button>
-                   <button class="btn-sm wb-tool ${session.whiteboardTool === 'arrow' ? 'btn-active' : ''}" data-tool="arrow">Arrow</button>
-                   <button class="btn-sm wb-tool ${session.whiteboardTool === 'line' ? 'btn-active' : ''}" data-tool="line">Line</button>
-                   <button class="btn-sm wb-tool ${session.whiteboardTool === 'rect' ? 'btn-active' : ''}" data-tool="rect">Rect</button>
-                   <input id="wb-color-${sid}" type="color" value="${session.whiteboardColor}" style="width:30px;height:26px;padding:0;border:none;" />
+                   <button class="chip wb-tool ${session.whiteboardTool === 'pen' ? 'is-on' : ''}" data-tool="pen">Pen</button>
+                   <button class="chip wb-tool ${session.whiteboardTool === 'arrow' ? 'is-on' : ''}" data-tool="arrow">Arrow</button>
+                   <button class="chip wb-tool ${session.whiteboardTool === 'line' ? 'is-on' : ''}" data-tool="line">Line</button>
+                   <button class="chip wb-tool ${session.whiteboardTool === 'rect' ? 'is-on' : ''}" data-tool="rect">Rect</button>
+                   <input id="wb-color-${sid}" type="color" value="${session.whiteboardColor}" style="width:28px;height:26px;padding:0;border:1px solid var(--line);" />
                    <button id="wb-undo-${sid}" class="btn-sm">Undo</button>
                    <button id="wb-clear-${sid}" class="btn-sm btn-danger">Clear</button>
                  </div>`
@@ -920,7 +1035,7 @@ export function renderSessionView(
     </div>
   `;
 
-  // Preserve canvas pixels across rerenders if a previous canvas already existed for this session
+  // Preserve canvas pixels across rerenders
   const newCanvas = container.querySelector<HTMLCanvasElement>(`#canvas-${sid}`)!;
   const prevCanvas = liveCanvases.get(sid);
   if (prevCanvas && prevCanvas !== newCanvas && prevCanvas.width > 0) {
@@ -935,13 +1050,18 @@ export function renderSessionView(
   liveWbCanvases.set(sid, wbCanvas);
   syncWhiteboardDimensions(session);
 
-  wireRemoteInputHandlers(newCanvas, session, state);
+  wireRemoteInputHandlers(newCanvas, session, state, rerender);
   wireWhiteboardDrawing(wbCanvas, session, state);
   wireToolbarHandlers(container, newCanvas, session, rerender, onRequestSwitchSides);
   wireDrawerEvents(container, session, rerender);
 }
 
-function wireRemoteInputHandlers(canvas: HTMLCanvasElement, session: SessionUiState, state: AppState): void {
+function wireRemoteInputHandlers(
+  canvas: HTMLCanvasElement,
+  session: SessionUiState,
+  state: AppState,
+  rerender: () => void
+): void {
   const sid = session.summary.sessionId;
   let lastMoveSent = 0;
 
@@ -965,6 +1085,13 @@ function wireRemoteInputHandlers(canvas: HTMLCanvasElement, session: SessionUiSt
 
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
+  canvas.addEventListener('mouseenter', () => {
+    if (!session.toolbarPinned && !session.toolbarCollapsed && session.openPopover === 'none') {
+      session.toolbarCollapsed = true;
+      rerender();
+    }
+  });
+
   canvas.addEventListener('mousemove', (ev) => {
     const now = performance.now();
     if (now - lastMoveSent < 16) return;
@@ -974,6 +1101,11 @@ function wireRemoteInputHandlers(canvas: HTMLCanvasElement, session: SessionUiSt
   });
 
   canvas.addEventListener('mousedown', (ev) => {
+    if (session.openPopover !== 'none') {
+      session.openPopover = 'none';
+      rerender();
+      return;
+    }
     ev.preventDefault();
     canvas.focus();
     const { x, y } = normCoords(ev);
@@ -1042,7 +1174,6 @@ function wireRemoteInputHandlers(canvas: HTMLCanvasElement, session: SessionUiSt
   canvas.addEventListener('keydown', handleKey('down'));
   canvas.addEventListener('keyup', handleKey('up'));
 
-  // Drag-and-Drop files directly onto remote desktop canvas
   canvas.addEventListener('dragover', (e) => e.preventDefault());
   canvas.addEventListener('drop', (e) => {
     e.preventDefault();
@@ -1113,50 +1244,108 @@ function wireToolbarHandlers(
 ): void {
   const sid = session.summary.sessionId;
 
+  // Collapse / Expand / Pin HUD
+  const expandPill = container.querySelector<HTMLElement>(`#hud-expand-pill-${sid}`);
+  expandPill?.addEventListener('click', () => {
+    session.toolbarCollapsed = false;
+    rerender();
+  });
+  expandPill?.addEventListener('mouseenter', () => {
+    if (!session.toolbarPinned && session.toolbarCollapsed) {
+      session.toolbarCollapsed = false;
+      rerender();
+    }
+  });
+
+  container.querySelector(`#hud-collapse-${sid}`)?.addEventListener('click', () => {
+    session.openPopover = 'none';
+    session.toolbarCollapsed = true;
+    rerender();
+  });
+
+  container.querySelector(`#hud-pin-${sid}`)?.addEventListener('click', () => {
+    session.toolbarPinned = !session.toolbarPinned;
+    showToast(
+      session.toolbarPinned ? 'Top controls pinned open' : 'Top controls set to auto-collapse on cursor move',
+      'info'
+    );
+    rerender();
+  });
+
+  // Popover toggles
+  container.querySelector(`#pop-btn-display-${sid}`)?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    session.openPopover = session.openPopover === 'display' ? 'none' : 'display';
+    rerender();
+  });
+  container.querySelector(`#pop-btn-actions-${sid}`)?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    session.openPopover = session.openPopover === 'actions' ? 'none' : 'actions';
+    rerender();
+  });
+
+  // Monitor & Popout
   container.querySelectorAll<HTMLButtonElement>('.mon-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const idx = Number(btn.dataset.idx);
+      session.openPopover = 'none';
       void window.opendesk.selectDisplay(sid, idx);
     });
   });
 
   container.querySelector(`#btn-popout-${sid}`)?.addEventListener('click', () => {
+    session.openPopover = 'none';
     void window.opendesk.openMonitorPopout(sid, session.summary.activeDisplayIndex);
+    rerender();
   });
 
-  container.querySelector(`#sel-scale-${sid}`)?.addEventListener('change', (ev) => {
-    session.scalingMode = (ev.target as HTMLSelectElement).value as SessionUiState['scalingMode'];
-    applyCanvasScaling(canvas, session);
+  // Scaling, Quality, Codec, Keyboard chips inside popcards
+  container.querySelectorAll<HTMLButtonElement>('.scale-chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      session.scalingMode = btn.dataset.scale as SessionUiState['scalingMode'];
+      applyCanvasScaling(canvas, session);
+      rerender();
+    });
   });
 
-  container.querySelector(`#sel-quality-${sid}`)?.addEventListener('change', (ev) => {
-    session.qualityPreset = (ev.target as HTMLSelectElement).value as SessionUiState['qualityPreset'];
-    void window.opendesk.setQuality(sid, session.qualityPreset, 32, session.grayscale, session.codecMode);
+  container.querySelectorAll<HTMLButtonElement>('.qual-chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      session.qualityPreset = btn.dataset.qual as SessionUiState['qualityPreset'];
+      void window.opendesk.setQuality(sid, session.qualityPreset, 32, session.grayscale, session.codecMode);
+      rerender();
+    });
   });
 
-  container.querySelector(`#sel-codec-${sid}`)?.addEventListener('change', (ev) => {
-    session.codecMode = (ev.target as HTMLSelectElement).value as CodecMode;
-    void window.opendesk.setQuality(sid, session.qualityPreset, 32, session.grayscale, session.codecMode);
+  container.querySelectorAll<HTMLButtonElement>('.codec-chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      session.codecMode = btn.dataset.codec as CodecMode;
+      void window.opendesk.setQuality(sid, session.qualityPreset, 32, session.grayscale, session.codecMode);
+      rerender();
+    });
   });
 
-  container.querySelector(`#sel-kb-${sid}`)?.addEventListener('change', (ev) => {
-    session.keyboardMode = (ev.target as HTMLSelectElement).value as 'translate' | 'scancode';
+  container.querySelectorAll<HTMLButtonElement>('.kb-chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      session.keyboardMode = btn.dataset.kb as 'translate' | 'scancode';
+      rerender();
+    });
   });
 
-  container.querySelector(`#btn-swap-cmd-${sid}`)?.addEventListener('click', () => {
+  // Switches inside popcards
+  container.querySelector(`#sw-swapcmd-${sid}`)?.addEventListener('click', () => {
     session.swapCmdCtrl = !session.swapCmdCtrl;
     showToast(session.swapCmdCtrl ? 'Cmd ↔ Ctrl shortcut swap enabled' : 'Cmd ↔ Ctrl swap disabled', 'info');
     rerender();
   });
 
-  container.querySelector(`#btn-autores-${sid}`)?.addEventListener('click', () => {
+  container.querySelector(`#sw-autores-${sid}`)?.addEventListener('click', () => {
     session.autoAdaptResolution = !session.autoAdaptResolution;
     if (session.autoAdaptResolution) {
       const vp = container.querySelector<HTMLElement>(`#vp-${sid}`);
       const w = Math.max(1024, Math.round((vp?.clientWidth || window.innerWidth) * window.devicePixelRatio));
       const h = Math.max(640, Math.round((vp?.clientHeight || window.innerHeight) * window.devicePixelRatio));
       void window.opendesk.requestDisplayResolution(sid, session.summary.activeDisplayIndex, w, h);
-      showToast(`Adapting remote display to match ${w}×${h}…`, 'info');
+      showToast(`Adapting remote display to ${w}×${h}…`, 'info');
     } else {
       void window.opendesk.restoreDisplayResolution(sid);
       showToast('Restoring original remote display resolution…', 'info');
@@ -1164,22 +1353,33 @@ function wireToolbarHandlers(
     rerender();
   });
 
-  container.querySelector(`#sel-special-${sid}`)?.addEventListener('change', async (ev) => {
-    const sel = ev.target as HTMLSelectElement;
-    const v = sel.value;
-    sel.value = '';
-    if (!v) return;
-    if (v === 'restart' || v === 'restart-safemode') {
-      if (window.confirm(`Send ${v} command to ${session.summary.peerAlias}?`)) {
-        await window.opendesk.sendPowerAction(sid, v);
-        showToast(`Sent ${v} request`, 'info');
+  container.querySelector(`#sw-lockinput-${sid}`)?.addEventListener('click', () => {
+    void window.opendesk.setRemoteInputLock(sid, !session.summary.remoteInputLocked);
+  });
+
+  container.querySelector(`#sw-privacy-${sid}`)?.addEventListener('click', () => {
+    void window.opendesk.setPrivacyMode(sid, !session.summary.privacyMode);
+  });
+
+  // System & Privileged Actions
+  container.querySelectorAll<HTMLButtonElement>('.sys-act').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const v = btn.dataset.act || '';
+      session.openPopover = 'none';
+      rerender();
+      if (!v) return;
+      if (v === 'restart' || v === 'restart-safemode') {
+        if (window.confirm(`Send ${v} command to ${session.summary.peerAlias}?`)) {
+          await window.opendesk.sendPowerAction(sid, v);
+          showToast(`Sent ${v} request`, 'info');
+        }
+      } else if (v === 'uac-elevate') {
+        await window.opendesk.requestElevation(sid);
+        showToast('Sent UAC elevation request to remote host', 'info');
+      } else {
+        await window.opendesk.sendSpecialKey(sid, v as SpecialKeyAction);
       }
-    } else if (v === 'uac-elevate') {
-      await window.opendesk.requestElevation(sid);
-      showToast('Sent UAC elevation request to remote host', 'info');
-    } else {
-      await window.opendesk.sendSpecialKey(sid, v as SpecialKeyAction);
-    }
+    });
   });
 
   container.querySelector(`#btn-fs-${sid}`)?.addEventListener('click', () => {
@@ -1192,14 +1392,6 @@ function wireToolbarHandlers(
     session.audioMuted = !session.audioMuted;
     void window.opendesk.setAudioEnabled(sid, !session.audioMuted);
     rerender();
-  });
-
-  container.querySelector(`#btn-lock-${sid}`)?.addEventListener('click', () => {
-    void window.opendesk.setRemoteInputLock(sid, !session.summary.remoteInputLocked);
-  });
-
-  container.querySelector(`#btn-privacy-${sid}`)?.addEventListener('click', () => {
-    void window.opendesk.setPrivacyMode(sid, !session.summary.privacyMode);
   });
 
   container.querySelector(`#btn-wb-${sid}`)?.addEventListener('click', () => {
@@ -1252,6 +1444,7 @@ function wireToolbarHandlers(
   });
 
   container.querySelector(`#btn-switch-${sid}`)?.addEventListener('click', () => {
+    session.openPopover = 'none';
     if (onRequestSwitchSides) {
       onRequestSwitchSides(session);
     } else {
@@ -1261,11 +1454,14 @@ function wireToolbarHandlers(
   });
 
   container.querySelector(`#btn-print-${sid}`)?.addEventListener('click', async () => {
+    session.openPopover = 'none';
+    rerender();
     const res = (await window.opendesk.sendRemotePrint(sid)) as { sent: boolean; fileName?: string };
     if (res.sent) showToast(`Sent "${res.fileName}" to Remote Print`, 'success');
   });
 
   const toggleDrawer = (target: SessionUiState['drawer']) => {
+    session.openPopover = 'none';
     session.drawer = session.drawer === target ? 'none' : target;
     if (session.drawer === 'sysinfo') void window.opendesk.requestSysInfo(sid);
     if (session.drawer === 'files') {
@@ -1299,7 +1495,6 @@ function wireDrawerEvents(container: HTMLElement, session: SessionUiState, reren
     rerender();
   });
 
-  // Chat
   const sendChat = () => {
     const inp = container.querySelector<HTMLInputElement>(`#chat-input-${sid}`);
     if (!inp || !inp.value.trim()) return;
@@ -1311,12 +1506,10 @@ function wireDrawerEvents(container: HTMLElement, session: SessionUiState, reren
     if ((e as KeyboardEvent).key === 'Enter') sendChat();
   });
 
-  // SysInfo
   container.querySelector(`#sysinfo-refresh-${sid}`)?.addEventListener('click', () => {
     void window.opendesk.requestSysInfo(sid);
   });
 
-  // Real PTY Interactive Terminal
   const measureTermSize = (): { cols: number; rows: number } => {
     const outEl = container.querySelector<HTMLElement>(`#term-out-${sid}`);
     if (!outEl) return { cols: 100, rows: 30 };
@@ -1380,7 +1573,6 @@ function wireDrawerEvents(container: HTMLElement, session: SessionUiState, reren
     if ((e as KeyboardEvent).key === 'Enter') sendTerm();
   });
 
-  // Tunnels
   container.querySelector(`#tun-add-${sid}`)?.addEventListener('click', async () => {
     const dir = (container.querySelector(`#tun-dir-${sid}`) as HTMLSelectElement).value;
     const lport = Number((container.querySelector(`#tun-lport-${sid}`) as HTMLInputElement).value);
@@ -1501,7 +1693,6 @@ function wireFileManagerEvents(container: HTMLElement, session: SessionUiState, 
     });
   });
 
-  // Remote Pane
   container.querySelector(`#fm-remote-up-${sid}`)?.addEventListener('click', () => {
     const sep = session.remoteDir.includes('\\') ? '\\' : '/';
     const parts = session.remoteDir.replace(/[\\/]+$/, '').split(/[\\/]/);

@@ -16,6 +16,7 @@
     "src/persistence/**/*.ts",
     "src/transport/**/*.ts",
     "src/platform/**/*.ts",
+    "src/integrations/**/*.ts",
     "src/main/**/*.ts"
   ],
   "exclude": [

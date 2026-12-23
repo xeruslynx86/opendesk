@@ -61,7 +61,12 @@ const MAX_CLIPBOARD_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MB safety cap
 
 export interface PendingConsentEntry {
   request: IncomingConsentRequest;
-  resolve: (decision: { accepted: boolean; capabilities?: CapabilityFlags; trustPeer?: boolean }) => void;
+  resolve: (decision: {
+    accepted: boolean;
+    capabilities?: CapabilityFlags;
+    trustPeer?: boolean;
+    autoAcceptUnattended?: boolean;
+  }) => void;
   socket: tls.TLSSocket;
   peerPublicKeyPem: string;
 }
@@ -399,9 +404,18 @@ export class SessionManager extends EventEmitter {
       }
     }
 
-    // 3. Sign server's challenge & send AuthRequest
+    // 3. Sign server's challenge & send AuthRequest (using saved auto-login password if available)
     const serverChallenge = Buffer.from(challengeFrame.meta.challengeBase64, 'base64');
     const clientSig = signChallenge(identity.ed25519PrivateKeyPem, serverChallenge);
+    const savedPassword = !req.unattendedPassword
+      ? this.store.getSavedPeerPassword({
+          fingerprint: peerFingerprint,
+          host: req.host,
+          port: req.port,
+          targetId: req.targetId,
+        })
+      : undefined;
+    const effectivePassword = req.unattendedPassword || savedPassword || '';
 
     socket.write(
       encodeFrame(MessageType.AuthRequest, {
@@ -409,7 +423,7 @@ export class SessionManager extends EventEmitter {
         clientChallengeBase64: clientChallenge.toString('base64'),
         mode: req.mode,
         profileId: req.profileId || 'default',
-        password: req.unattendedPassword || '',
+        password: effectivePassword,
         totpCode: req.totpCode || '',
       })
     );
@@ -428,6 +442,17 @@ export class SessionManager extends EventEmitter {
 
     if (authResp.type !== MessageType.AuthResponse || !authResp.meta.accepted) {
       socket.destroy();
+      if (authResp.meta.code === 'BAD_PASSWORD' && savedPassword && !req.unattendedPassword) {
+        this.store.clearSavedPeerPassword({
+          fingerprint: peerFingerprint,
+          host: req.host,
+          port: req.port,
+          targetId: req.targetId,
+        });
+        throw new Error(
+          '[SAVED_PASSWORD_INVALID] Saved unattended password was rejected by remote host — please enter the current password.'
+        );
+      }
       const code = authResp.meta.code ? `[${authResp.meta.code}] ` : '';
       throw new Error(`${code}${authResp.meta.reason || 'Remote host declined the connection'}`);
     }
@@ -438,13 +463,48 @@ export class SessionManager extends EventEmitter {
       throw new Error('Remote host failed mutual Ed25519 signature verification');
     }
 
-    // Record TOFU trust automatically on first successful verified outgoing session
+    // Persist or refresh encrypted auto-login password when requested
+    if (req.unattendedPassword && req.rememberPassword) {
+      this.store.setSavedPeerPassword(
+        {
+          fingerprint: peerFingerprint,
+          host: req.host,
+          port: req.port,
+          targetId: req.targetId,
+        },
+        req.unattendedPassword
+      );
+    } else if (savedPassword) {
+      this.store.setSavedPeerPassword(
+        {
+          fingerprint: peerFingerprint,
+          host: req.host,
+          port: req.port,
+          targetId: req.targetId,
+        },
+        savedPassword
+      );
+    }
+
+    // Record TOFU trust & recent connection history automatically on verified outgoing session
     this.store.trustPeer({
       fingerprint: peerFingerprint,
       numericId: derivedPeerId,
       alias: challengeFrame.meta.alias,
     });
     this.store.touchAddressBookConnection(req.host, req.port);
+    const recentList = this.store.recordRecentConnection({
+      peerId: derivedPeerId,
+      peerAlias: challengeFrame.meta.alias || derivedPeerId,
+      host: req.host,
+      port: req.port,
+      useRelay: Boolean(req.useRelay),
+      os: challengeFrame.meta.os,
+      mode: req.mode,
+      fingerprint: peerFingerprint,
+      lastConnectedAt: new Date().toISOString(),
+    });
+    this.emit('history-updated', recentList);
 
     const sessionId = authResp.meta.sessionId || crypto.randomUUID();
     const summary: ActiveSessionSummary = {
@@ -702,6 +762,35 @@ export class SessionManager extends EventEmitter {
       return;
     }
 
+    // Check Trusted Ed25519 Key Unattended Auto-Accept flow
+    if (this.store.isPeerAutoAcceptUnattended(peerInfo.fingerprint)) {
+      if (settings.totp.enabled) {
+        if (!totpCode) {
+          rejectWith('Two-Factor Authentication (TOTP) code required', 'TOTP_REQUIRED');
+          return;
+        }
+        if (!verifyTotpCode(settings.totp.secretBase32, totpCode)) {
+          rejectWith('Invalid 2FA TOTP code', 'INVALID_TOTP');
+          return;
+        }
+      }
+      const autoProfile =
+        profiles.find((p) => p.id === 'unattended') ??
+        profiles.find((p) => p.id === settings.defaultProfileId) ??
+        profiles[0];
+      this.finalizeAcceptedIncoming({
+        socket,
+        decoder,
+        remoteAddress,
+        peerInfo,
+        serverSignature,
+        mode: requestedMode,
+        capabilities: { ...(autoProfile?.capabilities ?? defaultInteractiveCapabilities()) },
+        fileManagerAllowedDirs: autoProfile?.fileManagerAllowedDirs,
+      });
+      return;
+    }
+
     // Otherwise: Interactive Consent Dialog
     const defaultProfile =
       profiles.find((p) => p.id === requestedProfileId) ??
@@ -722,42 +811,51 @@ export class SessionManager extends EventEmitter {
       profileId: defaultProfile?.id ?? 'default',
     };
 
-    const decision = await new Promise<{ accepted: boolean; capabilities?: CapabilityFlags; trustPeer?: boolean }>(
-      (resolve) => {
-        const timer = setTimeout(() => {
-          this.pendingConsents.delete(requestId);
-          this.emit('consent-expired', requestId);
-          resolve({ accepted: false });
-        }, 60_000);
+    const decision = await new Promise<{
+      accepted: boolean;
+      capabilities?: CapabilityFlags;
+      trustPeer?: boolean;
+      autoAcceptUnattended?: boolean;
+    }>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingConsents.delete(requestId);
+        this.emit('consent-expired', requestId);
+        resolve({ accepted: false });
+      }, 60_000);
 
-        const cleanupResolve = (val: { accepted: boolean; capabilities?: CapabilityFlags; trustPeer?: boolean }) => {
-          clearTimeout(timer);
-          this.pendingConsents.delete(requestId);
-          resolve(val);
-        };
+      const cleanupResolve = (val: {
+        accepted: boolean;
+        capabilities?: CapabilityFlags;
+        trustPeer?: boolean;
+        autoAcceptUnattended?: boolean;
+      }) => {
+        clearTimeout(timer);
+        this.pendingConsents.delete(requestId);
+        resolve(val);
+      };
 
-        this.pendingConsents.set(requestId, {
-          request: consentRequest,
-          resolve: cleanupResolve,
-          socket,
-          peerPublicKeyPem: peerInfo.publicKeyPem,
-        });
+      this.pendingConsents.set(requestId, {
+        request: consentRequest,
+        resolve: cleanupResolve,
+        socket,
+        peerPublicKeyPem: peerInfo.publicKeyPem,
+      });
 
-        socket.once('close', () => cleanupResolve({ accepted: false }));
-        this.emit('consent-request', consentRequest);
-      }
-    );
+      socket.once('close', () => cleanupResolve({ accepted: false }));
+      this.emit('consent-request', consentRequest);
+    });
 
     if (!decision.accepted || socket.destroyed) {
       rejectWith('Connection declined by remote user', 'REJECTED');
       return;
     }
 
-    if (decision.trustPeer) {
+    if (decision.trustPeer || decision.autoAcceptUnattended) {
       this.store.trustPeer({
         fingerprint: peerInfo.fingerprint,
         numericId: peerInfo.numericId,
         alias: peerInfo.alias,
+        ...(decision.autoAcceptUnattended ? { autoAcceptUnattended: true } : {}),
       });
     }
 
@@ -777,11 +875,12 @@ export class SessionManager extends EventEmitter {
     requestId: string,
     accepted: boolean,
     capabilities?: CapabilityFlags,
-    trustPeer?: boolean
+    trustPeer?: boolean,
+    autoAcceptUnattended?: boolean
   ): boolean {
     const entry = this.pendingConsents.get(requestId);
     if (!entry) return false;
-    entry.resolve({ accepted, capabilities, trustPeer });
+    entry.resolve({ accepted, capabilities, trustPeer, autoAcceptUnattended });
     return true;
   }
 

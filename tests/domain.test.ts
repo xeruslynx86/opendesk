@@ -23,7 +23,9 @@ import { evaluateAcl, isExactAllowedRoot, isPathWithinAllowedDirs } from '../src
 import { applyCmdCtrlSwap, translateKeyForMac, translateKeyForWindows } from '../src/domain/keymap';
 import { buildMagicPacket } from '../src/domain/wol';
 import { parseCliArgs, parseOpenDeskTarget } from '../src/domain/uri';
-import { parseTailscaleStatusJson } from '../src/transport/tailscale-discovery';
+import { parseSameUserProofFilename, parseTailscaleStatusJson } from '../src/transport/tailscale-discovery';
+import { compareSemver } from '../src/domain/version';
+import { extractZipBufferToDir, resolveActiveLiveBundle } from '../src/integrations/updater';
 import { OpenDeskStore, SecretCipher } from '../src/persistence/store';
 import { PrioritySocketWriter } from '../src/transport/priority-writer';
 import { renderAnsiToHtml } from '../src/renderer/terminal-renderer';
@@ -387,3 +389,143 @@ test('renderAnsiToHtml renders ANSI SGR styles and escapes HTML safely', () => {
   assert.ok(html.includes('&lt;script&gt;'));
   assert.ok(!html.includes('<script>'));
 });
+
+test('OpenDeskStore persists recent connections, encrypts unattended auto-login credentials, and tracks trusted auto-accept', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opendesk-history-test-'));
+  try {
+    const mockCipher: SecretCipher = {
+      isAvailable: () => true,
+      encrypt: (plain) => Buffer.from(`ENC:${plain}`, 'utf8').toString('base64'),
+      decrypt: (blob) => {
+        const dec = Buffer.from(blob, 'base64').toString('utf8');
+        if (!dec.startsWith('ENC:')) throw new Error('bad cipher');
+        return dec.slice(4);
+      },
+    };
+
+    const store = new OpenDeskStore(dir);
+    store.attachSecretCipher(mockCipher);
+
+    store.setSavedPeerPassword(
+      { fingerprint: 'AA:BB:CC:11', host: '100.97.146.81', port: 47690 },
+      'unattended-secret-pw-99'
+    );
+
+    store.recordRecentConnection({
+      peerId: '123456789',
+      peerAlias: 'osting@work',
+      host: '100.97.146.81',
+      port: 47690,
+      useRelay: false,
+      os: 'win32',
+      mode: 'desktop',
+      fingerprint: 'AA:BB:CC:11',
+      lastConnectedAt: '2026-12-23T10:00:00.000Z',
+    });
+
+    // Reconnecting to the same peer deduplicates and updates timestamp/mode at the top
+    store.recordRecentConnection({
+      peerId: '987654321',
+      peerAlias: 'macbook@home',
+      host: '100.108.194.33',
+      port: 47690,
+      useRelay: false,
+      os: 'darwin',
+      mode: 'desktop',
+      fingerprint: 'DD:EE:FF:22',
+      lastConnectedAt: '2026-12-23T10:05:00.000Z',
+    });
+    store.recordRecentConnection({
+      peerId: '123456789',
+      peerAlias: 'osting-win@work',
+      host: '100.97.146.81',
+      port: 47690,
+      useRelay: false,
+      os: 'win32',
+      mode: 'terminal',
+      fingerprint: 'AA:BB:CC:11',
+      lastConnectedAt: '2026-12-23T10:10:00.000Z',
+    });
+
+    const recent = store.getRecentConnections();
+    assert.equal(recent.length, 2);
+    assert.equal(recent[0].peerAlias, 'osting-win@work');
+    assert.equal(recent[0].mode, 'terminal');
+    assert.equal(recent[0].hasSavedPassword, true);
+    assert.equal(recent[1].peerAlias, 'macbook@home');
+    assert.equal(recent[1].hasSavedPassword, false);
+
+    // Ensure raw JSON on disk NEVER stores plaintext saved unattended password
+    const rawJson = fs.readFileSync(path.join(dir, 'opendesk-store.json'), 'utf8');
+    assert.ok(!rawJson.includes('unattended-secret-pw-99'));
+
+    // Reload from disk and verify password round-trips and trusted key auto-accept works
+    const reloaded = new OpenDeskStore(dir);
+    reloaded.attachSecretCipher(mockCipher);
+    assert.equal(
+      reloaded.getSavedPeerPassword({ fingerprint: 'AA:BB:CC:11' }),
+      'unattended-secret-pw-99'
+    );
+    assert.equal(
+      reloaded.getSavedPeerPassword({ host: '100.97.146.81', port: 47690 }),
+      'unattended-secret-pw-99'
+    );
+
+    reloaded.trustPeer({
+      fingerprint: 'DD:EE:FF:22',
+      numericId: '987654321',
+      alias: 'macbook@home',
+      autoAcceptUnattended: true,
+    });
+    assert.equal(reloaded.isPeerAutoAcceptUnattended('DD:EE:FF:22'), true);
+    reloaded.setTrustedPeerAutoAccept('DD:EE:FF:22', false);
+    assert.equal(reloaded.isPeerAutoAcceptUnattended('DD:EE:FF:22'), false);
+
+    reloaded.clearSavedPeerPassword({ fingerprint: 'AA:BB:CC:11', host: '100.97.146.81', port: 47690 });
+    assert.equal(reloaded.getSavedPeerPassword({ fingerprint: 'AA:BB:CC:11' }), undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('macOS Tailscale sameuserproof parser and semver comparison', () => {
+  const proof = parseSameUserProofFilename('sameuserproof-52814-9f8e7d6c5b4a3210fedcba');
+  assert.deepEqual(proof, { port: 52814, token: '9f8e7d6c5b4a3210fedcba' });
+  assert.equal(parseSameUserProofFilename('unrelated-file.txt'), null);
+  assert.equal(parseSameUserProofFilename('sameuserproof-0-abc'), null);
+
+  assert.equal(compareSemver('1.2.0', '1.1.0'), 1);
+  assert.equal(compareSemver('1.1.0', '1.1.0'), 0);
+  assert.equal(compareSemver('v1.1.9', '1.2.0'), -1);
+  assert.equal(compareSemver('2.0.0', '1.99.99'), 1);
+});
+
+test('OTA live bundle resolver validates Electron major and retires obsolete live overrides', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opendesk-ota-test-'));
+  try {
+    const verDir = path.join(dir, 'live-update', 'versions', '1.3.0', 'dist', 'main');
+    fs.mkdirSync(verDir, { recursive: true });
+    fs.writeFileSync(path.join(verDir, 'main.js'), '// live entry', 'utf8');
+    fs.writeFileSync(
+      path.join(dir, 'live-update', 'active.json'),
+      JSON.stringify({ version: '1.3.0', electronMajor: 35, sha256: 'abc', activatedAt: new Date().toISOString() }),
+      'utf8'
+    );
+
+    // Compatible Electron major & newer version -> activates
+    const active = resolveActiveLiveBundle(dir, '1.2.0', 35);
+    assert.ok(active);
+    assert.equal(active.version, '1.3.0');
+
+    // Mismatched Electron major -> skipped safely
+    assert.equal(resolveActiveLiveBundle(dir, '1.2.0', 36), null);
+
+    // Newer binary installed (>= 1.3.0) -> retires and cleans up live-update folder
+    assert.equal(resolveActiveLiveBundle(dir, '1.3.0', 35), null);
+    assert.equal(fs.existsSync(path.join(dir, 'live-update')), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+

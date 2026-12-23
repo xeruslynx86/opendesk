@@ -1,13 +1,44 @@
-import { ChildProcessWithoutNullStreams, spawn, execFile } from 'node:child_process';
+import { ChildProcessWithoutNullStreams, spawn, execFile, execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DisplayInfo, KeyInputEvent, MouseInputEvent, SpecialKeyAction } from '../domain/types';
 import { translateKeyForMac } from '../domain/keymap';
 
+let cachedAppleSilicon: boolean | null = null;
+
+/**
+ * Returns true when running on Apple Silicon hardware (even if the current process is translated via Rosetta 2).
+ */
+export function isAppleSiliconHardware(): boolean {
+  if (process.platform !== 'darwin') return false;
+  if (process.arch === 'arm64') return true;
+  if (cachedAppleSilicon !== null) return cachedAppleSilicon;
+  try {
+    const out = execFileSync('/usr/sbin/sysctl', ['-n', 'hw.optional.arm64'], {
+      encoding: 'utf8',
+      timeout: 1500,
+    }).trim();
+    cachedAppleSilicon = out === '1';
+  } catch {
+    cachedAppleSilicon = false;
+  }
+  return cachedAppleSilicon;
+}
+
+/**
+ * Returns true if OpenDesk is currently running an Intel x86_64 binary under Rosetta 2 on Apple Silicon.
+ */
+export function isRunningUnderRosetta(): boolean {
+  return process.platform === 'darwin' && process.arch === 'x64' && isAppleSiliconHardware();
+}
+
 /**
  * macOS native input & TCC bridge.
- * Uses the bundled Swift CoreGraphics/Accessibility helper (`opendesk-helper`) when available,
- * or launches `swift deploy/macos/opendesk-helper.swift` in development.
+ * Uses a native arm64/x86_64 compiled Swift helper (`opendesk-helper`), auto-compiling once into
+ * `~/Library/Application Support/OpenDesk/bin/` with explicit `-target arm64-apple-macos12` on Apple Silicon
+ * so macOS never triggers Rosetta/non-arm64 compatibility warnings.
  */
 export class MacOsInputBridge {
   private proc: ChildProcessWithoutNullStreams | null = null;
@@ -17,24 +48,79 @@ export class MacOsInputBridge {
   private stdoutBuf = '';
   private pendingRes = new Map<string, (res: { ok: boolean; width?: number; height?: number; message?: string }) => void>();
 
-  private resolveHelperCommand(): { cmd: string; args: string[] } | null {
-    const candidates = [
-      path.join(process.resourcesPath || '', 'deploy', 'macos', 'opendesk-helper'),
-      path.join(process.cwd(), 'deploy', 'macos', 'opendesk-helper'),
-    ];
-    for (const bin of candidates) {
-      if (bin && fs.existsSync(bin)) {
-        return { cmd: bin, args: [] };
-      }
-    }
-    const swiftSources = [
+  private findSwiftSource(): string | null {
+    const sources = [
+      process.env.OPENDESK_LIVE_ROOT
+        ? path.join(process.env.OPENDESK_LIVE_ROOT, 'deploy', 'macos', 'opendesk-helper.swift')
+        : '',
       path.join(process.resourcesPath || '', 'deploy', 'macos', 'opendesk-helper.swift'),
       path.join(process.cwd(), 'deploy', 'macos', 'opendesk-helper.swift'),
     ];
-    for (const src of swiftSources) {
-      if (src && fs.existsSync(src)) {
-        return { cmd: 'swift', args: [src] };
+    for (const src of sources) {
+      if (src && fs.existsSync(src)) return src;
+    }
+    return null;
+  }
+
+  private ensureNativeHelperBinary(swiftSrc: string): string | null {
+    try {
+      const srcHash = crypto
+        .createHash('sha256')
+        .update(fs.readFileSync(swiftSrc))
+        .digest('hex')
+        .slice(0, 12);
+      const archTag = isAppleSiliconHardware() ? 'arm64' : 'x86_64';
+      const binDir = path.join(os.homedir(), 'Library', 'Application Support', 'OpenDesk', 'bin');
+      fs.mkdirSync(binDir, { recursive: true });
+      const cachedBin = path.join(binDir, `opendesk-helper-${archTag}-${srcHash}`);
+      if (fs.existsSync(cachedBin)) {
+        return cachedBin;
       }
+
+      if (isAppleSiliconHardware()) {
+        execFileSync(
+          '/usr/bin/arch',
+          ['-arm64', 'swiftc', '-O', '-target', 'arm64-apple-macos12', swiftSrc, '-o', cachedBin],
+          { timeout: 25_000, stdio: 'ignore' }
+        );
+      } else {
+        execFileSync('swiftc', ['-O', '-target', 'x86_64-apple-macos12', swiftSrc, '-o', cachedBin], {
+          timeout: 25_000,
+          stdio: 'ignore',
+        });
+      }
+      fs.chmodSync(cachedBin, 0o755);
+      return cachedBin;
+    } catch {
+      return null;
+    }
+  }
+
+  private resolveHelperCommand(): { cmd: string; args: string[] } | null {
+    const swiftSrc = this.findSwiftSource();
+
+    // If not running from an OTA update override, check pre-bundled native binary first
+    if (!process.env.OPENDESK_LIVE_ROOT) {
+      const bundledBins = [
+        path.join(process.resourcesPath || '', 'deploy', 'macos', 'opendesk-helper'),
+        path.join(process.cwd(), 'deploy', 'macos', 'opendesk-helper'),
+      ];
+      for (const bin of bundledBins) {
+        if (bin && fs.existsSync(bin)) {
+          return { cmd: bin, args: [] };
+        }
+      }
+    }
+
+    if (swiftSrc) {
+      const compiled = this.ensureNativeHelperBinary(swiftSrc);
+      if (compiled) {
+        return { cmd: compiled, args: [] };
+      }
+      if (isAppleSiliconHardware() && fs.existsSync('/usr/bin/arch')) {
+        return { cmd: '/usr/bin/arch', args: ['-arm64', 'swift', swiftSrc] };
+      }
+      return { cmd: 'swift', args: [swiftSrc] };
     }
     return null;
   }
@@ -155,9 +241,7 @@ export class MacOsInputBridge {
   }
 
   lockWorkstation(): void {
-    // Primary: invoke macOS native SACLockScreenImmediate / Ctrl+Cmd+Q via helper
     this.send({ op: 'special', action: 'lock-screen' });
-    // Fallback if helper isn't running: switch to Login Window immediately regardless of sleep password setting
     if (!this.ready) {
       execFile(
         '/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession',

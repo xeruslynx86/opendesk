@@ -9,6 +9,7 @@ import {
   AuditLogEntry,
   IdentityData,
   PermissionProfile,
+  RecentConnectionEntry,
   TrustedPeer,
 } from '../domain/types';
 import { generateIdentity, generateTotpSecret } from '../domain/crypto';
@@ -23,6 +24,13 @@ export interface SecretCipher {
   decrypt(cipherText: string): string;
 }
 
+export interface PeerCredentialLookup {
+  fingerprint?: string;
+  host?: string;
+  port?: number;
+  targetId?: string;
+}
+
 export interface PersistedDatabase {
   schemaVersion: 1;
   workspaceId: string;
@@ -32,7 +40,22 @@ export interface PersistedDatabase {
   aclRules: AclRule[];
   trustedPeers: TrustedPeer[];
   addressBook: AddressBookEntry[];
+  recentConnections: RecentConnectionEntry[];
+  peerCredentials: Record<string, string>;
   auditLogs: AuditLogEntry[];
+}
+
+function normalizeFpKey(fp?: string): string | null {
+  if (!fp || !fp.trim()) return null;
+  return `fp:${fp.replace(/:/g, '').trim().toUpperCase()}`;
+}
+
+function normalizeEndpointKey(host?: string, port?: number, targetId?: string): string | null {
+  if (targetId && targetId.trim()) {
+    return `id:${targetId.replace(/\s+/g, '').toLowerCase()}`;
+  }
+  if (!host || !host.trim()) return null;
+  return `ep:${host.trim().toLowerCase()}:${port || DEFAULT_OPENDESK_PORT}`;
 }
 
 export function resolveDefaultDataDir(portableMode: boolean, customDir?: string): string {
@@ -113,6 +136,18 @@ export class OpenDeskStore {
     if (db.settings.proxy) {
       db.settings.proxy.password = unwrap(db.settings.proxy.password);
     }
+    if (db.peerCredentials) {
+      const nextCreds: Record<string, string> = {};
+      for (const [k, v] of Object.entries(db.peerCredentials)) {
+        try {
+          const dec = unwrap(v);
+          if (dec) nextCreds[k] = dec;
+        } catch {
+          // Drop undecryptable credential entry rather than corrupting startup
+        }
+      }
+      db.peerCredentials = nextCreds;
+    }
     return hadPlaintext;
   }
 
@@ -121,6 +156,12 @@ export class OpenDeskStore {
     if (!cipher || !cipher.isAvailable()) {
       return this.db;
     }
+    const encryptedPeerCreds: Record<string, string> = {};
+    for (const [k, v] of Object.entries(this.db.peerCredentials ?? {})) {
+      const enc = this.encryptSecretValue(v, cipher);
+      if (enc) encryptedPeerCreds[k] = enc;
+    }
+
     return {
       ...this.db,
       identity: {
@@ -143,6 +184,7 @@ export class OpenDeskStore {
           password: this.encryptSecretValue(this.db.settings.proxy.password, cipher),
         },
       },
+      peerCredentials: encryptedPeerCreds,
     };
   }
 
@@ -162,7 +204,7 @@ export class OpenDeskStore {
       listenPort: DEFAULT_OPENDESK_PORT,
       bindAddress: '0.0.0.0',
       lanDiscoveryEnabled: true,
-      theme: 'system',
+      theme: 'dark',
       qualityPreset: 'balanced',
       codecMode: 'auto',
       scalingMode: 'shrink',
@@ -231,6 +273,8 @@ export class OpenDeskStore {
           parsed.aclRules = parsed.aclRules ?? [];
           parsed.trustedPeers = parsed.trustedPeers ?? [];
           parsed.addressBook = parsed.addressBook ?? [];
+          parsed.recentConnections = parsed.recentConnections ?? [];
+          parsed.peerCredentials = parsed.peerCredentials ?? {};
           parsed.auditLogs = parsed.auditLogs ?? [];
 
           let shouldMigrateEncryption = false;
@@ -244,7 +288,6 @@ export class OpenDeskStore {
           return parsed;
         }
       } catch {
-        // Fall through and recreate if corrupted, preserving backup
         const backupPath = `${this.dbPath}.corrupt.${Date.now()}`;
         try {
           fs.copyFileSync(this.dbPath, backupPath);
@@ -264,6 +307,8 @@ export class OpenDeskStore {
       aclRules: [],
       trustedPeers: [],
       addressBook: [],
+      recentConnections: [],
+      peerCredentials: {},
       auditLogs: [],
     };
     this.db = initial;
@@ -363,17 +408,29 @@ export class OpenDeskStore {
   }
 
   isPeerTrusted(fingerprint: string): boolean {
-    return this.db.trustedPeers.some((p) => p.fingerprint === fingerprint);
+    const norm = fingerprint.replace(/:/g, '').toUpperCase();
+    return this.db.trustedPeers.some((p) => p.fingerprint.replace(/:/g, '').toUpperCase() === norm);
+  }
+
+  isPeerAutoAcceptUnattended(fingerprint: string): boolean {
+    const norm = fingerprint.replace(/:/g, '').toUpperCase();
+    return this.db.trustedPeers.some(
+      (p) => p.fingerprint.replace(/:/g, '').toUpperCase() === norm && Boolean(p.autoAcceptUnattended)
+    );
   }
 
   trustPeer(peer: Omit<TrustedPeer, 'firstSeen' | 'lastSeen'>): TrustedPeer[] {
     const now = new Date().toISOString();
-    const existing = this.db.trustedPeers.find((p) => p.fingerprint === peer.fingerprint);
+    const norm = peer.fingerprint.replace(/:/g, '').toUpperCase();
+    const existing = this.db.trustedPeers.find((p) => p.fingerprint.replace(/:/g, '').toUpperCase() === norm);
     if (existing) {
       existing.numericId = peer.numericId;
       existing.alias = peer.alias;
       existing.lastSeen = now;
       if (peer.notes !== undefined) existing.notes = peer.notes;
+      if (peer.autoAcceptUnattended !== undefined) {
+        existing.autoAcceptUnattended = peer.autoAcceptUnattended;
+      }
     } else {
       this.db.trustedPeers.push({
         ...peer,
@@ -385,29 +442,179 @@ export class OpenDeskStore {
     return this.db.trustedPeers;
   }
 
+  setTrustedPeerAutoAccept(fingerprint: string, autoAccept: boolean): TrustedPeer[] {
+    const norm = fingerprint.replace(/:/g, '').toUpperCase();
+    const existing = this.db.trustedPeers.find((p) => p.fingerprint.replace(/:/g, '').toUpperCase() === norm);
+    if (existing) {
+      existing.autoAcceptUnattended = autoAccept;
+      this.save();
+    }
+    return this.db.trustedPeers;
+  }
+
   revokeTrustedPeer(fingerprint: string): TrustedPeer[] {
-    this.db.trustedPeers = this.db.trustedPeers.filter((p) => p.fingerprint !== fingerprint);
+    const norm = fingerprint.replace(/:/g, '').toUpperCase();
+    this.db.trustedPeers = this.db.trustedPeers.filter(
+      (p) => p.fingerprint.replace(/:/g, '').toUpperCase() !== norm
+    );
     this.save();
     return this.db.trustedPeers;
   }
 
-  // --- Address Book ---
-  getAddressBook(): AddressBookEntry[] {
-    return this.db.addressBook.filter((e) => e.workspaceId === this.db.workspaceId);
+  // --- Encrypted Unattended Auto-Login Credentials ---
+  setSavedPeerPassword(lookup: PeerCredentialLookup, password: string): void {
+    const trimmed = password.trim();
+    if (!trimmed) return;
+    const fpKey = normalizeFpKey(lookup.fingerprint);
+    const epKey = normalizeEndpointKey(lookup.host, lookup.port, lookup.targetId);
+    if (fpKey) this.db.peerCredentials[fpKey] = trimmed;
+    if (epKey) this.db.peerCredentials[epKey] = trimmed;
+    this.save();
   }
 
-  upsertAddressBookEntry(entry: Omit<AddressBookEntry, 'id' | 'workspaceId'> & { id?: string }): AddressBookEntry {
-    const id = entry.id || crypto.randomUUID();
-    const full: AddressBookEntry = {
+  getSavedPeerPassword(lookup: PeerCredentialLookup): string | undefined {
+    const fpKey = normalizeFpKey(lookup.fingerprint);
+    if (fpKey && this.db.peerCredentials[fpKey]) {
+      return this.db.peerCredentials[fpKey];
+    }
+    const epKey = normalizeEndpointKey(lookup.host, lookup.port, lookup.targetId);
+    if (epKey && this.db.peerCredentials[epKey]) {
+      return this.db.peerCredentials[epKey];
+    }
+    return undefined;
+  }
+
+  hasSavedPeerPassword(lookup: PeerCredentialLookup): boolean {
+    return Boolean(this.getSavedPeerPassword(lookup));
+  }
+
+  clearSavedPeerPassword(lookup: PeerCredentialLookup): void {
+    const fpKey = normalizeFpKey(lookup.fingerprint);
+    const epKey = normalizeEndpointKey(lookup.host, lookup.port, lookup.targetId);
+    let changed = false;
+    if (fpKey && fpKey in this.db.peerCredentials) {
+      delete this.db.peerCredentials[fpKey];
+      changed = true;
+    }
+    if (epKey && epKey in this.db.peerCredentials) {
+      delete this.db.peerCredentials[epKey];
+      changed = true;
+    }
+    if (changed) this.save();
+  }
+
+  // --- Recent Connection History ---
+  getRecentConnections(limit = 30): RecentConnectionEntry[] {
+    return (this.db.recentConnections ?? [])
+      .filter((r) => r.workspaceId === this.db.workspaceId)
+      .slice(0, limit)
+      .map((r) => ({
+        ...r,
+        hasSavedPassword: this.hasSavedPeerPassword({
+          fingerprint: r.fingerprint,
+          host: r.host,
+          port: r.port,
+          targetId: r.useRelay ? r.peerId : undefined,
+        }),
+      }));
+  }
+
+  recordRecentConnection(
+    entry: Omit<RecentConnectionEntry, 'id' | 'workspaceId' | 'hasSavedPassword'>
+  ): RecentConnectionEntry[] {
+    const fpNorm = entry.fingerprint ? entry.fingerprint.replace(/:/g, '').toUpperCase() : '';
+    const existingIdx = this.db.recentConnections.findIndex((r) => {
+      if (r.workspaceId !== this.db.workspaceId) return false;
+      if (fpNorm && r.fingerprint && r.fingerprint.replace(/:/g, '').toUpperCase() === fpNorm) {
+        return true;
+      }
+      return r.host.toLowerCase() === entry.host.toLowerCase() && r.port === entry.port && r.useRelay === entry.useRelay;
+    });
+
+    const id = existingIdx >= 0 ? this.db.recentConnections[existingIdx].id : crypto.randomUUID();
+    if (existingIdx >= 0) {
+      this.db.recentConnections.splice(existingIdx, 1);
+    }
+
+    const full: RecentConnectionEntry = {
       ...entry,
+      id,
+      workspaceId: this.db.workspaceId,
+    };
+
+    this.db.recentConnections.unshift(full);
+    if (this.db.recentConnections.length > 60) {
+      this.db.recentConnections = this.db.recentConnections.slice(0, 60);
+    }
+    this.save();
+    return this.getRecentConnections();
+  }
+
+  deleteRecentConnection(id: string): RecentConnectionEntry[] {
+    this.db.recentConnections = this.db.recentConnections.filter((r) => r.id !== id);
+    this.save();
+    return this.getRecentConnections();
+  }
+
+  clearRecentConnections(): RecentConnectionEntry[] {
+    this.db.recentConnections = this.db.recentConnections.filter((r) => r.workspaceId !== this.db.workspaceId);
+    this.save();
+    return [];
+  }
+
+  // --- Address Book ---
+  getAddressBook(): AddressBookEntry[] {
+    return this.db.addressBook
+      .filter((e) => e.workspaceId === this.db.workspaceId)
+      .map((e) => ({
+        ...e,
+        hasSavedPassword: this.hasSavedPeerPassword({
+          fingerprint: e.fingerprint,
+          host: e.host,
+          port: e.port,
+          targetId: e.useRelay ? e.numericId || e.host : undefined,
+        }),
+      }));
+  }
+
+  upsertAddressBookEntry(
+    entry: Omit<AddressBookEntry, 'id' | 'workspaceId' | 'hasSavedPassword'> & {
+      id?: string;
+      unattendedPassword?: string;
+    }
+  ): AddressBookEntry {
+    const { unattendedPassword, ...rest } = entry;
+    const id = rest.id || crypto.randomUUID();
+    const full: AddressBookEntry = {
+      ...rest,
       id,
       workspaceId: this.db.workspaceId,
     };
     const idx = this.db.addressBook.findIndex((e) => e.id === id);
     if (idx >= 0) this.db.addressBook[idx] = full;
     else this.db.addressBook.push(full);
-    this.save();
-    return full;
+    if (unattendedPassword && unattendedPassword.trim()) {
+      this.setSavedPeerPassword(
+        {
+          fingerprint: full.fingerprint,
+          host: full.host,
+          port: full.port,
+          targetId: full.useRelay ? full.numericId || full.host : undefined,
+        },
+        unattendedPassword
+      );
+    } else {
+      this.save();
+    }
+    return {
+      ...full,
+      hasSavedPassword: this.hasSavedPeerPassword({
+        fingerprint: full.fingerprint,
+        host: full.host,
+        port: full.port,
+        targetId: full.useRelay ? full.numericId || full.host : undefined,
+      }),
+    };
   }
 
   deleteAddressBookEntry(id: string): AddressBookEntry[] {

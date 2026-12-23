@@ -174,7 +174,7 @@ export function renderRecordingsView(container: HTMLElement, state: AppState, re
                   </select>
                 </div>
               </div>
-              <div style="flex:1;background:#05070c;border:1px solid var(--border);border-radius:8px;display:flex;align-items:center;justify-content:center;overflow:hidden;">
+              <div style="flex:1;background:#0a0d12;border:1px solid var(--line);display:flex;align-items:center;justify-content:center;overflow:hidden;">
                 <canvas id="rec-canvas" style="max-width:100%;max-height:100%;object-fit:contain;"></canvas>
               </div>
               <div style="display:flex;align-items:center;gap:10px;">

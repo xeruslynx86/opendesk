@@ -1,7 +1,7 @@
 {
   "name": "opendesk",
   "productName": "OpenDesk",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Open-source, zero-vendor-server, low-latency remote desktop, remote support, and remote system administration platform for Windows and macOS.",
   "license": "MIT",
   "main": "dist/main/main.js",
@@ -19,7 +19,8 @@
     "pack:win": "npm run build && electron-builder --win nsis portable",
     "pack:mac": "npm run build && electron-builder --mac dmg zip",
     "pack:mac:cross": "npm run build && node scripts/pack-mac-from-win.mjs",
-    "pack:all": "npm run pack:win && node scripts/pack-mac-from-win.mjs",
+    "build:ota": "npm run build && node scripts/build-ota.mjs",
+    "pack:all": "npm run pack:win && node scripts/pack-mac-from-win.mjs && node scripts/build-ota.mjs",
     "pack:dir": "npm run build && electron-builder --dir"
   },
   "dependencies": {},

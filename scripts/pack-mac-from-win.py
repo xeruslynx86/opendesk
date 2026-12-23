@@ -1,3 +1,4 @@
+import json
 import os
 import plistlib
 import sys
@@ -6,7 +7,9 @@ import zipfile
 
 APP_NAME = "OpenDesk"
 BUNDLE_ID = "org.opendesk.desktop"
-VERSION = "1.1.0"
+
+with open(os.path.join(os.path.dirname(__file__), "..", "package.json"), "r", encoding="utf-8") as _pkg_f:
+    VERSION = json.load(_pkg_f).get("version", "1.2.0")
 
 HELPER_MAP = [
     ("Electron Helper (Renderer).app", "OpenDesk Helper (Renderer).app", "Electron Helper (Renderer)", "OpenDesk Helper (Renderer)", f"{BUNDLE_ID}.helper.Renderer"),
@@ -26,7 +29,11 @@ if [ ! -d "$SRC_APP" ]; then
   exit 1
 fi
 
-echo "==> Installing OpenDesk to /Applications/OpenDesk.app ..."
+echo "==> Closing any running OpenDesk instance ..."
+pkill -x "OpenDesk" 2>/dev/null || true
+sleep 0.5
+
+echo "==> Installing OpenDesk (native Apple Silicon arm64) to /Applications/OpenDesk.app ..."
 rm -rf "$DEST_APP"
 ditto "$SRC_APP" "$DEST_APP"
 
@@ -37,7 +44,11 @@ HELPER_SRC="$DEST_APP/Contents/Resources/deploy/macos/opendesk-helper.swift"
 HELPER_BIN="$DEST_APP/Contents/Resources/deploy/macos/opendesk-helper"
 if command -v swiftc >/dev/null 2>&1 && [ -f "$HELPER_SRC" ]; then
   echo "==> Compiling native macOS CoreGraphics input helper ..."
-  swiftc -O "$HELPER_SRC" -o "$HELPER_BIN" && chmod +x "$HELPER_BIN" || true
+  if [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = "1" ]; then
+    /usr/bin/arch -arm64 swiftc -O -target arm64-apple-macos12 "$HELPER_SRC" -o "$HELPER_BIN" && chmod +x "$HELPER_BIN" || true
+  else
+    swiftc -O -target x86_64-apple-macos12 "$HELPER_SRC" -o "$HELPER_BIN" && chmod +x "$HELPER_BIN" || true
+  fi
 fi
 
 echo "==> Applying ad-hoc code signature (required on Apple Silicon) ..."
@@ -46,8 +57,7 @@ codesign --force --deep --sign - "$DEST_APP"
 echo "==> Launching OpenDesk ..."
 open "$DEST_APP"
 echo ""
-echo "Installed! For incoming remote control on macOS, grant Screen Recording and Accessibility"
-echo "permissions in System Settings -> Privacy & Security when prompted."
+echo "Installed! Future OpenDesk updates can be applied directly inside the app without reinstalling."
 """
 
 
@@ -59,7 +69,7 @@ def make_zip_info(arcname: str, mode: int = 0o100644) -> zipfile.ZipInfo:
     return zi
 
 
-def patch_main_plist(raw: bytes) -> bytes:
+def patch_main_plist(raw: bytes, arch: str) -> bytes:
     pl = plistlib.loads(raw)
     pl["CFBundleName"] = APP_NAME
     pl["CFBundleDisplayName"] = APP_NAME
@@ -68,11 +78,14 @@ def patch_main_plist(raw: bytes) -> bytes:
     pl["CFBundleIconFile"] = "icon.icns"
     pl["CFBundleShortVersionString"] = VERSION
     pl["CFBundleVersion"] = VERSION
+    pl["LSMinimumSystemVersion"] = "12.0"
+    pl["LSArchitecturePriority"] = ["arm64"] if arch == "arm64" else ["x86_64", "arm64"]
+    pl["LSRequiresNativeExecution"] = True if arch == "arm64" else False
     pl["LSApplicationCategoryType"] = "public.app-category.utilities"
     pl["NSHighResolutionCapable"] = True
     pl["NSHumanReadableCopyright"] = "Copyright (c) 2026 OpenDesk Contributors"
     pl["NSLocalNetworkUsageDescription"] = (
-        "OpenDesk discovers peers on your local LAN and connects directly over TLS 1.3."
+        "OpenDesk discovers peers on your local LAN and Tailscale Tailnet and connects directly over TLS 1.3."
     )
     pl["NSAppleEventsUsageDescription"] = (
         "OpenDesk uses Apple Events when authorized for remote system actions."
@@ -137,7 +150,7 @@ def rewrite_entry_path(name: str):
     return f"{APP_NAME}.app/{rel}", None
 
 
-def build_mac_zip(electron_zip: str, asar_path: str, icon_icns: str, icon_png: str, deploy_dir: str, out_zip: str):
+def build_mac_zip(electron_zip: str, asar_path: str, icon_icns: str, icon_png: str, deploy_dir: str, out_zip: str, arch: str = "arm64"):
     os.makedirs(os.path.dirname(out_zip), exist_ok=True)
     with zipfile.ZipFile(electron_zip, "r") as zin, zipfile.ZipFile(
         out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6
@@ -149,7 +162,7 @@ def build_mac_zip(electron_zip: str, asar_path: str, icon_icns: str, icon_png: s
 
             data = zin.read(info.filename)
             if tag and tag[0] == "main_plist":
-                data = patch_main_plist(data)
+                data = patch_main_plist(data, arch)
             elif tag and tag[0] == "helper_plist":
                 new_exec, new_bid = tag[1]
                 data = patch_helper_plist(data, new_exec, new_bid)
@@ -158,7 +171,6 @@ def build_mac_zip(electron_zip: str, asar_path: str, icon_icns: str, icon_png: s
             new_info.create_system = info.create_system
             new_info.external_attr = info.external_attr
             new_info.flag_bits = info.flag_bits
-            # Keep symlinks stored uncompressed or standard deflate preserving Unix symlink bits (0120777)
             is_symlink = ((info.external_attr >> 16) & 0o170000) == 0o120000
             new_info.compress_type = zipfile.ZIP_STORED if is_symlink or new_name.endswith("/") else zipfile.ZIP_DEFLATED
             zout.writestr(new_info, data)
@@ -188,8 +200,9 @@ def build_mac_zip(electron_zip: str, asar_path: str, icon_icns: str, icon_png: s
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 7:
-        print("Usage: pack-mac-from-win.py <electron_zip> <app_asar> <icon_icns> <icon_png> <deploy_dir> <out_zip>")
+    if len(sys.argv) not in (7, 8):
+        print("Usage: pack-mac-from-win.py <electron_zip> <app_asar> <icon_icns> <icon_png> <deploy_dir> <out_zip> [arch]")
         sys.exit(1)
-    build_mac_zip(*sys.argv[1:])
-    print(f"[pack-mac] Built {sys.argv[6]}")
+    target_arch = sys.argv[7] if len(sys.argv) == 8 else "arm64"
+    build_mac_zip(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], target_arch)
+    print(f"[pack-mac] Built {sys.argv[6]} ({target_arch})")

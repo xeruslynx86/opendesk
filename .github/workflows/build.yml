@@ -18,12 +18,15 @@ jobs:
       - run: node node_modules/electron/install.js
       - run: npm test
       - run: npm run pack:win
+      - run: npm run build:ota
       - uses: actions/upload-artifact@v4
         with:
           name: opendesk-windows
           path: |
             release/*.exe
             release/*.blockmap
+            release/opendesk-ota-*.zip
+            release/opendesk-ota-*.json
 
   build-macos:
     runs-on: macos-14

@@ -71,6 +71,10 @@ export async function getServiceStatus(portableMode: boolean): Promise<ServiceSt
 }
 
 export function resolveDeployAssetPath(...segments: string[]): string {
+  if (process.env.OPENDESK_LIVE_ROOT) {
+    const liveDeploy = path.join(process.env.OPENDESK_LIVE_ROOT, 'deploy', ...segments);
+    if (fs.existsSync(liveDeploy)) return liveDeploy;
+  }
   const packaged = path.join(process.resourcesPath || '', 'deploy', ...segments);
   if (fs.existsSync(packaged)) return packaged;
   return path.join(process.cwd(), 'deploy', ...segments);

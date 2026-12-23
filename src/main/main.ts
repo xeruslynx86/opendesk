@@ -37,15 +37,17 @@ import { buildTotpUri, hashPassword, verifyTotpCode } from '../domain/crypto';
 import { renderQrSvg } from '../domain/qr';
 import { parseCliArgs, parseOpenDeskTarget } from '../domain/uri';
 import { sendWakeOnLan } from '../domain/wol';
-import { OpenDeskStore, resolveDefaultDataDir, SecretCipher } from '../persistence/store';
+import { OpenDeskStore, PeerCredentialLookup, resolveDefaultDataDir, SecretCipher } from '../persistence/store';
 import { LanDiscoveryService } from '../transport/lan-discovery';
 import { TailscaleDiscoveryService } from '../transport/tailscale-discovery';
 import { probeTcpPeer } from '../transport/tls-transport';
 import { SessionManager } from '../transport/session-manager';
 import { listRecordings, loadRecording } from '../transport/recording';
 import { createOsInputBridge } from '../platform/os-bridge';
+import { isRunningUnderRosetta } from '../platform/macos-bridge';
 import { collectSystemInfo } from '../platform/sysinfo';
 import { getServiceStatus, resolveDeployAssetPath, runWindowsServiceAction } from '../platform/service-manager';
+import { OpenDeskUpdater, resolveActiveLiveBundle } from '../integrations/updater';
 
 function createElectronSecretCipher(): SecretCipher {
   return {
@@ -61,8 +63,42 @@ function createElectronSecretCipher(): SecretCipher {
   };
 }
 
+function readLocalPackageVersion(): string {
+  try {
+    const pkgPath = path.join(__dirname, '..', '..', 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+      if (parsed.version) return parsed.version;
+    }
+  } catch {
+    // ignore
+  }
+  return app.getVersion();
+}
+
 const cli = parseCliArgs(process.argv.slice(1));
 const dataDir = resolveDefaultDataDir(cli.portable, cli.dataDir);
+const runtimeVersion = readLocalPackageVersion();
+const electronMajor = Number.parseInt(String(process.versions.electron || '35').split('.')[0], 10) || 35;
+
+// --- Live OTA Bootloader: Delegate seamlessly to newer verified OTA bundle if present ---
+if (!process.env.OPENDESK_LIVE_BOOTED) {
+  const activeLive = resolveActiveLiveBundle(dataDir, runtimeVersion, electronMajor);
+  if (activeLive) {
+    process.env.OPENDESK_LIVE_BOOTED = activeLive.version;
+    process.env.OPENDESK_LIVE_ROOT = activeLive.rootDir;
+    // Dynamic CommonJS entrypoint handoff into verified live-update bundle
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require(path.join(activeLive.rootDir, 'dist', 'main', 'main.js'));
+    // Stop executing the older bundled main.js
+  } else {
+    bootMainProcess();
+  }
+} else {
+  bootMainProcess();
+}
+
+function bootMainProcess(): void {
 const store = new OpenDeskStore(dataDir, 'default', cli.portable);
 
 // --- Headless CLI Queries (Immediate stdout output without launching GUI) ---
@@ -134,6 +170,7 @@ const popoutWindows = new Map<string, BrowserWindow>();
 const osBridge = createOsInputBridge(false);
 let lanDiscovery: LanDiscoveryService | null = null;
 let tailscaleDiscovery: TailscaleDiscoveryService | null = null;
+let updater: OpenDeskUpdater | null = null;
 
 function getDisplays(): DisplayInfo[] {
   const primary = screen.getPrimaryDisplay();
@@ -210,7 +247,7 @@ function setSessionBorder(enabled: boolean, label = ''): void {
   const safeLabel = label.replace(/[<>&"]/g, '');
   void borderWindow.loadURL(
     `data:text/html;charset=utf-8,${encodeURIComponent(
-      `<!doctype html><html><body style="margin:0;height:100vh;box-sizing:border-box;border:3px solid #38bdf8;pointer-events:none;font-family:system-ui;"><div style="position:fixed;top:0;left:50%;transform:translateX(-50%);background:#0f172a;color:#38bdf8;padding:3px 12px;border-radius:0 0 8px 8px;font-size:12px;font-weight:600;border:1px solid #38bdf8;border-top:none;">OpenDesk Active Session · ${safeLabel}</div></body></html>`
+      `<!doctype html><html><body style="margin:0;height:100vh;box-sizing:border-box;border:2px solid #7fa0c4;pointer-events:none;font-family:system-ui;"><div style="position:fixed;top:0;left:50%;transform:translateX(-50%);background:#14181e;color:#e6eaf0;padding:3px 12px;border-radius:0 0 7px 7px;font-size:11.5px;font-weight:600;border:1px solid #3a4454;border-top:none;">OpenDesk Active Session · ${safeLabel}</div></body></html>`
     )}`
   );
 }
@@ -282,6 +319,7 @@ function broadcastToUi(channel: string, ...args: unknown[]): void {
 
 function resolveAppIconPath(): string | undefined {
   const candidates = [
+    process.env.OPENDESK_LIVE_ROOT ? path.join(process.env.OPENDESK_LIVE_ROOT, 'icon.png') : '',
     path.join(process.resourcesPath || '', 'icon.png'),
     path.join(app.getAppPath(), 'build-resources', 'icon.png'),
     path.join(process.cwd(), 'build-resources', 'icon.png'),
@@ -295,12 +333,12 @@ function resolveAppIconPath(): string | undefined {
 function createMainWindow(): void {
   const iconPath = resolveAppIconPath();
   mainWindow = new BrowserWindow({
-    width: 1320,
+    width: 1360,
     height: 860,
-    minWidth: 960,
+    minWidth: 980,
     minHeight: 620,
-    title: 'OpenDesk — Open-Source Remote Desktop',
-    backgroundColor: '#0b0f17',
+    title: 'OpenDesk',
+    backgroundColor: '#14181e',
     icon: iconPath,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -449,6 +487,10 @@ function wireSessionManagerEvents(): void {
   sessionManager.on('session-stats', (stats) => {
     broadcastToUi('opendesk:session-stats', stats);
   });
+
+  sessionManager.on('history-updated', (recentList) => {
+    broadcastToUi('opendesk:history-updated', recentList);
+  });
 }
 
 function registerIpcHandlers(): void {
@@ -459,6 +501,7 @@ function registerIpcHandlers(): void {
     aclRules: store.getAclRules(),
     trustedPeers: store.getTrustedPeers(),
     addressBook: store.getAddressBook(),
+    recentConnections: store.getRecentConnections(),
     discoveredPeers: lanDiscovery?.getPeers() ?? [],
     tailscale: tailscaleDiscovery?.getSnapshot() ?? null,
     activeSessions: sessionManager.getActiveSessions(),
@@ -468,7 +511,9 @@ function registerIpcHandlers(): void {
       .filter((i): i is os.NetworkInterfaceInfo => Boolean(i && i.family === 'IPv4' && !i.internal))
       .map((i) => i.address),
     platform: process.platform,
-    version: app.getVersion(),
+    version: runtimeVersion,
+    rosettaDetected: isRunningUnderRosetta(),
+    updateStatus: updater?.getStatus() ?? null,
     secretStorageEncrypted: store.isSecretStorageEncrypted(),
   }));
 
@@ -501,11 +546,24 @@ function registerIpcHandlers(): void {
     return store.upsertProfile(copy);
   });
   ipcMain.handle('opendesk:delete-profile', (_ev, id: string) => store.deleteProfile(id));
+  ipcMain.handle('opendesk:set-quick-unattended', (_ev, password: string, enabled: boolean) => {
+    const target = store.getProfile('unattended') || store.getProfiles()[0];
+    if (!target) return store.getProfiles();
+    const copy: PermissionProfile = { ...target, allowUnattended: enabled };
+    if (password && password.trim().length > 0) {
+      copy.passwordHash = hashPassword(password.trim());
+      copy.allowUnattended = true;
+    }
+    return store.upsertProfile(copy);
+  });
   ipcMain.handle('opendesk:upsert-acl', (_ev, rule: Omit<AclRule, 'id'> & { id?: string }) =>
     store.upsertAclRule(rule)
   );
   ipcMain.handle('opendesk:delete-acl', (_ev, id: string) => store.deleteAclRule(id));
   ipcMain.handle('opendesk:revoke-trusted', (_ev, fp: string) => store.revokeTrustedPeer(fp));
+  ipcMain.handle('opendesk:set-trusted-auto-accept', (_ev, fp: string, autoAccept: boolean) =>
+    store.setTrustedPeerAutoAccept(fp, autoAccept)
+  );
 
   ipcMain.handle('opendesk:totp-setup', () => {
     const settings = store.getSettings();
@@ -528,11 +586,37 @@ function registerIpcHandlers(): void {
     return { ok: true, enabled };
   });
 
-  // Address Book, Probe, WoL, Shortcuts
-  ipcMain.handle('opendesk:upsert-address-book', (_ev, entry: Omit<AddressBookEntry, 'id' | 'workspaceId'> & { id?: string }) =>
-    store.upsertAddressBookEntry(entry)
+  // Address Book, History, Auto-Login Credentials, Probe, WoL, Shortcuts, Updater
+  ipcMain.handle(
+    'opendesk:upsert-address-book',
+    (
+      _ev,
+      entry: Omit<AddressBookEntry, 'id' | 'workspaceId' | 'hasSavedPassword'> & {
+        id?: string;
+        unattendedPassword?: string;
+      }
+    ) => store.upsertAddressBookEntry(entry)
   );
   ipcMain.handle('opendesk:delete-address-book', (_ev, id: string) => store.deleteAddressBookEntry(id));
+  ipcMain.handle('opendesk:recent-connections', () => store.getRecentConnections());
+  ipcMain.handle('opendesk:delete-recent', (_ev, id: string) => store.deleteRecentConnection(id));
+  ipcMain.handle('opendesk:clear-recent', () => store.clearRecentConnections());
+  ipcMain.handle('opendesk:save-peer-password', (_ev, lookup: PeerCredentialLookup, password: string) => {
+    store.setSavedPeerPassword(lookup, password);
+    return {
+      recentConnections: store.getRecentConnections(),
+      addressBook: store.getAddressBook(),
+    };
+  });
+  ipcMain.handle('opendesk:clear-saved-password', (_ev, lookup: PeerCredentialLookup) => {
+    store.clearSavedPeerPassword(lookup);
+    return {
+      recentConnections: store.getRecentConnections(),
+      addressBook: store.getAddressBook(),
+    };
+  });
+  ipcMain.handle('opendesk:check-updates', () => updater?.checkForUpdates() ?? null);
+  ipcMain.handle('opendesk:install-update', () => updater?.installUpdate() ?? null);
   ipcMain.handle('opendesk:probe-peer', (_ev, host: string, port: number) => probeTcpPeer(host, port));
   ipcMain.handle('opendesk:refresh-tailscale', () => tailscaleDiscovery?.refresh() ?? null);
   ipcMain.handle('opendesk:restrict-acl-tailscale', () => {
@@ -578,8 +662,14 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle(
     'opendesk:resolve-consent',
-    (_ev, requestId: string, accepted: boolean, capabilities?: CapabilityFlags, trustPeer?: boolean) =>
-      sessionManager.resolveConsent(requestId, accepted, capabilities, trustPeer)
+    (
+      _ev,
+      requestId: string,
+      accepted: boolean,
+      capabilities?: CapabilityFlags,
+      trustPeer?: boolean,
+      autoAcceptUnattended?: boolean
+    ) => sessionManager.resolveConsent(requestId, accepted, capabilities, trustPeer, autoAcceptUnattended)
   );
   ipcMain.handle(
     'opendesk:resolve-switch-sides',
@@ -621,7 +711,7 @@ function registerIpcHandlers(): void {
       width: 1100,
       height: 700,
       title: `OpenDesk — Monitor ${displayIndex + 1}`,
-      backgroundColor: '#0b0f17',
+      backgroundColor: '#14181e',
       webPreferences: {
         preload: path.join(__dirname, 'preload.js'),
         contextIsolation: true,
@@ -952,6 +1042,23 @@ app.whenReady().then(async () => {
     app.setAsDefaultProtocolClient('opendesk');
   }
 
+  updater = new OpenDeskUpdater({
+    dataDir,
+    currentVersion: runtimeVersion,
+    electronMajor,
+    portableMode: store.getSettings().portableMode,
+    relaunchApp: () => {
+      appIsQuitting = true;
+      app.relaunch();
+      app.exit(0);
+    },
+    quitForExternalUpdate: () => {
+      appIsQuitting = true;
+      app.exit(0);
+    },
+  });
+  updater.on('status-changed', (st) => broadcastToUi('opendesk:update-status', st));
+
   registerIpcHandlers();
   wireSessionManagerEvents();
 
@@ -970,6 +1077,10 @@ app.whenReady().then(async () => {
   if (!cli.headlessService) {
     createMainWindow();
     createSystemTray();
+    // Silent background update check shortly after UI loads
+    setTimeout(() => {
+      void updater?.checkForUpdates();
+    }, 4000);
   }
   createCaptureWorkerWindow();
 
@@ -1001,3 +1112,4 @@ app.on('window-all-closed', () => {
     app.quit();
   }
 });
+}

@@ -12,12 +12,14 @@ import {
   IdentityData,
   PermissionProfile,
   PlatformOS,
+  RecentConnectionEntry,
   RecordingMetadata,
   ScalingMode,
   SystemInfoSnapshot,
   TailscaleStatusSnapshot,
   TcpTunnelRule,
   TrustedPeer,
+  UpdateStatus,
   WhiteboardStroke,
 } from '../domain/types';
 
@@ -46,6 +48,9 @@ export interface SessionUiState {
   whiteboardColor: string;
   strokes: WhiteboardStroke[];
   drawer: 'none' | 'chat' | 'files' | 'sysinfo' | 'terminal' | 'tunnels';
+  toolbarCollapsed: boolean;
+  toolbarPinned: boolean;
+  openPopover: 'none' | 'display' | 'actions';
   chat: ChatMessage[];
   sysInfo?: SystemInfoSnapshot;
   terminalText: string;
@@ -75,16 +80,21 @@ export interface AppState {
   aclRules: AclRule[];
   trustedPeers: TrustedPeer[];
   addressBook: AddressBookEntry[];
+  recentConnections: RecentConnectionEntry[];
   discoveredPeers: DiscoveredPeer[];
   tailscale: TailscaleStatusSnapshot | null;
+  tailscaleRefreshing: boolean;
+  probingAll: boolean;
   localIps: string[];
   listenPort: number;
   platform: PlatformOS;
   version: string;
+  rosettaDetected: boolean;
+  updateStatus: UpdateStatus | null;
   secretStorageEncrypted: boolean;
   relayConnected: boolean;
   relayHost: string;
-  activeTab: string; // 'dashboard' | 'recordings' | 'settings' | `session:${id}`
+  activeTab: string; // 'dashboard' | 'history' | 'recordings' | 'settings' | `session:${id}`
   settingsSubtab: 'general' | 'profiles' | 'totp' | 'acl' | 'trusted' | 'deploy' | 'audit';
   sessions: Map<string, SessionUiState>;
   recordings: RecordingMetadata[];
@@ -124,12 +134,17 @@ export function createInitialState(): AppState {
     aclRules: [],
     trustedPeers: [],
     addressBook: [],
+    recentConnections: [],
     discoveredPeers: [],
     tailscale: null,
+    tailscaleRefreshing: false,
+    probingAll: false,
     localIps: [],
     listenPort: 47690,
     platform: 'win32',
-    version: '1.1.0',
+    version: '1.2.0',
+    rosettaDetected: false,
+    updateStatus: null,
     secretStorageEncrypted: false,
     relayConnected: false,
     relayHost: '',

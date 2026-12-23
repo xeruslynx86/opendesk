@@ -28,18 +28,19 @@ function copyDirRecursive(src, dest, skipPrefix = null) {
 }
 
 async function main() {
+  const includeX64 = process.argv.includes('--include-x64');
   const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opendesk-asar-'));
   const asarPath = path.join(stageDir, 'app.asar');
   const appStage = path.join(stageDir, 'app');
 
   try {
-    // Stage clean app.asar (dist/* excluding dist/relay + package.json)
     copyDirRecursive(path.resolve('dist'), path.join(appStage, 'dist'), path.resolve('dist', 'relay'));
     fs.copyFileSync(path.resolve('package.json'), path.join(appStage, 'package.json'));
     await asar.createPackage(appStage, asarPath);
     console.log(`[pack-mac] Created fresh app.asar (${(fs.statSync(asarPath).size / 1024).toFixed(1)} KB)`);
 
-    const arches = ['arm64', 'x64'];
+    // Default strictly to native Apple Silicon arm64 so macOS never triggers Rosetta deprecation warnings
+    const arches = includeX64 ? ['arm64', 'x64'] : ['arm64'];
     for (const arch of arches) {
       const electronZip = await downloadArtifact({
         version: electronVersion,
@@ -59,6 +60,7 @@ async function main() {
           path.resolve('build-resources/icon.png'),
           path.resolve('deploy'),
           outZip,
+          arch,
         ],
         { stdio: 'inherit' }
       );
