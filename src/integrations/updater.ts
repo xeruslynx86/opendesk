@@ -36,11 +36,19 @@ export interface ActiveLivePointer {
 export interface UpdaterHooks {
   dataDir: string;
   currentVersion: string;
+  bundledVersion?: string;
   electronMajor: number;
   portableMode: boolean;
   relaunchApp: () => void;
   quitForExternalUpdate: () => void;
 }
+
+/**
+ * Minimum installed Windows base binary version that includes the fixed OTA relaunch
+ * bootloader and Administrator execution manifest. Older installed Windows binaries
+ * automatically perform a one-time silent in-place binary upgrade instead of OTA.
+ */
+export const MIN_WIN32_BUNDLED_VERSION_FOR_OTA = '1.2.4';
 
 /**
  * Pure Node.js ZIP extractor (DEFLATE + STORED) with strict Zip-Slip path traversal protection.
@@ -375,8 +383,14 @@ export class OpenDeskUpdater extends EventEmitter {
         });
       }
 
+      const bundledVer = this.hooks.bundledVersion || this.hooks.currentVersion;
+      const needsWinBaseUpgrade =
+        process.platform === 'win32' &&
+        !this.hooks.portableMode &&
+        compareSemver(bundledVer, MIN_WIN32_BUNDLED_VERSION_FOR_OTA) < 0;
+
       const isNewer = compareSemver(latestVersion, this.hooks.currentVersion) > 0;
-      if (!isNewer && !rosetta) {
+      if (!isNewer && !rosetta && !needsWinBaseUpgrade) {
         return this.setStatus({
           stage: 'up-to-date',
           latestVersion,
@@ -386,8 +400,8 @@ export class OpenDeskUpdater extends EventEmitter {
         });
       }
 
-      // Prefer fast ~1.2 MB OTA live bundle when not migrating Rosetta x64 -> arm64
-      if (!rosetta) {
+      // Prefer fast ~350 KB OTA live bundle when base binary is already modern and not migrating Rosetta
+      if (!rosetta && !needsWinBaseUpgrade) {
         const otaZip = assets.find((a) => a.name === `opendesk-ota-${latestVersion}.zip`);
         const otaJson = assets.find((a) => a.name === `opendesk-ota-${latestVersion}.json`);
         if (otaZip && otaJson) {
@@ -662,15 +676,24 @@ Start-Process -FilePath '${esc(portableTarget)}'
 Remove-Item -LiteralPath '${esc(psScriptPath)}' -Force -ErrorAction SilentlyContinue
 `;
     } else {
-      // Installed NSIS mode: silent /S upgrade directly over existing installation without uninstalling
+      // Installed NSIS mode: silent /S /D=<installDir> upgrade directly over the existing install folder
       const installedExe = process.execPath;
+      const installDir = path.dirname(installedExe);
       psBody = `
 $ErrorActionPreference = 'SilentlyContinue'
 for ($i = 0; $i -lt 60; $i++) {
   if (-not (Get-Process -Id ${pid} -ErrorAction SilentlyContinue)) { break }
-  Start-Sleep -Milliseconds 300
+  Start-Sleep -Milliseconds 250
 }
-Start-Process -FilePath '${esc(downloadedExe)}' -ArgumentList '/S' -Wait
+Get-Process -Name 'OpenDesk' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 300
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$argStr = '/S /D=${esc(installDir)}'
+if ($isAdmin) {
+  Start-Process -FilePath '${esc(downloadedExe)}' -ArgumentList $argStr -Wait
+} else {
+  Start-Process -FilePath '${esc(downloadedExe)}' -ArgumentList $argStr -Verb RunAs -Wait
+}
 Remove-Item -LiteralPath '${esc(downloadedExe)}' -Force -ErrorAction SilentlyContinue
 if (Test-Path -LiteralPath '${esc(installedExe)}') {
   Start-Process -FilePath '${esc(installedExe)}'

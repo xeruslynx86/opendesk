@@ -1138,6 +1138,7 @@ app.whenReady().then(async () => {
   updater = new OpenDeskUpdater({
     dataDir,
     currentVersion: runtimeVersion,
+    bundledVersion: app.getVersion(),
     electronMajor,
     portableMode: store.getSettings().portableMode,
     relaunchApp: () => {
