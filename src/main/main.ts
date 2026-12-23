@@ -173,19 +173,47 @@ let lanDiscovery: LanDiscoveryService | null = null;
 let tailscaleDiscovery: TailscaleDiscoveryService | null = null;
 let updater: OpenDeskUpdater | null = null;
 
-function getDisplays(): DisplayInfo[] {
+let cachedDisplays: DisplayInfo[] | null = null;
+
+function refreshDisplaysCache(): DisplayInfo[] {
   const primary = screen.getPrimaryDisplay();
-  return screen.getAllDisplays().map((d, index) => ({
-    id: String(d.id),
-    index,
-    name: d.label || `Display ${index + 1}`,
-    width: d.bounds.width,
-    height: d.bounds.height,
-    scaleFactor: d.scaleFactor,
-    x: d.bounds.x,
-    y: d.bounds.y,
-    isPrimary: d.id === primary.id,
-  }));
+  cachedDisplays = screen.getAllDisplays().map((d, index) => {
+    let physX: number | undefined;
+    let physY: number | undefined;
+    let physWidth: number | undefined;
+    let physHeight: number | undefined;
+    if (process.platform === 'win32') {
+      try {
+        const phys = screen.dipToScreenRect(null, d.bounds);
+        physX = phys.x;
+        physY = phys.y;
+        physWidth = phys.width;
+        physHeight = phys.height;
+      } catch {
+        // fallback to scaleFactor calculation in Win32InputBridge
+      }
+    }
+    return {
+      id: String(d.id),
+      index,
+      name: d.label || `Display ${index + 1}`,
+      width: d.bounds.width,
+      height: d.bounds.height,
+      scaleFactor: d.scaleFactor,
+      x: d.bounds.x,
+      y: d.bounds.y,
+      physX,
+      physY,
+      physWidth,
+      physHeight,
+      isPrimary: d.id === primary.id,
+    };
+  });
+  return cachedDisplays;
+}
+
+function getDisplays(): DisplayInfo[] {
+  return cachedDisplays ?? refreshDisplaysCache();
 }
 
 function setPrivacyCurtain(enabled: boolean): void {
@@ -270,11 +298,20 @@ const sessionManager = new SessionManager(store, osBridge, {
       if (!img || img.isEmpty()) return null;
       const size = img.getSize();
       const bitmap = img.toBitmap();
-      return crypto
-        .createHash('sha256')
-        .update(`${size.width}x${size.height}:`)
-        .update(bitmap)
-        .digest('hex');
+      const h = crypto.createHash('sha256');
+      h.update(`${size.width}x${size.height}:${bitmap.length}:`);
+      // Sample 16 evenly spaced 512-byte slices (~8 KB total) instead of hashing 15-33 MB on the UI thread
+      const sliceBytes = 512;
+      if (bitmap.length <= sliceBytes * 16) {
+        h.update(bitmap);
+      } else {
+        const stride = Math.floor((bitmap.length - sliceBytes) / 15);
+        for (let i = 0; i < 16; i++) {
+          const start = i * stride;
+          h.update(bitmap.subarray(start, start + sliceBytes));
+        }
+      }
+      return h.digest('hex');
     } catch {
       return null;
     }
@@ -479,7 +516,6 @@ function wireSessionManagerEvents(): void {
   sessionManager.on('file-transfer-progress', (payload) => broadcastToUi('opendesk:file-transfer-progress', payload));
   sessionManager.on('tunnels-updated', (payload) => broadcastToUi('opendesk:tunnels-updated', payload));
   sessionManager.on('terminal-output', (payload) => broadcastToUi('opendesk:term-output', payload));
-  sessionManager.on('operator-cursor', (payload) => broadcastToUi('opendesk:operator-cursor', payload));
 
   sessionManager.on('screen-frame', (payload: { sessionId: string; header: FrameHeader; data: Buffer }) => {
     broadcastToUi('opendesk:screen-frame', {
@@ -988,7 +1024,7 @@ function registerIpcHandlers(): void {
 
   // Capture Worker IPC
   ipcMain.handle('opendesk:capture-sources', async () => {
-    const displays = getDisplays();
+    const displays = refreshDisplaysCache();
     const sources = await desktopCapturer.getSources({
       types: ['screen'],
       thumbnailSize: { width: 1280, height: 720 },
@@ -1070,6 +1106,12 @@ app.on('open-url', (ev, url) => {
 app.whenReady().then(async () => {
   // Activate OS Keychain (Windows DPAPI / macOS Keychain) secret encryption for opendesk-store.json
   store.attachSecretCipher(createElectronSecretCipher());
+
+  // Keep cached display geometry (including Win32 physical rects) synced without per-event polling
+  refreshDisplaysCache();
+  screen.on('display-added', () => refreshDisplaysCache());
+  screen.on('display-removed', () => refreshDisplaysCache());
+  screen.on('display-metrics-changed', () => refreshDisplaysCache());
 
   // Register custom URI protocol handler `opendesk://`
   if (!cli.portable) {

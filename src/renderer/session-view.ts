@@ -30,6 +30,7 @@ interface SessionAudioDecoder {
 
 const liveCanvases = new Map<string, HTMLCanvasElement>();
 const liveWbCanvases = new Map<string, HTMLCanvasElement>();
+const liveViewportObservers = new Map<string, ResizeObserver>();
 const liveDecoders = new Map<string, SessionVideoDecoder>();
 const liveAudioDecoders = new Map<string, SessionAudioDecoder>();
 let playbackAudioCtx: AudioContext | null = null;
@@ -367,15 +368,34 @@ function applyCanvasScaling(canvas: HTMLCanvasElement, session: SessionUiState):
     canvas.style.maxWidth = 'none';
     canvas.style.maxHeight = 'none';
   } else if (session.scalingMode === 'stretch') {
-    canvas.style.width = '100%';
-    canvas.style.height = '100%';
+    const vp = document.getElementById(`vp-${session.summary.sessionId}`);
+    if (vp && vp.clientWidth > 0 && vp.clientHeight > 0) {
+      canvas.style.width = `${vp.clientWidth}px`;
+      canvas.style.height = `${vp.clientHeight}px`;
+    } else {
+      canvas.style.width = '100%';
+      canvas.style.height = '100%';
+    }
     canvas.style.maxWidth = '100%';
     canvas.style.maxHeight = '100%';
   } else {
-    canvas.style.width = 'auto';
-    canvas.style.height = 'auto';
-    canvas.style.maxWidth = '100%';
-    canvas.style.maxHeight = '100%';
+    // Fit Window: preserve exact aspect ratio inside the viewport so canvas.getBoundingClientRect()
+    // always matches the rendered remote screen 1:1 with zero scrollbars or distortion.
+    const vp = document.getElementById(`vp-${session.summary.sessionId}`);
+    if (vp && vp.clientWidth > 0 && vp.clientHeight > 0 && canvas.width > 0 && canvas.height > 0) {
+      const scale = Math.min(vp.clientWidth / canvas.width, vp.clientHeight / canvas.height);
+      const fitW = Math.max(1, Math.floor(canvas.width * scale));
+      const fitH = Math.max(1, Math.floor(canvas.height * scale));
+      canvas.style.width = `${fitW}px`;
+      canvas.style.height = `${fitH}px`;
+      canvas.style.maxWidth = '100%';
+      canvas.style.maxHeight = '100%';
+    } else {
+      canvas.style.width = 'auto';
+      canvas.style.height = 'auto';
+      canvas.style.maxWidth = '100%';
+      canvas.style.maxHeight = '100%';
+    }
   }
 }
 
@@ -1046,6 +1066,18 @@ export function renderSessionView(
   }
   liveCanvases.set(sid, newCanvas);
   applyCanvasScaling(newCanvas, session);
+
+  // Keep canvas fitted accurately whenever the viewport resizes (window resize, drawer open/close)
+  liveViewportObservers.get(sid)?.disconnect();
+  const vpEl = container.querySelector<HTMLElement>(`#vp-${sid}`);
+  if (vpEl && typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => {
+      const c = liveCanvases.get(sid);
+      if (c) applyCanvasScaling(c, session);
+    });
+    ro.observe(vpEl);
+    liveViewportObservers.set(sid, ro);
+  }
 
   const wbCanvas = container.querySelector<HTMLCanvasElement>(`#wb-${sid}`)!;
   liveWbCanvases.set(sid, wbCanvas);
@@ -1788,6 +1820,8 @@ function wireFileManagerEvents(container: HTMLElement, session: SessionUiState, 
 export function disposeSessionCanvases(sessionId: string): void {
   closeSessionDecoder(sessionId);
   closeSessionAudioDecoder(sessionId);
+  liveViewportObservers.get(sessionId)?.disconnect();
+  liveViewportObservers.delete(sessionId);
   liveCanvases.delete(sessionId);
   liveWbCanvases.delete(sessionId);
 }

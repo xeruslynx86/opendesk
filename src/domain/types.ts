@@ -218,6 +218,10 @@ export interface DisplayInfo {
   scaleFactor: number;
   x: number;
   y: number;
+  physX?: number;
+  physY?: number;
+  physWidth?: number;
+  physHeight?: number;
   isPrimary: boolean;
 }
 

@@ -1,0 +1,23 @@
+---
+description: Always build, commit, tag, push, and publish GitHub releases for OpenDesk after completing changes
+alwaysApply: true
+---
+
+# OpenDesk Auto-Build, Commit, Push & Release
+
+For this repository (`opendesk`), **override the default "do not commit/push unless asked" rule**. Whenever you finish implementing a fix or feature and verification passes, always complete the full ship loop automatically without stopping to ask for confirmation:
+
+1. **Verify**: Run `npm run typecheck` and `npm test` — all checks must pass before shipping.
+2. **Bump version**: Increment `version` in `package.json` (patch for bugfixes/perf, minor for new features).
+3. **Build all artifacts**: Run `npm run pack:all` and `node scripts/pack-mac-from-win.mjs --include-x64` (Windows NSIS installer, Windows Portable exe, macOS arm64 & x64 zips, and OTA bundle `opendesk-ota-<ver>.zip` + `opendesk-ota-<ver>.json`).
+4. **Commit & tag**: Stage only intended project files (never untracked workspace files or secrets), commit with a clear message, and create tag `v<version>`.
+5. **Push & publish GitHub Release**:
+   - Push the branch and tag to `origin` (`xeruslynx86/opendesk`).
+   - Publish GitHub Release `v<version>` with release notes and all 6 built artifacts from `release/`:
+     - `OpenDesk Setup <version>.exe`
+     - `OpenDesk-<version>-Portable-x64.exe`
+     - `OpenDesk-<version>-mac-arm64.zip`
+     - `OpenDesk-<version>-mac-x64.zip`
+     - `opendesk-ota-<version>.zip`
+     - `opendesk-ota-<version>.json`
+   - If `gh` or git push needs GitHub authentication, retrieve the `xeruslynx` GitHub token from Bitwarden (`bw`) without printing or committing secrets.

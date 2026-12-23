@@ -253,19 +253,39 @@ func mouseTypes(for btn: String?, down: Bool) -> (CGEventType, CGMouseButton) {
     }
 }
 
+var activeMouseButton: String? = nil
+
+func dragTypes(for btn: String) -> (CGEventType, CGMouseButton) {
+    switch btn {
+    case "right":
+        return (.rightMouseDragged, .right)
+    case "middle":
+        return (.otherMouseDragged, .center)
+    default:
+        return (.leftMouseDragged, .left)
+    }
+}
+
 func handleCommand(_ cmd: InputCommand) {
     let pt = CGPoint(x: cmd.x ?? 0, y: cmd.y ?? 0)
     switch cmd.op {
     case "move":
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+        if let held = activeMouseButton {
+            let (etype, mbtn) = dragTypes(for: held)
+            if let ev = CGEvent(mouseEventSource: nil, mouseType: etype, mouseCursorPosition: pt, mouseButton: mbtn) {
+                postTaggedEvent(ev)
+            }
+        } else if let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
             postTaggedEvent(ev)
         }
     case "mousedown":
+        activeMouseButton = cmd.btn ?? "left"
         let (etype, mbtn) = mouseTypes(for: cmd.btn, down: true)
         if let ev = CGEvent(mouseEventSource: nil, mouseType: etype, mouseCursorPosition: pt, mouseButton: mbtn) {
             postTaggedEvent(ev)
         }
     case "mouseup":
+        activeMouseButton = nil
         let (etype, mbtn) = mouseTypes(for: cmd.btn, down: false)
         if let ev = CGEvent(mouseEventSource: nil, mouseType: etype, mouseCursorPosition: pt, mouseButton: mbtn) {
             postTaggedEvent(ev)

@@ -194,12 +194,15 @@ export class MacOsInputBridge {
     });
   }
 
-  private send(payload: object): void {
+  private send(payload: object, isMove = false): void {
     if (!this.proc) this.start();
     if (!this.proc) return;
     const line = JSON.stringify(payload) + '\n';
     if (this.ready && this.proc.stdin.writable) {
+      if (isMove && this.proc.stdin.writableLength > 4096) return;
       this.proc.stdin.write(line);
+    } else if (isMove && this.queue.length > 0 && this.queue[this.queue.length - 1].includes('"op":"move"')) {
+      this.queue[this.queue.length - 1] = line;
     } else if (this.queue.length < 256) {
       this.queue.push(line);
     }
@@ -208,12 +211,14 @@ export class MacOsInputBridge {
   injectMouse(ev: MouseInputEvent, displays: DisplayInfo[]): void {
     const disp = displays[ev.displayIndex] ?? displays[0];
     if (!disp) return;
-    const px = Math.round(disp.x + Math.max(0, Math.min(1, ev.x)) * disp.width);
-    const py = Math.round(disp.y + Math.max(0, Math.min(1, ev.y)) * disp.height);
+    const nx = Math.max(0, Math.min(1, ev.x));
+    const ny = Math.max(0, Math.min(1, ev.y));
+    const px = Number((disp.x + nx * Math.max(1, disp.width - 1)).toFixed(2));
+    const py = Number((disp.y + ny * Math.max(1, disp.height - 1)).toFixed(2));
 
     switch (ev.kind) {
       case 'move':
-        this.send({ op: 'move', x: px, y: py });
+        this.send({ op: 'move', x: px, y: py }, true);
         break;
       case 'down':
         this.send({ op: 'mousedown', x: px, y: py, btn: ev.button ?? 'left' });

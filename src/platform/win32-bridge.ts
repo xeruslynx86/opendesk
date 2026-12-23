@@ -10,6 +10,7 @@ const WIN32_HELPER_PS1 = `
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -TypeDefinition @"
 using System;
+using System.Globalization;
 using System.Runtime.InteropServices;
 
 public static class OpenDeskWin32 {
@@ -49,6 +50,12 @@ public static class OpenDeskWin32 {
 
     [DllImport("user32.dll")]
     public static extern int GetSystemMetrics(int nIndex);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDPIAware();
 
     [DllImport("user32.dll")]
     public static extern bool BlockInput(bool fBlockIt);
@@ -122,13 +129,24 @@ public static class OpenDeskWin32 {
     private static DEVMODE savedDevMode;
     private static bool hasSavedMode = false;
 
+    public static void EnablePerMonitorDpi() {
+        try {
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4
+            if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) {
+                SetProcessDPIAware();
+            }
+        } catch {
+            try { SetProcessDPIAware(); } catch {}
+        }
+    }
+
     public static string GetDisplayDeviceName(int displayIndex) {
         int activeIdx = 0;
         for (uint i = 0; i < 32; i++) {
             DISPLAY_DEVICE dd = new DISPLAY_DEVICE();
             dd.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));
             if (!EnumDisplayDevicesW(null, i, ref dd, 0)) break;
-            if ((dd.StateFlags & 0x1) != 0) { // DISPLAY_DEVICE_ATTACHED_TO_DESKTOP
+            if ((dd.StateFlags & 0x1) != 0) {
                 if (activeIdx == displayIndex) return dd.DeviceName;
                 activeIdx++;
             }
@@ -166,7 +184,7 @@ public static class OpenDeskWin32 {
             }
         }
         if (!found) return "ERR:NO_MODE";
-        best.dmFields = 0x00080000 | 0x00100000; // DM_PELSWIDTH | DM_PELSHEIGHT
+        best.dmFields = 0x00080000 | 0x00100000;
         int res = ChangeDisplaySettingsExW(devName, ref best, IntPtr.Zero, 0, IntPtr.Zero);
         if (res != 0) return "ERR:CHANGE_" + res;
         return "OK:" + best.dmPelsWidth + "x" + best.dmPelsHeight;
@@ -202,21 +220,25 @@ public static class OpenDeskWin32 {
     public const uint KEYEVENTF_UNICODE = 0x0004;
     public const uint KEYEVENTF_SCANCODE = 0x0008;
 
+    private static readonly int INPUT_SIZE = Marshal.SizeOf(typeof(INPUT));
+
     public static void MoveMouseAbs(int px, int py) {
-        int vx = GetSystemMetrics(76); // SM_XVIRTUALSCREEN
+        int vx = GetSystemMetrics(76); // SM_XVIRTUALSCREEN (physical under Per-Monitor V2)
         int vy = GetSystemMetrics(77); // SM_YVIRTUALSCREEN
         int vw = Math.Max(1, GetSystemMetrics(78)); // SM_CXVIRTUALSCREEN
         int vh = Math.Max(1, GetSystemMetrics(79)); // SM_CYVIRTUALSCREEN
 
         int normX = (int)Math.Round(((double)(px - vx) * 65535.0) / Math.Max(1, vw - 1));
         int normY = (int)Math.Round(((double)(py - vy) * 65535.0) / Math.Max(1, vh - 1));
+        if (normX < 0) normX = 0; else if (normX > 65535) normX = 65535;
+        if (normY < 0) normY = 0; else if (normY > 65535) normY = 65535;
 
         INPUT[] inputs = new INPUT[1];
         inputs[0].type = INPUT_MOUSE;
         inputs[0].U.mi.dx = normX;
         inputs[0].U.mi.dy = normY;
         inputs[0].U.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-        SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
+        SendInput(1, inputs, INPUT_SIZE);
     }
 
     public static void MouseButton(uint flags, uint mouseData) {
@@ -224,7 +246,7 @@ public static class OpenDeskWin32 {
         inputs[0].type = INPUT_MOUSE;
         inputs[0].U.mi.dwFlags = flags;
         inputs[0].U.mi.mouseData = mouseData;
-        SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
+        SendInput(1, inputs, INPUT_SIZE);
     }
 
     public static void KeyEvent(ushort vk, ushort scan, uint flags) {
@@ -233,7 +255,7 @@ public static class OpenDeskWin32 {
         inputs[0].U.ki.wVk = vk;
         inputs[0].U.ki.wScan = scan;
         inputs[0].U.ki.dwFlags = flags;
-        SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
+        SendInput(1, inputs, INPUT_SIZE);
     }
 
     public static void KeyUnicode(ushort ch, bool up) {
@@ -242,96 +264,116 @@ public static class OpenDeskWin32 {
         inputs[0].U.ki.wVk = 0;
         inputs[0].U.ki.wScan = ch;
         inputs[0].U.ki.dwFlags = KEYEVENTF_UNICODE | (up ? KEYEVENTF_KEYUP : 0);
-        SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
+        SendInput(1, inputs, INPUT_SIZE);
     }
 
     public static void KeyCombo(ushort[] vks) {
         foreach (var vk in vks) KeyEvent(vk, 0, 0);
         for (int i = vks.Length - 1; i >= 0; i--) KeyEvent(vks[i], 0, KEYEVENTF_KEYUP);
     }
+
+    private static int ParseInt(string s) {
+        int v;
+        return int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out v) ? v : 0;
+    }
+
+    public static void RunLoop() {
+        EnablePerMonitorDpi();
+        Console.Out.WriteLine("READY");
+        Console.Out.Flush();
+
+        string line;
+        while ((line = Console.In.ReadLine()) != null) {
+            if (line.Length == 0) continue;
+            try {
+                string[] p = line.Split('\t');
+                string op = p[0];
+                if (op == "MV" && p.Length >= 3) {
+                    MoveMouseAbs(ParseInt(p[1]), ParseInt(p[2]));
+                } else if (op == "MD" && p.Length >= 4) {
+                    MoveMouseAbs(ParseInt(p[1]), ParseInt(p[2]));
+                    switch (p[3]) {
+                        case "right":   MouseButton(MOUSEEVENTF_RIGHTDOWN, 0); break;
+                        case "middle":  MouseButton(MOUSEEVENTF_MIDDLEDOWN, 0); break;
+                        case "back":    MouseButton(MOUSEEVENTF_XDOWN, 1); break;
+                        case "forward": MouseButton(MOUSEEVENTF_XDOWN, 2); break;
+                        default:        MouseButton(MOUSEEVENTF_LEFTDOWN, 0); break;
+                    }
+                } else if (op == "MU" && p.Length >= 4) {
+                    MoveMouseAbs(ParseInt(p[1]), ParseInt(p[2]));
+                    switch (p[3]) {
+                        case "right":   MouseButton(MOUSEEVENTF_RIGHTUP, 0); break;
+                        case "middle":  MouseButton(MOUSEEVENTF_MIDDLEUP, 0); break;
+                        case "back":    MouseButton(MOUSEEVENTF_XUP, 1); break;
+                        case "forward": MouseButton(MOUSEEVENTF_XUP, 2); break;
+                        default:        MouseButton(MOUSEEVENTF_LEFTUP, 0); break;
+                    }
+                } else if (op == "WH" && p.Length >= 2) {
+                    MouseButton(MOUSEEVENTF_WHEEL, unchecked((uint)ParseInt(p[1])));
+                } else if (op == "HW" && p.Length >= 2) {
+                    MouseButton(MOUSEEVENTF_HWHEEL, unchecked((uint)ParseInt(p[1])));
+                } else if (op == "KU" && p.Length >= 3) {
+                    KeyUnicode((ushort)ParseInt(p[1]), p[2] == "1");
+                } else if (op == "KK" && p.Length >= 6) {
+                    ushort vk = (ushort)ParseInt(p[1]);
+                    ushort scan = (ushort)ParseInt(p[2]);
+                    bool ext = p[3] == "1";
+                    bool useScan = p[4] == "1";
+                    bool up = p[5] == "1";
+                    if (useScan && scan > 0) {
+                        uint flags = KEYEVENTF_SCANCODE | (ext ? KEYEVENTF_EXTENDEDKEY : 0) | (up ? KEYEVENTF_KEYUP : 0);
+                        KeyEvent(0, scan, flags);
+                    } else if (vk > 0) {
+                        uint flags = (ext ? KEYEVENTF_EXTENDEDKEY : 0) | (up ? KEYEVENTF_KEYUP : 0);
+                        KeyEvent(vk, scan, flags);
+                    }
+                } else if (op == "SP" && p.Length >= 2) {
+                    switch (p[1]) {
+                        case "ctrl-alt-del": try { SendSAS(false); } catch {} break;
+                        case "alt-tab":      KeyCombo(new ushort[] { 0x12, 0x09 }); break;
+                        case "win-cmd":      KeyCombo(new ushort[] { 0x5B }); break;
+                        case "print-screen": KeyCombo(new ushort[] { 0x2C }); break;
+                        case "lock-screen":  LockWorkStation(); break;
+                        case "task-manager": KeyCombo(new ushort[] { 0x11, 0x10, 0x1B }); break;
+                    }
+                } else if (op == "BL" && p.Length >= 2) {
+                    BlockInput(p[1] == "1");
+                } else if (op == "SR" && p.Length >= 5) {
+                    string r = SetBestResolution(ParseInt(p[2]), ParseInt(p[3]), ParseInt(p[4]));
+                    Console.Out.WriteLine("RES:" + p[1] + ":" + r);
+                    Console.Out.Flush();
+                } else if (op == "RR") {
+                    RestoreResolution();
+                }
+            } catch {}
+        }
+    }
 }
 "@
-
-[Console]::Out.WriteLine("READY")
-[Console]::Out.Flush()
-
-while ($true) {
-    $line = [Console]::In.ReadLine()
-    if ($null -eq $line) { break }
-    if ($line -eq "") { continue }
-    try {
-        $cmd = $line | ConvertFrom-Json
-        switch ($cmd.op) {
-            "move" {
-                [OpenDeskWin32]::MoveMouseAbs([int]$cmd.x, [int]$cmd.y)
-            }
-            "mousedown" {
-                [OpenDeskWin32]::MoveMouseAbs([int]$cmd.x, [int]$cmd.y)
-                switch ($cmd.btn) {
-                    "right"   { [OpenDeskWin32]::MouseButton(0x0008, 0) }
-                    "middle"  { [OpenDeskWin32]::MouseButton(0x0020, 0) }
-                    "back"    { [OpenDeskWin32]::MouseButton(0x0080, 1) }
-                    "forward" { [OpenDeskWin32]::MouseButton(0x0080, 2) }
-                    default   { [OpenDeskWin32]::MouseButton(0x0002, 0) }
-                }
-            }
-            "mouseup" {
-                [OpenDeskWin32]::MoveMouseAbs([int]$cmd.x, [int]$cmd.y)
-                switch ($cmd.btn) {
-                    "right"   { [OpenDeskWin32]::MouseButton(0x0010, 0) }
-                    "middle"  { [OpenDeskWin32]::MouseButton(0x0040, 0) }
-                    "back"    { [OpenDeskWin32]::MouseButton(0x0100, 1) }
-                    "forward" { [OpenDeskWin32]::MouseButton(0x0100, 2) }
-                    default   { [OpenDeskWin32]::MouseButton(0x0004, 0) }
-                }
-            }
-            "wheel" {
-                [OpenDeskWin32]::MouseButton(0x0800, [uint32]([int]$cmd.delta -band 0xFFFFFFFF))
-            }
-            "hwheel" {
-                [OpenDeskWin32]::MouseButton(0x1000, [uint32]([int]$cmd.delta -band 0xFFFFFFFF))
-            }
-            "key" {
-                if ($cmd.unicode) {
-                    $ch = [uint16][char]$cmd.unicode[0]
-                    [OpenDeskWin32]::KeyUnicode($ch, [bool]$cmd.up)
-                } elseif ($cmd.useScan -and $cmd.scan -gt 0) {
-                    $flags = [uint32]0x0008
-                    if ($cmd.ext) { $flags = $flags -bor 0x0001 }
-                    if ($cmd.up)  { $flags = $flags -bor 0x0002 }
-                    [OpenDeskWin32]::KeyEvent(0, [uint16]$cmd.scan, $flags)
-                } elseif ($cmd.vk -gt 0) {
-                    $flags = [uint32]0
-                    if ($cmd.ext) { $flags = $flags -bor 0x0001 }
-                    if ($cmd.up)  { $flags = $flags -bor 0x0002 }
-                    [OpenDeskWin32]::KeyEvent([uint16]$cmd.vk, [uint16]$cmd.scan, $flags)
-                }
-            }
-            "special" {
-                switch ($cmd.action) {
-                    "ctrl-alt-del"  { try { [OpenDeskWin32]::SendSAS($false) } catch {} }
-                    "alt-tab"       { [OpenDeskWin32]::KeyCombo([uint16[]]@(0x12, 0x09)) }
-                    "win-cmd"       { [OpenDeskWin32]::KeyCombo([uint16[]]@(0x5B)) }
-                    "print-screen"  { [OpenDeskWin32]::KeyCombo([uint16[]]@(0x2C)) }
-                    "lock-screen"   { [OpenDeskWin32]::LockWorkStation() | Out-Null }
-                    "task-manager"  { [OpenDeskWin32]::KeyCombo([uint16[]]@(0x11, 0x10, 0x1B)) }
-                }
-            }
-            "blockInput" {
-                [OpenDeskWin32]::BlockInput([bool]$cmd.locked) | Out-Null
-            }
-            "setResolution" {
-                $r = [OpenDeskWin32]::SetBestResolution([int]$cmd.displayIndex, [int]$cmd.width, [int]$cmd.height)
-                [Console]::Out.WriteLine("RES:$($cmd.reqId):$r")
-                [Console]::Out.Flush()
-            }
-            "restoreResolution" {
-                [OpenDeskWin32]::RestoreResolution()
-            }
-        }
-    } catch {}
-}
+[OpenDeskWin32]::RunLoop()
 `;
+
+/**
+ * Maps normalized display coordinates (0..1) to exact Win32 physical screen pixels,
+ * honoring per-monitor DPI scaling and multi-monitor virtual desktop offsets.
+ */
+export function computeWin32PhysicalPoint(
+  ev: Pick<MouseInputEvent, 'x' | 'y' | 'displayIndex'>,
+  displays: DisplayInfo[]
+): { px: number; py: number } | null {
+  const disp = displays[ev.displayIndex] ?? displays[0];
+  if (!disp) return null;
+  const nx = Math.max(0, Math.min(1, ev.x));
+  const ny = Math.max(0, Math.min(1, ev.y));
+  const baseX = disp.physX ?? disp.x;
+  const baseY = disp.physY ?? disp.y;
+  const baseW = disp.physWidth ?? Math.round(disp.width * (disp.scaleFactor || 1));
+  const baseH = disp.physHeight ?? Math.round(disp.height * (disp.scaleFactor || 1));
+  return {
+    px: Math.round(baseX + nx * Math.max(1, baseW - 1)),
+    py: Math.round(baseY + ny * Math.max(1, baseH - 1)),
+  };
+}
 
 export class Win32InputBridge {
   private proc: ChildProcessWithoutNullStreams | null = null;
@@ -341,7 +383,6 @@ export class Win32InputBridge {
   private resolutionAdapted = false;
   private pendingRes = new Map<string, (res: { ok: boolean; width?: number; height?: number; message?: string }) => void>();
   private stdoutBuf = '';
-
   private scriptPath: string | null = null;
 
   ensureHelperScriptPath(): string {
@@ -455,38 +496,40 @@ export class Win32InputBridge {
     });
   }
 
-  private send(payload: object): void {
+  private sendLine(commandLine: string, isMove = false): void {
     if (!this.proc) this.start();
     if (!this.proc) return;
-    const line = JSON.stringify(payload) + '\n';
+    const line = `${commandLine}\n`;
     if (this.ready && this.proc.stdin.writable) {
+      // Drop stale move if stdin kernel pipe is temporarily backpressured
+      if (isMove && this.proc.stdin.writableLength > 4096) return;
       this.proc.stdin.write(line);
+    } else if (isMove && this.queue.length > 0 && this.queue[this.queue.length - 1].startsWith('MV\t')) {
+      this.queue[this.queue.length - 1] = line;
     } else if (this.queue.length < 256) {
       this.queue.push(line);
     }
   }
 
   injectMouse(ev: MouseInputEvent, displays: DisplayInfo[]): void {
-    const disp = displays[ev.displayIndex] ?? displays[0];
-    if (!disp) return;
-    const px = Math.round(disp.x + Math.max(0, Math.min(1, ev.x)) * disp.width);
-    const py = Math.round(disp.y + Math.max(0, Math.min(1, ev.y)) * disp.height);
+    const pt = computeWin32PhysicalPoint(ev, displays);
+    if (!pt) return;
 
     switch (ev.kind) {
       case 'move':
-        this.send({ op: 'move', x: px, y: py });
+        this.sendLine(`MV\t${pt.px}\t${pt.py}`, true);
         break;
       case 'down':
-        this.send({ op: 'mousedown', x: px, y: py, btn: ev.button ?? 'left' });
+        this.sendLine(`MD\t${pt.px}\t${pt.py}\t${ev.button ?? 'left'}`);
         break;
       case 'up':
-        this.send({ op: 'mouseup', x: px, y: py, btn: ev.button ?? 'left' });
+        this.sendLine(`MU\t${pt.px}\t${pt.py}\t${ev.button ?? 'left'}`);
         break;
       case 'wheel':
-        this.send({ op: 'wheel', delta: Math.round(-(ev.deltaY ?? 0)) });
+        this.sendLine(`WH\t${Math.round(-(ev.deltaY ?? 0))}`);
         break;
       case 'hwheel':
-        this.send({ op: 'hwheel', delta: Math.round(ev.deltaX ?? 0) });
+        this.sendLine(`HW\t${Math.round(ev.deltaX ?? 0)}`);
         break;
       default: {
         const _exhaustive: never = ev.kind;
@@ -497,33 +540,31 @@ export class Win32InputBridge {
 
   injectKey(ev: KeyInputEvent): void {
     const translated = translateKeyForWindows(ev);
-    const up = ev.kind === 'up';
+    const up = ev.kind === 'up' ? '1' : '0';
     if (translated.unicodeChar) {
-      this.send({ op: 'key', unicode: translated.unicodeChar, up });
+      const codeUnit = translated.unicodeChar.charCodeAt(0);
+      this.sendLine(`KU\t${codeUnit}\t${up}`);
     } else if (translated.vk || translated.scanCode) {
-      this.send({
-        op: 'key',
-        vk: translated.vk ?? 0,
-        scan: translated.scanCode ?? 0,
-        ext: Boolean(translated.extended),
-        useScan: ev.mode === 'scancode',
-        up,
-      });
+      const vk = translated.vk ?? 0;
+      const scan = translated.scanCode ?? 0;
+      const ext = translated.extended ? '1' : '0';
+      const useScan = ev.mode === 'scancode' ? '1' : '0';
+      this.sendLine(`KK\t${vk}\t${scan}\t${ext}\t${useScan}\t${up}`);
     }
   }
 
   injectSpecialKey(action: SpecialKeyAction): void {
-    this.send({ op: 'special', action });
+    this.sendLine(`SP\t${action}`);
   }
 
   setInputLock(locked: boolean): void {
     if (!locked && !this.inputLocked) return;
     this.inputLocked = locked;
-    this.send({ op: 'blockInput', locked });
+    this.sendLine(`BL\t${locked ? '1' : '0'}`);
   }
 
   lockWorkstation(): void {
-    this.send({ op: 'special', action: 'lock-screen' });
+    this.sendLine('SP\tlock-screen');
   }
 
   async setDisplayResolution(
@@ -541,20 +582,14 @@ export class Win32InputBridge {
         clearTimeout(timer);
         resolve(res);
       });
-      this.send({
-        op: 'setResolution',
-        reqId,
-        displayIndex,
-        width: Math.max(800, Math.round(width)),
-        height: Math.max(600, Math.round(height)),
-      });
+      this.sendLine(`SR\t${reqId}\t${displayIndex}\t${Math.max(800, Math.round(width))}\t${Math.max(600, Math.round(height))}`);
     });
   }
 
   async restoreDisplayResolution(): Promise<void> {
     if (!this.resolutionAdapted) return;
     this.resolutionAdapted = false;
-    this.send({ op: 'restoreResolution' });
+    this.sendLine('RR');
   }
 
   async triggerPowerAction(action: 'restart' | 'restart-safemode'): Promise<{ ok: boolean; message: string }> {

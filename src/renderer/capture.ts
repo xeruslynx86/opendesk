@@ -29,6 +29,8 @@ interface DisplayPipeline {
   videoEl: HTMLVideoElement | null;
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
+  videoCanvas: HTMLCanvasElement;
+  videoCtx: CanvasRenderingContext2D;
   tileCanvas: HTMLCanvasElement;
   tileCtx: CanvasRenderingContext2D;
   prevImageData: Uint8ClampedArray | null;
@@ -148,6 +150,9 @@ function shouldUseWebCodecs(): boolean {
 function createPipeline(displayIndex: number): DisplayPipeline {
   const canvas = document.createElement('canvas');
   const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+  // GPU-accelerated canvas (no willReadFrequently) for WebCodecs scaling without GPU->CPU->GPU stalls
+  const videoCanvas = document.createElement('canvas');
+  const videoCtx = videoCanvas.getContext('2d')!;
   const tileCanvas = document.createElement('canvas');
   const tileCtx = tileCanvas.getContext('2d')!;
   return {
@@ -157,6 +162,8 @@ function createPipeline(displayIndex: number): DisplayPipeline {
     videoEl: null,
     canvas,
     ctx,
+    videoCanvas,
+    videoCtx,
     tileCanvas,
     tileCtx,
     prevImageData: null,
@@ -691,17 +698,20 @@ async function captureDisplayWebCodecs(p: DisplayPipeline): Promise<boolean> {
     return true;
   }
 
-  if (p.canvas.width !== w || p.canvas.height !== h) {
-    p.canvas.width = w;
-    p.canvas.height = h;
-    p.forceNextKeyframe = true;
-  }
-
-  p.ctx.filter = 'none';
-  p.ctx.drawImage(p.videoEl, 0, 0, w, h);
-
   const timestampUs = Math.round(performance.now() * 1000);
-  const frame = new VideoFrame(p.canvas, { timestamp: timestampUs });
+  let frame: VideoFrame;
+  if (w === p.videoEl.videoWidth && h === p.videoEl.videoHeight) {
+    // Zero-copy GPU-direct VideoFrame directly from the hardware MediaStream video element
+    frame = new VideoFrame(p.videoEl, { timestamp: timestampUs });
+  } else {
+    if (p.videoCanvas.width !== w || p.videoCanvas.height !== h) {
+      p.videoCanvas.width = w;
+      p.videoCanvas.height = h;
+      p.forceNextKeyframe = true;
+    }
+    p.videoCtx.drawImage(p.videoEl, 0, 0, w, h);
+    frame = new VideoFrame(p.videoCanvas, { timestamp: timestampUs });
+  }
   try {
     p.framesSinceKeyframe++;
     const keyFrame = p.forceNextKeyframe || p.framesSinceKeyframe >= 120;

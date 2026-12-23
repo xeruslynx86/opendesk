@@ -135,6 +135,7 @@ export class SessionManager extends EventEmitter {
   private lastAppliedImageHashes = new Set<string>();
   private clipboardTimer: NodeJS.Timeout | null = null;
   private clipboardQuickTimers = new Set<NodeJS.Timeout>();
+  private clipboardPollTick = 0;
 
   constructor(store: OpenDeskStore, osBridge: OsInputBridge, hooks: SessionManagerHooks) {
     super();
@@ -3295,7 +3296,7 @@ export class SessionManager extends EventEmitter {
    * Immediately inspects local clipboard and broadcasts any changes (or forces a push when `forcePush` is true)
    * to connected peers with `accessClipboard` enabled.
    */
-  syncClipboardNow(targetSessionId?: string, forcePush = false): boolean {
+  syncClipboardNow(targetSessionId?: string, forcePush = false, checkImages = true): boolean {
     if (this.sessions.size === 0) return false;
 
     const targets = targetSessionId
@@ -3318,7 +3319,7 @@ export class SessionManager extends EventEmitter {
       if (currentText.length > 0) {
         // Snapshot current image hash too (e.g. Word/Excel put both text + preview bitmap)
         // without broadcasting a competing image frame that would wipe out the text on the peer.
-        this.lastClipboardImageHash = this.readLocalClipboardImageHash();
+        this.lastClipboardImageHash = this.hasLocalClipboardImage() ? this.readLocalClipboardImageHash() : '';
         this.lastAppliedImageHashes.clear();
         for (const s of eligible) {
           s.writer.enqueue(MessageType.ClipboardText, { text: currentText });
@@ -3327,7 +3328,7 @@ export class SessionManager extends EventEmitter {
       }
     }
 
-    if (this.hooks.getClipboardImagePng) {
+    if (checkImages && this.hooks.getClipboardImagePng) {
       if (!this.hasLocalClipboardImage()) {
         this.lastClipboardImageHash = '';
         this.lastAppliedImageHashes.clear();
@@ -3394,9 +3395,14 @@ export class SessionManager extends EventEmitter {
     if (this.clipboardTimer) return;
     this.lastClipboard = this.safeGetClipboardText();
     this.lastClipboardImageHash = this.readLocalClipboardImageHash();
+    this.clipboardPollTick = 0;
+    // Poll text every 400ms and idle images every 3rd tick (~1.2s) to avoid heavy OS clipboard lock contention;
+    // focus/blur, Ctrl+V/Cmd+V pre-paste, and Ctrl+C/Cmd+C post-copy still trigger instant checks.
     this.clipboardTimer = setInterval(() => {
-      this.syncClipboardNow();
-    }, 200);
+      this.clipboardPollTick++;
+      const checkImages = this.clipboardPollTick % 3 === 0;
+      this.syncClipboardNow(undefined, false, checkImages);
+    }, 400);
     this.clipboardTimer.unref?.();
   }
 }

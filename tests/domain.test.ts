@@ -27,6 +27,7 @@ import { parseSameUserProofFilename, parseTailscaleStatusJson } from '../src/tra
 import { compareSemver } from '../src/domain/version';
 import { extractZipBufferToDir, resolveActiveLiveBundle } from '../src/integrations/updater';
 import { OpenDeskStore, SecretCipher } from '../src/persistence/store';
+import { computeWin32PhysicalPoint, Win32InputBridge } from '../src/platform/win32-bridge';
 import { PrioritySocketWriter } from '../src/transport/priority-writer';
 import { renderAnsiToHtml } from '../src/renderer/terminal-renderer';
 
@@ -527,5 +528,95 @@ test('OTA live bundle resolver validates Electron major and retires obsolete liv
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('computeWin32PhysicalPoint maps mixed-DPI multi-monitor displays accurately without drift', () => {
+  const displays = [
+    {
+      id: '1',
+      index: 0,
+      name: 'Primary 1440p @ 125%',
+      width: 2048,
+      height: 1152,
+      scaleFactor: 1.25,
+      x: 0,
+      y: 0,
+      physX: 0,
+      physY: 0,
+      physWidth: 2560,
+      physHeight: 1440,
+      isPrimary: true,
+    },
+    {
+      id: '2',
+      index: 1,
+      name: 'Secondary 1080p Above @ 100%',
+      width: 1920,
+      height: 1080,
+      scaleFactor: 1,
+      x: 229,
+      y: -1080,
+      physX: 286,
+      physY: -1080,
+      physWidth: 1920,
+      physHeight: 1080,
+      isPrimary: false,
+    },
+  ];
+
+  // Primary display corners map to exact physical pixels (0,0) and (2559,1439)
+  assert.deepEqual(computeWin32PhysicalPoint({ displayIndex: 0, x: 0, y: 0 }, displays), { px: 0, py: 0 });
+  assert.deepEqual(computeWin32PhysicalPoint({ displayIndex: 0, x: 1, y: 1 }, displays), { px: 2559, py: 1439 });
+  assert.deepEqual(computeWin32PhysicalPoint({ displayIndex: 0, x: 0.5, y: 0.5 }, displays), { px: 1280, py: 720 });
+
+  // Secondary display stacked above with negative Y maps to exact physical offset (286,-1080)..(2205,-1)
+  assert.deepEqual(computeWin32PhysicalPoint({ displayIndex: 1, x: 0, y: 0 }, displays), { px: 286, py: -1080 });
+  assert.deepEqual(computeWin32PhysicalPoint({ displayIndex: 1, x: 1, y: 1 }, displays), { px: 2205, py: -1 });
+
+  // Fallback when physWidth/physHeight are absent still applies scaleFactor cleanly
+  const fallbackOnly = [
+    {
+      id: '1',
+      index: 0,
+      name: 'Scaled Fallback',
+      width: 1536,
+      height: 864,
+      scaleFactor: 1.25,
+      x: 0,
+      y: 0,
+      isPrimary: true,
+    },
+  ];
+  assert.deepEqual(computeWin32PhysicalPoint({ displayIndex: 0, x: 1, y: 1 }, fallbackOnly), { px: 1919, py: 1079 });
+});
+
+test('Win32InputBridge compiles C# Per-Monitor DPI v2 RunLoop and emits READY cleanly', async () => {
+  if (process.platform !== 'win32') return;
+  const bridge = new Win32InputBridge();
+  const scriptPath = bridge.ensureHelperScriptPath();
+  assert.ok(fs.existsSync(scriptPath));
+  const content = fs.readFileSync(scriptPath, 'utf8');
+  assert.ok(content.includes('SetProcessDpiAwarenessContext'));
+  assert.ok(content.includes('[OpenDeskWin32]::RunLoop()'));
+
+  // Spawn helper and confirm it compiles C# and reaches READY without error
+  bridge.start();
+  await new Promise<void>((resolve, reject) => {
+    const deadline = Date.now() + 12_000;
+    const check = () => {
+      if ((bridge as unknown as { ready: boolean }).ready) {
+        resolve();
+        return;
+      }
+      if (Date.now() > deadline) {
+        reject(new Error('Win32InputBridge did not reach READY within 12s'));
+        return;
+      }
+      setTimeout(check, 50);
+    };
+    check();
+  });
+  bridge.stop();
+});
+
 
 
