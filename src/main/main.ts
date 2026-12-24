@@ -18,6 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   AclRule,
+  ActiveSessionSummary,
   AddressBookEntry,
   AppSettings,
   AudioChunkHeader,
@@ -555,7 +556,26 @@ function wireSessionManagerEvents(): void {
   sessionManager.on('switch-sides-declined', (payload) =>
     broadcastToUi('opendesk:switch-sides-declined', payload)
   );
-  sessionManager.on('session-started', (summary) => broadcastToUi('opendesk:session-started', summary));
+  sessionManager.on('session-started', (summary: ActiveSessionSummary) => {
+    broadcastToUi('opendesk:session-started', summary);
+    // Auto-minimize the remote host's OpenDesk window when an incoming desktop session connects
+    // so the controller lands cleanly on the remote desktop instead of OpenDesk's own window.
+    if (
+      summary.role === 'host' &&
+      summary.mode === 'desktop' &&
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      mainWindow.isVisible() &&
+      !mainWindow.isMinimized()
+    ) {
+      const hasControllerDesktop = sessionManager
+        .getActiveSessions()
+        .some((s) => s.role === 'controller' && s.mode === 'desktop');
+      if (!hasControllerDesktop) {
+        mainWindow.minimize();
+      }
+    }
+  });
   sessionManager.on('session-updated', (summary) => broadcastToUi('opendesk:session-updated', summary));
   sessionManager.on('session-ended', (payload) => broadcastToUi('opendesk:session-ended', payload));
   sessionManager.on('relay-status', (status) => broadcastToUi('opendesk:relay-status', status));
@@ -866,9 +886,18 @@ function registerIpcHandlers(): void {
       colorDepth: number,
       grayscale: boolean,
       codecMode?: CodecMode,
-      targetFps?: TargetFps
+      targetFps?: TargetFps,
+      autoBitrate?: boolean
     ) => {
-      sessionManager.sendQualityConfig(sessionId, qualityPreset, colorDepth, grayscale, codecMode, targetFps);
+      sessionManager.sendQualityConfig(
+        sessionId,
+        qualityPreset,
+        colorDepth,
+        grayscale,
+        codecMode,
+        targetFps,
+        autoBitrate
+      );
       return true;
     }
   );

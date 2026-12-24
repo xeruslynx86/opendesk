@@ -122,17 +122,21 @@ export function renderSettingsView(
           <div class="field">
             <label>Default Target FPS</label>
             <select id="set-fps">
-              <option value="15" ${(settings.targetFps ?? 30) === 15 ? 'selected' : ''}>15 FPS (Power / Low Bandwidth)</option>
-              <option value="24" ${(settings.targetFps ?? 30) === 24 ? 'selected' : ''}>24 FPS (Smooth Office)</option>
-              <option value="30" ${(settings.targetFps ?? 30) === 30 ? 'selected' : ''}>30 FPS (Default)</option>
-              <option value="60" ${(settings.targetFps ?? 30) === 60 ? 'selected' : ''}>60 FPS (High Motion)</option>
+              <option value="auto" ${(settings.targetFps ?? 'auto') === 'auto' ? 'selected' : ''}>Auto (Adapt to Internet Speed)</option>
+              <option value="15" ${settings.targetFps === 15 ? 'selected' : ''}>15 FPS (Power / Low Bandwidth)</option>
+              <option value="24" ${settings.targetFps === 24 ? 'selected' : ''}>24 FPS (Smooth Office)</option>
+              <option value="30" ${settings.targetFps === 30 ? 'selected' : ''}>30 FPS (Balanced)</option>
+              <option value="60" ${settings.targetFps === 60 ? 'selected' : ''}>60 FPS (High Motion)</option>
             </select>
           </div>
           <div class="field">
             <label>Default Video Codec</label>
             <select id="set-codec">
-              <option value="auto" ${(settings.codecMode ?? 'auto') === 'auto' ? 'selected' : ''}>Auto (WebCodecs GPU Video)</option>
-              <option value="h264" ${settings.codecMode === 'h264' ? 'selected' : ''}>H.264 (GPU Accelerated)</option>
+              <option value="auto" ${(settings.codecMode ?? 'auto') === 'auto' ? 'selected' : ''}>Auto (Adapt to Internet Speed &amp; GPU)</option>
+              <option value="h264-high" ${settings.codecMode === 'h264-high' ? 'selected' : ''}>H.264 High Profile (Sharp GPU Video)</option>
+              <option value="hevc" ${settings.codecMode === 'hevc' ? 'selected' : ''}>HEVC / H.265 (Hardware if Supported)</option>
+              <option value="av1" ${settings.codecMode === 'av1' ? 'selected' : ''}>AV1 (High Efficiency Compression)</option>
+              <option value="h264" ${settings.codecMode === 'h264' ? 'selected' : ''}>H.264 Baseline (Max Compatibility)</option>
               <option value="vp9" ${settings.codecMode === 'vp9' ? 'selected' : ''}>VP9 (WebCodecs Video)</option>
               <option value="webp" ${settings.codecMode === 'webp' ? 'selected' : ''}>WebP Dirty-Rect (Text / Lossless)</option>
             </select>
@@ -155,6 +159,7 @@ export function renderSettingsView(
           </div>
         </div>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin-top:14px;">
+          <label class="checkbox-row"><input type="checkbox" id="set-auto-bitrate" ${settings.autoBitrate !== false ? 'checked' : ''}/> Auto Bitrate (Adapt to Internet Speed)</label>
           <label class="checkbox-row"><input type="checkbox" id="set-lan" ${settings.lanDiscoveryEnabled ? 'checked' : ''}/> Enable UDP LAN Peer Discovery</label>
           <label class="checkbox-row"><input type="checkbox" id="set-border" ${settings.showSessionBorder ? 'checked' : ''}/> Show Active Session Screen Border</label>
           <label class="checkbox-row"><input type="checkbox" id="set-lock" ${settings.lockOnDisconnect ? 'checked' : ''}/> Lock Remote Account on Disconnect</label>
@@ -250,10 +255,14 @@ export function renderSettingsView(
         .split(/\r?\n/)
         .map((s) => s.trim())
         .filter(Boolean);
+      const rawFps = val('set-fps');
+      const parsedFps: 'auto' | 15 | 24 | 30 | 60 =
+        rawFps === 'auto' ? 'auto' : ((Number(rawFps) || 30) as 15 | 24 | 30 | 60);
       state.settings = (await window.opendesk.updateSettings({
         theme: val('set-theme') as 'system' | 'dark' | 'light',
         qualityPreset: val('set-quality') as 'best' | 'balanced' | 'fast',
-        targetFps: (Number(val('set-fps')) || 30) as 15 | 24 | 30 | 60,
+        targetFps: parsedFps,
+        autoBitrate: chk('set-auto-bitrate'),
         codecMode: val('set-codec') as CodecMode,
         keyboardMode: val('set-kb') as 'translate' | 'scancode',
         swapCmdCtrlAuto: chk('set-swap-cmd'),

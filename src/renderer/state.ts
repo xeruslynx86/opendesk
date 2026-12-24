@@ -43,6 +43,7 @@ export interface SessionUiState {
   autoAdaptResolution: boolean;
   qualityPreset: 'best' | 'balanced' | 'fast';
   targetFps: TargetFps;
+  autoBitrate: boolean;
   codecMode: CodecMode;
   activeCodecLabel: string;
   grayscale: boolean;

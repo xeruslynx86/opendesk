@@ -1,0 +1,228 @@
+import { CodecMode, NetworkSpeedTier, QualityPreset, TargetFps } from './types';
+
+export interface NetworkAdaptState {
+  tier: NetworkSpeedTier;
+  bitrateFactor: number;
+  effectiveFps: 15 | 24 | 30 | 60;
+  effectiveCodec: CodecMode;
+  degradedStreak: number;
+  healthyStreak: number;
+  lastChangeMs: number;
+}
+
+export interface NetworkAdaptInput {
+  nowMs: number;
+  rttMs: number;
+  congested: boolean;
+  socketQueueBytes: number;
+  droppedFrames: boolean;
+  qualityPreset: QualityPreset;
+  targetFps: TargetFps;
+  codecMode: CodecMode;
+  autoBitrate: boolean;
+}
+
+export interface NetworkAdaptResult {
+  nextState: NetworkAdaptState;
+  bitrateChanged: boolean;
+  demandChanged: boolean;
+  tierChanged: boolean;
+  reason: string;
+}
+
+const TIER_RANK: Record<NetworkSpeedTier, number> = {
+  constrained: 0,
+  moderate: 1,
+  good: 2,
+  excellent: 3,
+};
+
+export function resolveNumericFps(targetFps: TargetFps | undefined, autoFallback: 15 | 24 | 30 | 60 = 30): 15 | 24 | 30 | 60 {
+  if (targetFps === 15 || targetFps === 24 || targetFps === 30 || targetFps === 60) {
+    return targetFps;
+  }
+  return autoFallback;
+}
+
+export function fpsForTier(tier: NetworkSpeedTier): 15 | 24 | 30 | 60 {
+  switch (tier) {
+    case 'excellent':
+      return 60;
+    case 'good':
+      return 30;
+    case 'moderate':
+      return 24;
+    case 'constrained':
+      return 15;
+    default: {
+      const _exhaustive: never = tier;
+      return _exhaustive;
+    }
+  }
+}
+
+export function codecForTier(tier: NetworkSpeedTier): CodecMode {
+  switch (tier) {
+    case 'excellent':
+      return 'h264-high';
+    case 'good':
+      return 'h264-high';
+    case 'moderate':
+      return 'hevc';
+    case 'constrained':
+      return 'vp9';
+    default: {
+      const _exhaustive: never = tier;
+      return _exhaustive;
+    }
+  }
+}
+
+export function bitrateFactorForTier(tier: NetworkSpeedTier, preset: QualityPreset): number {
+  const floor = preset === 'best' ? 0.5 : preset === 'balanced' ? 0.42 : 0.35;
+  switch (tier) {
+    case 'excellent':
+      return 1.0;
+    case 'good':
+      return preset === 'best' ? 0.9 : 0.85;
+    case 'moderate':
+      return Math.max(floor, 0.64);
+    case 'constrained':
+      return floor;
+    default: {
+      const _exhaustive: never = tier;
+      return _exhaustive;
+    }
+  }
+}
+
+export function classifyNetworkTier(
+  rttMs: number,
+  congested: boolean,
+  socketQueueBytes: number,
+  droppedFrames: boolean
+): NetworkSpeedTier {
+  if (droppedFrames || congested || rttMs > 165 || socketQueueBytes >= 512 * 1024) {
+    return 'constrained';
+  }
+  if (rttMs > 85 || socketQueueBytes >= 192 * 1024) {
+    return 'moderate';
+  }
+  if (rttMs > 0 && rttMs <= 35 && socketQueueBytes < 64 * 1024) {
+    return 'excellent';
+  }
+  // rttMs === 0 (before first RTT probe completes) or 36..85ms
+  return 'good';
+}
+
+export function createInitialNetworkAdaptState(
+  targetFps: TargetFps,
+  codecMode: CodecMode,
+  nowMs = Date.now()
+): NetworkAdaptState {
+  const initialTier: NetworkSpeedTier = 'good';
+  return {
+    tier: initialTier,
+    bitrateFactor: 1.0,
+    effectiveFps: targetFps === 'auto' ? fpsForTier(initialTier) : resolveNumericFps(targetFps, 30),
+    effectiveCodec: codecMode === 'auto' ? codecForTier(initialTier) : codecMode,
+    degradedStreak: 0,
+    healthyStreak: 0,
+    lastChangeMs: nowMs,
+  };
+}
+
+/**
+ * Hysteresis-guarded network speed adaptation for Auto Bitrate, Auto FPS, and Auto Codec.
+ * - Downgrades quickly on drops or severe congestion; otherwise requires 2 consecutive degraded probes.
+ * - Upgrades smoothly after 3 consecutive healthy probes + cooldown to avoid oscillation.
+ * - Strictly honors explicit user overrides when targetFps !== 'auto', codecMode !== 'auto', or autoBitrate === false.
+ */
+export function stepNetworkAdaptation(
+  prev: NetworkAdaptState,
+  input: NetworkAdaptInput
+): NetworkAdaptResult {
+  const measuredTier = classifyNetworkTier(
+    input.rttMs,
+    input.congested,
+    input.socketQueueBytes,
+    input.droppedFrames
+  );
+
+  const prevRank = TIER_RANK[prev.tier];
+  const measuredRank = TIER_RANK[measuredTier];
+  const elapsed = input.nowMs - prev.lastChangeMs;
+
+  let nextTier = prev.tier;
+  let degradedStreak = prev.degradedStreak;
+  let healthyStreak = prev.healthyStreak;
+  let lastChangeMs = prev.lastChangeMs;
+  let reason = '';
+
+  if (measuredRank < prevRank) {
+    degradedStreak += 1;
+    healthyStreak = 0;
+    const severe = input.droppedFrames || input.congested || input.rttMs > 240;
+    const cooldownMs = severe ? 2500 : 4000;
+    if ((severe || degradedStreak >= 2) && elapsed >= cooldownMs) {
+      // Step down smoothly (or straight to constrained on drops/severe congestion)
+      const targetRank = severe ? measuredRank : Math.max(measuredRank, prevRank - 1);
+      nextTier = (Object.keys(TIER_RANK) as NetworkSpeedTier[]).find((k) => TIER_RANK[k] === targetRank) ?? measuredTier;
+      degradedStreak = 0;
+      lastChangeMs = input.nowMs;
+      reason = input.droppedFrames
+        ? `frame drop / socket backpressure (RTT ${Math.round(input.rttMs)} ms)`
+        : input.congested
+          ? `socket congestion (queue ${Math.round(input.socketQueueBytes / 1024)} KB, RTT ${Math.round(input.rttMs)} ms)`
+          : `elevated RTT (${Math.round(input.rttMs)} ms)`;
+    }
+  } else if (measuredRank > prevRank) {
+    healthyStreak += 1;
+    degradedStreak = 0;
+    if (healthyStreak >= 3 && elapsed >= 6000) {
+      // Step up one tier at a time for smooth, glitch-free recovery
+      const targetRank = Math.min(measuredRank, prevRank + 1);
+      nextTier = (Object.keys(TIER_RANK) as NetworkSpeedTier[]).find((k) => TIER_RANK[k] === targetRank) ?? measuredTier;
+      healthyStreak = 0;
+      lastChangeMs = input.nowMs;
+      reason = `link improved (RTT ${Math.round(input.rttMs)} ms)`;
+    }
+  } else {
+    degradedStreak = 0;
+    healthyStreak = 0;
+  }
+
+  const desiredBitrateFactor = input.autoBitrate
+    ? bitrateFactorForTier(nextTier, input.qualityPreset)
+    : 1.0;
+  const desiredFps: 15 | 24 | 30 | 60 =
+    input.targetFps === 'auto' ? fpsForTier(nextTier) : resolveNumericFps(input.targetFps, 30);
+  const desiredCodec: CodecMode =
+    input.codecMode === 'auto' ? codecForTier(nextTier) : input.codecMode;
+
+  const tierChanged = nextTier !== prev.tier;
+  const bitrateChanged = desiredBitrateFactor !== prev.bitrateFactor;
+  const demandChanged = desiredFps !== prev.effectiveFps || desiredCodec !== prev.effectiveCodec;
+
+  const nextState: NetworkAdaptState = {
+    tier: nextTier,
+    bitrateFactor: desiredBitrateFactor,
+    effectiveFps: desiredFps,
+    effectiveCodec: desiredCodec,
+    degradedStreak,
+    healthyStreak,
+    lastChangeMs: tierChanged ? input.nowMs : lastChangeMs,
+  };
+
+  if (!reason && (bitrateChanged || demandChanged)) {
+    reason = `network tier ${nextTier} (RTT ${Math.round(input.rttMs)} ms)`;
+  }
+
+  return {
+    nextState,
+    bitrateChanged,
+    demandChanged,
+    tierChanged,
+    reason,
+  };
+}

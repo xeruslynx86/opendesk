@@ -43,7 +43,8 @@ interface DisplayPipeline {
   // WebCodecs VideoEncoder state
   encoder: VideoEncoder | null;
   encoderConfig: VideoEncoderConfig | null;
-  encoderFormat: 'h264' | 'vp9' | null;
+  encoderFormat: 'h264' | 'hevc' | 'vp9' | 'av1' | null;
+  encoderMode: CodecMode | null;
   encoderCodec: string | null;
   encoderWidth: number;
   encoderHeight: number;
@@ -132,7 +133,7 @@ registerProcessor('opendesk-audio-capture', OpenDeskAudioCaptureProcessor);
 `;
 
 function effectiveTargetFps(): number {
-  const configured = activeDemand.targetFps ?? 30;
+  const configured = typeof activeDemand.targetFps === 'number' ? activeDemand.targetFps : 30;
   // WebP software path is capped at 30 FPS to avoid CPU saturation; WebCodecs supports full 15/24/30/60
   return shouldUseWebCodecs() ? configured : Math.min(30, configured);
 }
@@ -229,6 +230,7 @@ function createPipeline(displayIndex: number): DisplayPipeline {
     encoder: null,
     encoderConfig: null,
     encoderFormat: null,
+    encoderMode: null,
     encoderCodec: null,
     encoderWidth: 0,
     encoderHeight: 0,
@@ -251,6 +253,7 @@ function closePipelineEncoder(p: DisplayPipeline): void {
   }
   p.encoderConfig = null;
   p.encoderFormat = null;
+  p.encoderMode = null;
   p.encoderCodec = null;
   p.encoderWidth = 0;
   p.encoderHeight = 0;
@@ -329,6 +332,27 @@ async function ensureStreamForPipeline(p: DisplayPipeline, cachedSources?: Captu
   }
 }
 
+function formatEncoderLabel(format: 'h264' | 'hevc' | 'vp9' | 'av1' | null, codec: string | null): string {
+  switch (format) {
+    case 'hevc':
+      return 'HEVC';
+    case 'av1':
+      return 'AV1';
+    case 'vp9':
+      return 'VP9';
+    case 'h264':
+      if (codec?.startsWith('avc1.64')) return 'H.264 High';
+      if (codec?.startsWith('avc1.4d')) return 'H.264 Main';
+      return 'H.264';
+    case null:
+      return 'WebP';
+    default: {
+      const _exhaustive: never = format;
+      return _exhaustive;
+    }
+  }
+}
+
 async function ensureVideoEncoder(
   p: DisplayPipeline,
   width: number,
@@ -337,9 +361,10 @@ async function ensureVideoEncoder(
   fps: number,
   mode: CodecMode
 ): Promise<boolean> {
-  if (p.encoderFailed) return false;
-  const wantFormat: 'h264' | 'vp9' | null =
-    mode === 'vp9' ? 'vp9' : mode === 'h264' ? 'h264' : null;
+  if (p.encoderFailed && p.encoderMode === mode) return false;
+  if (p.encoderMode !== mode) {
+    p.encoderFailed = false;
+  }
 
   if (
     p.encoder &&
@@ -347,10 +372,10 @@ async function ensureVideoEncoder(
     p.encoderWidth === width &&
     p.encoderHeight === height &&
     p.encoderFps === fps &&
-    (!wantFormat || p.encoderFormat === wantFormat)
+    p.encoderMode === mode
   ) {
     // Dynamic on-the-fly bitrate reconfiguration with hysteresis + cooldown
-    // so hardware H.264 encoders don't flush/keyframe-burst and trigger sawtooth oscillation.
+    // so hardware encoders don't flush/keyframe-burst and trigger sawtooth oscillation.
     const deltaBps = Math.abs(p.encoderBitrate - bitrate);
     const minDeltaBps = Math.max(400_000, Math.round(p.encoderBitrate * 0.15));
     const now = Date.now();
@@ -371,15 +396,128 @@ async function ensureVideoEncoder(
   closePipelineEncoder(p);
 
   type Candidate = {
-    format: 'h264' | 'vp9';
+    format: 'h264' | 'hevc' | 'vp9' | 'av1';
     codec: string;
+    label: string;
     config: VideoEncoderConfig;
   };
 
-  const h264Candidates: Candidate[] = [
+  const hevcCandidates: Candidate[] = [
+    {
+      format: 'hevc',
+      codec: 'hev1.1.6.L120.90',
+      label: 'HEVC (HW)',
+      config: {
+        codec: 'hev1.1.6.L120.90',
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        latencyMode: 'realtime',
+        hardwareAcceleration: 'prefer-hardware',
+        hevc: { format: 'annexb' },
+      } as VideoEncoderConfig,
+    },
+    {
+      format: 'hevc',
+      codec: 'hvc1.1.6.L120.90',
+      label: 'HEVC (HW)',
+      config: {
+        codec: 'hvc1.1.6.L120.90',
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        latencyMode: 'realtime',
+        hardwareAcceleration: 'prefer-hardware',
+        hevc: { format: 'annexb' },
+      } as VideoEncoderConfig,
+    },
+    {
+      format: 'hevc',
+      codec: 'hev1.1.6.L120.90',
+      label: 'HEVC',
+      config: {
+        codec: 'hev1.1.6.L120.90',
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        latencyMode: 'realtime',
+        hardwareAcceleration: 'no-preference',
+        hevc: { format: 'annexb' },
+      } as VideoEncoderConfig,
+    },
+  ];
+
+  const h264HighCandidates: Candidate[] = [
+    {
+      format: 'h264',
+      codec: 'avc1.640032',
+      label: 'H.264 High L5.0 (HW)',
+      config: {
+        codec: 'avc1.640032',
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        latencyMode: 'realtime',
+        hardwareAcceleration: 'prefer-hardware',
+        avc: { format: 'annexb' },
+      } as VideoEncoderConfig,
+    },
+    {
+      format: 'h264',
+      codec: 'avc1.640028',
+      label: 'H.264 High L4.0 (HW)',
+      config: {
+        codec: 'avc1.640028',
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        latencyMode: 'realtime',
+        hardwareAcceleration: 'prefer-hardware',
+        avc: { format: 'annexb' },
+      } as VideoEncoderConfig,
+    },
+    {
+      format: 'h264',
+      codec: 'avc1.4d4028',
+      label: 'H.264 Main L4.0 (HW)',
+      config: {
+        codec: 'avc1.4d4028',
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        latencyMode: 'realtime',
+        hardwareAcceleration: 'prefer-hardware',
+        avc: { format: 'annexb' },
+      } as VideoEncoderConfig,
+    },
+    {
+      format: 'h264',
+      codec: 'avc1.640028',
+      label: 'H.264 High',
+      config: {
+        codec: 'avc1.640028',
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        latencyMode: 'realtime',
+        hardwareAcceleration: 'no-preference',
+        avc: { format: 'annexb' },
+      } as VideoEncoderConfig,
+    },
+  ];
+
+  const h264BaseCandidates: Candidate[] = [
     {
       format: 'h264',
       codec: 'avc1.42e028',
+      label: 'H.264 Baseline (HW)',
       config: {
         codec: 'avc1.42e028',
         width,
@@ -394,6 +532,7 @@ async function ensureVideoEncoder(
     {
       format: 'h264',
       codec: 'avc1.42001f',
+      label: 'H.264 Baseline',
       config: {
         codec: 'avc1.42001f',
         width,
@@ -407,10 +546,56 @@ async function ensureVideoEncoder(
     },
   ];
 
+  const av1Candidates: Candidate[] = [
+    {
+      format: 'av1',
+      codec: 'av01.0.08M.08',
+      label: 'AV1 (HW)',
+      config: {
+        codec: 'av01.0.08M.08',
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        latencyMode: 'realtime',
+        hardwareAcceleration: 'prefer-hardware',
+      },
+    },
+    {
+      format: 'av1',
+      codec: 'av01.0.04M.08',
+      label: 'AV1 (HW)',
+      config: {
+        codec: 'av01.0.04M.08',
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        latencyMode: 'realtime',
+        hardwareAcceleration: 'prefer-hardware',
+      },
+    },
+    {
+      format: 'av1',
+      codec: 'av01.0.04M.08',
+      label: 'AV1',
+      config: {
+        codec: 'av01.0.04M.08',
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        latencyMode: 'realtime',
+        hardwareAcceleration: 'no-preference',
+      },
+    },
+  ];
+
   const vp9Candidates: Candidate[] = [
     {
       format: 'vp9',
       codec: 'vp09.00.10.08',
+      label: 'VP9 (HW)',
       config: {
         codec: 'vp09.00.10.08',
         width,
@@ -424,6 +609,7 @@ async function ensureVideoEncoder(
     {
       format: 'vp9',
       codec: 'vp09.00.10.08',
+      label: 'VP9',
       config: {
         codec: 'vp09.00.10.08',
         width,
@@ -436,12 +622,33 @@ async function ensureVideoEncoder(
     },
   ];
 
-  const candidates =
-    mode === 'vp9'
-      ? vp9Candidates
-      : mode === 'h264'
-        ? h264Candidates
-        : [...h264Candidates, ...vp9Candidates];
+  let candidates: Candidate[];
+  switch (mode) {
+    case 'hevc':
+      candidates = [...hevcCandidates, ...h264HighCandidates, ...h264BaseCandidates, ...vp9Candidates];
+      break;
+    case 'h264-high':
+      candidates = [...h264HighCandidates, ...h264BaseCandidates, ...vp9Candidates];
+      break;
+    case 'av1':
+      candidates = [...av1Candidates, ...h264HighCandidates, ...h264BaseCandidates, ...vp9Candidates];
+      break;
+    case 'vp9':
+      candidates = [...vp9Candidates, ...h264HighCandidates, ...h264BaseCandidates];
+      break;
+    case 'h264':
+      candidates = [...h264BaseCandidates, ...h264HighCandidates];
+      break;
+    case 'auto':
+      candidates = [...h264HighCandidates, ...h264BaseCandidates, ...vp9Candidates, ...av1Candidates];
+      break;
+    case 'webp':
+      return false;
+    default: {
+      const _exhaustive: never = mode;
+      return _exhaustive;
+    }
+  }
 
   let selected: Candidate | null = null;
   for (const cand of candidates) {
@@ -458,6 +665,7 @@ async function ensureVideoEncoder(
 
   if (!selected) {
     p.encoderFailed = true;
+    p.encoderMode = mode;
     return false;
   }
 
@@ -494,6 +702,7 @@ async function ensureVideoEncoder(
     p.encoder = encoder;
     p.encoderConfig = { ...chosen.config };
     p.encoderFormat = chosen.format;
+    p.encoderMode = mode;
     p.encoderCodec = chosen.codec;
     p.encoderWidth = width;
     p.encoderHeight = height;
@@ -501,9 +710,27 @@ async function ensureVideoEncoder(
     p.encoderFps = fps;
     p.forceNextKeyframe = true;
     p.framesSinceKeyframe = 0;
+
+    const fellBack =
+      (mode === 'hevc' && chosen.format !== 'hevc') ||
+      (mode === 'av1' && chosen.format !== 'av1') ||
+      (mode === 'vp9' && chosen.format !== 'vp9') ||
+      (mode === 'h264-high' && !chosen.codec.startsWith('avc1.64'));
+    maybeEmitCaptureDiag(
+      p.displayIndex,
+      {
+        level: fellBack ? 'warn' : 'info',
+        category: 'encoder',
+        message: fellBack
+          ? `Requested ${mode.toUpperCase()} unavailable on host GPU — using ${chosen.label} (${chosen.codec}) at ${width}×${height}`
+          : `Host encoder ready: ${chosen.label} (${chosen.codec}) at ${width}×${height} @ ${fps} FPS`,
+      },
+      true
+    );
     return true;
   } catch {
     p.encoderFailed = true;
+    p.encoderMode = mode;
     closePipelineEncoder(p);
     return false;
   }
@@ -772,7 +999,7 @@ async function captureDisplayWebCodecs(p: DisplayPipeline): Promise<boolean> {
   diagLastQueueSize = p.encoder.encodeQueueSize;
   diagLastWidth = w;
   diagLastHeight = h;
-  diagLastCodec = p.encoderFormat === 'vp9' ? 'VP9' : 'H.264';
+  diagLastCodec = formatEncoderLabel(p.encoderFormat, p.encoderCodec);
   diagLastBitrateKbps = Math.round(effectiveBitrate / 1000);
 
   // Drop frame under encoder backpressure so latency never builds up

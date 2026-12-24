@@ -3,9 +3,10 @@ export type PlatformOS = 'win32' | 'darwin' | 'linux' | 'unknown';
 export type SessionMode = 'desktop' | 'file-transfer' | 'terminal';
 
 export type QualityPreset = 'best' | 'balanced' | 'fast';
-export type TargetFps = 15 | 24 | 30 | 60;
+export type TargetFps = 'auto' | 15 | 24 | 30 | 60;
+export type NetworkSpeedTier = 'excellent' | 'good' | 'moderate' | 'constrained';
 
-export type CodecMode = 'auto' | 'h264' | 'vp9' | 'webp';
+export type CodecMode = 'auto' | 'hevc' | 'h264-high' | 'h264' | 'av1' | 'vp9' | 'webp';
 
 export type ScalingMode = 'original' | 'shrink' | 'stretch';
 
@@ -123,6 +124,7 @@ export interface AppSettings {
   theme: 'system' | 'dark' | 'light';
   qualityPreset: QualityPreset;
   targetFps?: TargetFps;
+  autoBitrate?: boolean;
   codecMode: CodecMode;
   scalingMode: ScalingMode;
   keyboardMode: KeyboardMode;
@@ -414,6 +416,7 @@ export interface HostDiagStats {
   congested: boolean;
   rttMs: number;
   transportMode: 'tcp' | 'udp-p2p';
+  networkTier?: NetworkSpeedTier;
   activeDisplayIndex: number;
   updatedAt: number;
 }
@@ -448,7 +451,7 @@ export interface FrameHeader {
   tileWidth: number;
   tileHeight: number;
   isFullFrame: boolean;
-  format: 'jpeg' | 'webp' | 'png' | 'h264' | 'vp9' | 'av1';
+  format: 'jpeg' | 'webp' | 'png' | 'h264' | 'hevc' | 'vp9' | 'av1';
   codec?: string;
   keyframe?: boolean;
   timestampMs: number;

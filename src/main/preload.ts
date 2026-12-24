@@ -103,8 +103,19 @@ const api = {
     colorDepth: number,
     grayscale: boolean,
     codecMode?: CodecMode,
-    targetFps?: TargetFps
-  ) => ipcRenderer.invoke('opendesk:set-quality', sessionId, qualityPreset, colorDepth, grayscale, codecMode, targetFps),
+    targetFps?: TargetFps,
+    autoBitrate?: boolean
+  ) =>
+    ipcRenderer.invoke(
+      'opendesk:set-quality',
+      sessionId,
+      qualityPreset,
+      colorDepth,
+      grayscale,
+      codecMode,
+      targetFps,
+      autoBitrate
+    ),
   setAudioEnabled: (sessionId: string, enabled: boolean) =>
     ipcRenderer.invoke('opendesk:set-audio', sessionId, enabled),
   setRemoteInputLock: (sessionId: string, locked: boolean) =>

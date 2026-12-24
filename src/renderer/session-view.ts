@@ -91,6 +91,19 @@ function formatDiagTime(ts: number): string {
   return `${hh}:${mm}:${ss}.${ms}`;
 }
 
+function effectiveSessionTargetFps(session: SessionUiState): number {
+  if (typeof session.targetFps === 'number') return session.targetFps;
+  return session.hostDiag?.targetFps || 30;
+}
+
+function formatTargetFpsLabel(session: SessionUiState): string {
+  if (session.targetFps === 'auto') {
+    const live = session.hostDiag?.targetFps;
+    return live ? `Auto (${live})` : 'Auto';
+  }
+  return String(session.targetFps);
+}
+
 export function classifyStreamHealth(session: SessionUiState): {
   level: 'ok' | 'warn' | 'err';
   label: string;
@@ -115,11 +128,12 @@ export function classifyStreamHealth(session: SessionUiState): {
       detail: `RTT ${rtt} ms · Socket queue ${hostQKb} KB · Transport ${session.transportMode.toUpperCase()}.`,
     };
   }
-  if (host && (host.encodeQueueSize > 2 || (host.captureFps > 0 && host.captureFps < session.targetFps * 0.65))) {
+  const expectedFps = effectiveSessionTargetFps(session);
+  if (host && (host.encodeQueueSize > 2 || (host.captureFps > 0 && host.captureFps < expectedFps * 0.65))) {
     return {
       level: 'warn',
       label: 'Host Capture / Encoder Lag',
-      detail: `Host capturing ${host.captureFps}/${session.targetFps} FPS (encode queue ${host.encodeQueueSize}, ${host.encoderDroppedFrames} skipped). Host CPU/GPU is saturated.`,
+      detail: `Host capturing ${host.captureFps}/${expectedFps} FPS (encode queue ${host.encodeQueueSize}, ${host.encoderDroppedFrames} skipped). Host CPU/GPU is saturated.`,
     };
   }
   if (session.decodeQueueSize > 3 || session.maxFrameGapMs > 380) {
@@ -132,7 +146,7 @@ export function classifyStreamHealth(session: SessionUiState): {
   return {
     level: 'ok',
     label: 'Stream Healthy',
-    detail: `Local ${session.fps} FPS · Host ${host ? host.captureFps : '—'} FPS · Target ${session.targetFps} FPS · RTT ${rtt || '—'} ms (${session.transportMode.toUpperCase()})`,
+    detail: `Local ${session.fps} FPS · Host ${host ? host.captureFps : '—'} FPS · Target ${formatTargetFpsLabel(session)} FPS · RTT ${rtt || '—'} ms (${session.transportMode.toUpperCase()}${host?.networkTier ? ` · ${host.networkTier}` : ''})`,
   };
 }
 
@@ -197,16 +211,16 @@ function renderDiagMetricsInnerHtml(session: SessionUiState): string {
     <div class="diag-cards">
       <div class="diag-card">
         <div class="diag-card__title">This End (Local)</div>
-        <div class="diag-kv"><span class="muted">Render FPS</span><span class="mono">${session.fps} / ${session.targetFps}</span></div>
+        <div class="diag-kv"><span class="muted">Render FPS</span><span class="mono">${session.fps} / ${formatTargetFpsLabel(session)}</span></div>
         <div class="diag-kv"><span class="muted">Max Frame Gap</span><span class="mono">${Math.round(session.maxFrameGapMs)} ms</span></div>
         <div class="diag-kv"><span class="muted">Decode Queue</span><span class="mono">${session.decodeQueueSize}</span></div>
-        <div class="diag-kv"><span class="muted">RTT / Link</span><span class="mono">${session.rttMs} ms · ${session.transportMode === 'udp-p2p' ? 'UDP' : 'TCP'}</span></div>
+        <div class="diag-kv"><span class="muted">RTT / Link</span><span class="mono">${session.rttMs} ms · ${session.transportMode === 'udp-p2p' ? 'UDP' : 'TCP'}${host?.networkTier ? ` · ${host.networkTier}` : ''}</span></div>
         <div class="diag-kv"><span class="muted">Quality / Codec</span><span class="mono">${session.qualityPreset} · ${escapeHtml(session.activeCodecLabel || session.codecMode)}</span></div>
       </div>
       <div class="diag-card">
         <div class="diag-card__title">Remote Host</div>
         <div class="diag-kv"><span class="muted">Capture FPS</span><span class="mono">${host ? `${host.captureFps} / ${host.targetFps}` : 'Waiting…'}</span></div>
-        <div class="diag-kv"><span class="muted">Bitrate (ABR)</span><span class="mono">${host ? `${host.bitrateKbps} kbps (${Math.round(host.adaptiveFactor * 100)}%)` : `${session.adaptiveBitrateKbps ?? '—'} kbps`}</span></div>
+        <div class="diag-kv"><span class="muted">Bitrate (${session.autoBitrate ? 'Auto' : 'Fixed'})</span><span class="mono">${host ? `${host.bitrateKbps} kbps (${Math.round(host.adaptiveFactor * 100)}%)` : `${session.adaptiveBitrateKbps ?? '—'} kbps`}</span></div>
         <div class="diag-kv"><span class="muted">Encode Queue</span><span class="mono">${host ? `${host.encodeQueueSize} (${host.encoderDroppedFrames} skip)` : '—'}</span></div>
         <div class="diag-kv"><span class="muted">Socket Queue</span><span class="mono">${host ? `${Math.round(host.socketQueueBytes / 1024)} KB${host.congested ? ' (BUSY)' : ''}` : `${Math.round(session.socketQueueBytes / 1024)} KB`}</span></div>
         <div class="diag-kv"><span class="muted">Net Drops</span><span class="mono">${host ? host.droppedVideoFrames : session.droppedVideoFrames} frames</span></div>
@@ -540,8 +554,10 @@ function closeSessionDecoder(sessionId: string): void {
 
 function defaultCodecStringForFormat(format: FrameHeader['format']): string {
   switch (format) {
+    case 'hevc':
+      return 'hev1.1.6.L120.90';
     case 'h264':
-      return 'avc1.42e028';
+      return 'avc1.640028';
     case 'vp9':
       return 'vp09.00.10.08';
     case 'av1':
@@ -552,6 +568,54 @@ function defaultCodecStringForFormat(format: FrameHeader['format']): string {
       return '';
     default: {
       const _exhaustive: never = format;
+      return _exhaustive;
+    }
+  }
+}
+
+function formatIncomingCodecLabel(header: FrameHeader): string {
+  switch (header.format) {
+    case 'hevc':
+      return 'HEVC';
+    case 'av1':
+      return 'AV1';
+    case 'vp9':
+      return 'VP9';
+    case 'h264':
+      if (header.codec?.startsWith('avc1.64')) return 'H.264 High';
+      if (header.codec?.startsWith('avc1.4d')) return 'H.264 Main';
+      return 'H.264';
+    case 'webp':
+      return 'WEBP';
+    case 'jpeg':
+      return 'JPEG';
+    case 'png':
+      return 'PNG';
+    default: {
+      const _exhaustive: never = header.format;
+      return _exhaustive;
+    }
+  }
+}
+
+function formatCodecModeShort(mode: CodecMode): string {
+  switch (mode) {
+    case 'auto':
+      return 'Auto GPU';
+    case 'h264-high':
+      return 'H.264 High';
+    case 'hevc':
+      return 'HEVC';
+    case 'av1':
+      return 'AV1';
+    case 'h264':
+      return 'H.264';
+    case 'vp9':
+      return 'VP9';
+    case 'webp':
+      return 'WebP';
+    default: {
+      const _exhaustive: never = mode;
       return _exhaustive;
     }
   }
@@ -582,7 +646,7 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
   const sid = session.summary.sessionId;
   const canvas = liveCanvases.get(sid);
   const now = performance.now();
-  session.activeCodecLabel = header.format.toUpperCase();
+  session.activeCodecLabel = formatIncomingCodecLabel(header);
 
   // Measure inter-frame arrival gap to diagnose network stalls vs local/host lag
   if (session.lastFrameRecvMs > 0) {
@@ -612,7 +676,8 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
     session.fps = session.frameCountWindow;
     session.frameCountWindow = 0;
     session.lastFpsSampleMs = now;
-    const dropThreshold = Math.max(8, Math.round(session.targetFps * 0.6));
+    const expectedFps = effectiveSessionTargetFps(session);
+    const dropThreshold = Math.max(8, Math.round(expectedFps * 0.6));
     if (session.fps > 0 && session.fps < dropThreshold && now - session.lastFpsDropLogMs >= 5000) {
       session.lastFpsDropLogMs = now;
       const host = session.hostDiag;
@@ -620,13 +685,13 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
         session.rttMs > 150 || session.congested || host?.congested
           ? `network congestion (RTT ${session.rttMs} ms, drops ${host?.droppedVideoFrames ?? session.droppedVideoFrames})`
           : host && host.captureFps < dropThreshold
-            ? `host capture slow (${host.captureFps}/${session.targetFps} FPS, encQueue ${host.encodeQueueSize})`
+            ? `host capture slow (${host.captureFps}/${expectedFps} FPS, encQueue ${host.encodeQueueSize})`
             : `local decode/pacing (Host ${host ? host.captureFps : '?'} FPS, RTT ${session.rttMs} ms, decQueue ${session.decodeQueueSize})`;
       appendSessionDiag(session, {
         side: 'local',
         level: 'warn',
         category: 'fps',
-        message: `FPS dropped to ${session.fps}/${session.targetFps} — ${cause}`,
+        message: `FPS dropped to ${session.fps}/${expectedFps} — ${cause}`,
       });
     }
     updateTelemetryDom(session, header.width, header.height);
@@ -636,7 +701,7 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
 
   if (!canvas) return;
 
-  if (header.format === 'h264' || header.format === 'vp9' || header.format === 'av1') {
+  if (header.format === 'h264' || header.format === 'hevc' || header.format === 'vp9' || header.format === 'av1') {
     if (typeof VideoDecoder === 'undefined' || typeof EncodedVideoChunk === 'undefined') {
       return;
     }
@@ -684,6 +749,7 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
           codec,
           codedWidth: header.width,
           codedHeight: header.height,
+          hardwareAcceleration: 'prefer-hardware',
           optimizeForLatency: true,
         });
       } catch {
@@ -691,6 +757,25 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
           decoder.close();
         } catch {
           // ignore
+        }
+        // If local controller lacks decoder support for e.g. HEVC/AV1, cleanly fall back to H.264 High
+        if (header.format === 'hevc' || header.format === 'av1') {
+          appendSessionDiag(session, {
+            side: 'local',
+            level: 'warn',
+            category: 'encoder',
+            message: `Local decoder does not support ${formatIncomingCodecLabel(header)} (${codec}) — switching stream to H.264 High`,
+          });
+          session.codecMode = 'h264-high';
+          void window.opendesk.setQuality(
+            sid,
+            session.qualityPreset,
+            32,
+            session.grayscale,
+            'h264-high',
+            session.targetFps,
+            session.autoBitrate
+          );
         }
         return;
       }
@@ -1319,7 +1404,7 @@ export function renderSessionView(
       : [{ id: '0', index: 0, name: 'Display 1', width: 1920, height: 1080, scaleFactor: 1, x: 0, y: 0, isPrimary: true }];
 
   const scaleShort = session.scalingMode === 'shrink' ? 'Fit' : session.scalingMode === 'original' ? '1:1' : 'Stretch';
-  const codecShort = session.codecMode === 'auto' ? 'Auto' : session.codecMode.toUpperCase();
+  const codecShort = formatCodecModeShort(session.codecMode);
   const isPinnedNow = isEffectiveToolbarPinned(session);
 
   container.innerHTML = `
@@ -1363,7 +1448,7 @@ export function renderSessionView(
 
           <!-- Display & Stream Popover (Icon-Only in same spot) -->
           <div class="pop-anchor">
-            <button tabindex="-1" id="pop-btn-display-${sid}" class="iconbtn ${session.openPopover === 'display' ? 'is-on' : ''}" title="Display & Stream (${scaleShort} · ${session.targetFps} FPS · ${codecShort})">
+            <button tabindex="-1" id="pop-btn-display-${sid}" class="iconbtn ${session.openPopover === 'display' ? 'is-on' : ''}" title="Display & Stream (${scaleShort} · ${formatTargetFpsLabel(session)} FPS · ${codecShort})">
               ${icon('sliders', 14)}
             </button>
             ${
@@ -1404,6 +1489,7 @@ export function renderSessionView(
                     <div class="popcard__sec">
                       <span class="popcard__lbl">Target Frame Rate (FPS)</span>
                       <div class="popcard__chips">
+                        <button tabindex="-1" class="chip fps-chip ${session.targetFps === 'auto' ? 'is-on' : ''}" data-fps="auto" title="Auto-adjusts 15 / 24 / 30 / 60 FPS based on live internet speed">Auto</button>
                         <button tabindex="-1" class="chip fps-chip ${session.targetFps === 15 ? 'is-on' : ''}" data-fps="15">15 FPS</button>
                         <button tabindex="-1" class="chip fps-chip ${session.targetFps === 24 ? 'is-on' : ''}" data-fps="24">24 FPS</button>
                         <button tabindex="-1" class="chip fps-chip ${session.targetFps === 30 ? 'is-on' : ''}" data-fps="30">30 FPS</button>
@@ -1413,13 +1499,17 @@ export function renderSessionView(
                     <div class="popcard__sec">
                       <span class="popcard__lbl">Video Codec</span>
                       <div class="popcard__chips">
-                        <button tabindex="-1" class="chip codec-chip ${session.codecMode === 'auto' ? 'is-on' : ''}" data-codec="auto">Auto GPU</button>
-                        <button tabindex="-1" class="chip codec-chip ${session.codecMode === 'h264' ? 'is-on' : ''}" data-codec="h264">H.264</button>
-                        <button tabindex="-1" class="chip codec-chip ${session.codecMode === 'vp9' ? 'is-on' : ''}" data-codec="vp9">VP9</button>
-                        <button tabindex="-1" class="chip codec-chip ${session.codecMode === 'webp' ? 'is-on' : ''}" data-codec="webp">WebP Text</button>
+                        <button tabindex="-1" class="chip codec-chip ${session.codecMode === 'auto' ? 'is-on' : ''}" data-codec="auto" title="Auto: picks H.264 High / HEVC / VP9 dynamically based on live internet speed &amp; GPU">Auto</button>
+                        <button tabindex="-1" class="chip codec-chip ${session.codecMode === 'h264-high' ? 'is-on' : ''}" data-codec="h264-high" title="H.264 High Profile (sharp hardware GPU video)">H.264 High</button>
+                        <button tabindex="-1" class="chip codec-chip ${session.codecMode === 'hevc' ? 'is-on' : ''}" data-codec="hevc" title="HEVC / H.265 (falls back to H.264 High if unsupported)">HEVC</button>
+                        <button tabindex="-1" class="chip codec-chip ${session.codecMode === 'av1' ? 'is-on' : ''}" data-codec="av1" title="AV1 next-gen compression">AV1</button>
+                        <button tabindex="-1" class="chip codec-chip ${session.codecMode === 'h264' ? 'is-on' : ''}" data-codec="h264" title="H.264 Baseline (maximum compatibility)">H.264</button>
+                        <button tabindex="-1" class="chip codec-chip ${session.codecMode === 'vp9' ? 'is-on' : ''}" data-codec="vp9" title="VP9 WebCodecs video">VP9</button>
+                        <button tabindex="-1" class="chip codec-chip ${session.codecMode === 'webp' ? 'is-on' : ''}" data-codec="webp" title="WebP Dirty-Rect (sharp text)">WebP Text</button>
                       </div>
                     </div>
-                    <div class="popcard__sec">
+                    <div class="popcard__sec" style="display:flex;flex-direction:column;gap:8px;">
+                      ${renderSwitch(`sw-autobitrate-${sid}`, 'Auto Bitrate (Adapt to Internet Speed)', session.autoBitrate)}
                       ${renderSwitch(`sw-autores-${sid}`, 'Auto-Adapt Remote Resolution', session.autoAdaptResolution)}
                     </div>
                   </div>`
@@ -1916,13 +2006,14 @@ function wireToolbarHandlers(
         32,
         session.grayscale,
         session.codecMode,
-        session.targetFps
+        session.targetFps,
+        session.autoBitrate
       );
       appendSessionDiag(session, {
         side: 'local',
         level: 'info',
         category: 'encoder',
-        message: `Image quality changed to ${session.qualityPreset} (Target FPS stays ${session.targetFps})`,
+        message: `Image quality changed to ${session.qualityPreset} (Target FPS stays ${formatTargetFpsLabel(session)})`,
       });
       rerender();
       focusCanvas();
@@ -1931,7 +2022,8 @@ function wireToolbarHandlers(
 
   container.querySelectorAll<HTMLButtonElement>('.fps-chip').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const fps = (Number(btn.dataset.fps) || 30) as TargetFps;
+      const raw = btn.dataset.fps;
+      const fps: TargetFps = raw === 'auto' ? 'auto' : ((Number(raw) || 30) as 15 | 24 | 30 | 60);
       session.targetFps = fps;
       void window.opendesk.setQuality(
         sid,
@@ -1939,13 +2031,14 @@ function wireToolbarHandlers(
         32,
         session.grayscale,
         session.codecMode,
-        session.targetFps
+        session.targetFps,
+        session.autoBitrate
       );
       appendSessionDiag(session, {
         side: 'local',
         level: 'info',
         category: 'fps',
-        message: `Target FPS changed to ${fps} FPS (Image quality stays ${session.qualityPreset})`,
+        message: `Target FPS changed to ${fps === 'auto' ? 'Auto (network-adaptive)' : `${fps} FPS`} (Image quality stays ${session.qualityPreset})`,
       });
       rerender();
       focusCanvas();
@@ -1961,11 +2054,39 @@ function wireToolbarHandlers(
         32,
         session.grayscale,
         session.codecMode,
-        session.targetFps
+        session.targetFps,
+        session.autoBitrate
       );
+      appendSessionDiag(session, {
+        side: 'local',
+        level: 'info',
+        category: 'encoder',
+        message: `Requested video codec: ${formatCodecModeShort(session.codecMode)}`,
+      });
       rerender();
       focusCanvas();
     });
+  });
+
+  container.querySelector(`#sw-autobitrate-${sid}`)?.addEventListener('click', () => {
+    session.autoBitrate = !session.autoBitrate;
+    void window.opendesk.setQuality(
+      sid,
+      session.qualityPreset,
+      32,
+      session.grayscale,
+      session.codecMode,
+      session.targetFps,
+      session.autoBitrate
+    );
+    appendSessionDiag(session, {
+      side: 'local',
+      level: 'info',
+      category: 'network',
+      message: `Auto Bitrate ${session.autoBitrate ? 'enabled (adapts to internet speed)' : 'disabled (fixed 100% preset bitrate)'}`,
+    });
+    rerender();
+    focusCanvas();
   });
 
   container.querySelectorAll<HTMLButtonElement>('.kb-chip').forEach((btn) => {

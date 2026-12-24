@@ -42,14 +42,20 @@ function drawRecordingFrame(canvas: HTMLCanvasElement, idx: number): void {
 
   const targetFmt = loaded.frames[idx].header.format;
   if (
-    (targetFmt === 'h264' || targetFmt === 'vp9' || targetFmt === 'av1') &&
+    (targetFmt === 'h264' || targetFmt === 'hevc' || targetFmt === 'vp9' || targetFmt === 'av1') &&
     typeof VideoDecoder !== 'undefined' &&
     typeof EncodedVideoChunk !== 'undefined'
   ) {
     const first = loaded.frames[startIdx];
     const codec =
       first.header.codec ||
-      (targetFmt === 'h264' ? 'avc1.42e028' : targetFmt === 'vp9' ? 'vp09.00.10.08' : 'av01.0.04M.08');
+      (targetFmt === 'hevc'
+        ? 'hev1.1.6.L120.90'
+        : targetFmt === 'h264'
+          ? 'avc1.640028'
+          : targetFmt === 'vp9'
+            ? 'vp09.00.10.08'
+            : 'av01.0.04M.08');
     let latestFrame: VideoFrame | null = null;
     const decoder = new VideoDecoder({
       output: (vf) => {

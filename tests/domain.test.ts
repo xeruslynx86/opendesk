@@ -25,6 +25,11 @@ import { buildMagicPacket } from '../src/domain/wol';
 import { parseCliArgs, parseOpenDeskTarget } from '../src/domain/uri';
 import { parseSameUserProofFilename, parseTailscaleStatusJson } from '../src/transport/tailscale-discovery';
 import { compareSemver } from '../src/domain/version';
+import {
+  classifyNetworkTier,
+  createInitialNetworkAdaptState,
+  stepNetworkAdaptation,
+} from '../src/domain/network-adapt';
 import { extractZipBufferToDir, resolveActiveLiveBundle } from '../src/integrations/updater';
 import { OpenDeskStore, SecretCipher } from '../src/persistence/store';
 import { DiagFileLogger } from '../src/persistence/diag-logger';
@@ -630,7 +635,8 @@ test('TargetFps persists independently from qualityPreset and DiagTelemetry uses
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opendesk-fps-test-'));
   try {
     const store = new OpenDeskStore(dir);
-    assert.equal(store.getSettings().targetFps, 30);
+    assert.equal(store.getSettings().targetFps, 'auto');
+    assert.equal(store.getSettings().autoBitrate, true);
     store.updateSettings({ qualityPreset: 'best', targetFps: 60 });
     assert.equal(store.getSettings().qualityPreset, 'best');
     assert.equal(store.getSettings().targetFps, 60);
@@ -829,6 +835,111 @@ test('AnyDesk-style 1:1 key equivalence maps Cmd->Win and Control->Ctrl when swa
     swapCmdCtrl: false,
   });
   assert.equal(macCmdEv.macKeyCode, 0x37); // kVK_Command
+});
+
+test('Upgraded configurable CodecMode values persist cleanly in OpenDeskStore', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opendesk-codec-test-'));
+  try {
+    const store = new OpenDeskStore(dir, 'codec-ws', 'CodecTest');
+    for (const mode of ['h264-high', 'hevc', 'av1', 'h264', 'vp9', 'webp', 'auto'] as const) {
+      store.updateSettings({ codecMode: mode });
+      assert.equal(store.getSettings().codecMode, mode);
+    }
+    store.updateSettings({ codecMode: 'h264-high' });
+    const reloaded = new OpenDeskStore(dir, 'codec-ws', 'CodecTest');
+    assert.equal(reloaded.getSettings().codecMode, 'h264-high');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Auto Bitrate, Auto FPS, and Auto Codec adapt cleanly to network speed and respect manual locks', () => {
+  assert.equal(classifyNetworkTier(15, false, 1024, false), 'excellent');
+  assert.equal(classifyNetworkTier(60, false, 1024, false), 'good');
+  assert.equal(classifyNetworkTier(120, false, 1024, false), 'moderate');
+  assert.equal(classifyNetworkTier(210, false, 1024, false), 'constrained');
+  assert.equal(classifyNetworkTier(25, true, 1024, false), 'constrained');
+
+  let state = createInitialNetworkAdaptState('auto', 'auto', 1000);
+  assert.equal(state.tier, 'good');
+  assert.equal(state.effectiveFps, 30);
+  assert.equal(state.effectiveCodec, 'h264-high');
+
+  // 3 healthy probes at low RTT + cooldown upgrades to excellent -> 60 FPS, H.264 High, 100% bitrate
+  let res = stepNetworkAdaptation(state, {
+    nowMs: 4000,
+    rttMs: 12,
+    congested: false,
+    socketQueueBytes: 0,
+    droppedFrames: false,
+    qualityPreset: 'best',
+    targetFps: 'auto',
+    codecMode: 'auto',
+    autoBitrate: true,
+  });
+  state = res.nextState;
+  res = stepNetworkAdaptation(state, {
+    nowMs: 6000,
+    rttMs: 14,
+    congested: false,
+    socketQueueBytes: 0,
+    droppedFrames: false,
+    qualityPreset: 'best',
+    targetFps: 'auto',
+    codecMode: 'auto',
+    autoBitrate: true,
+  });
+  state = res.nextState;
+  res = stepNetworkAdaptation(state, {
+    nowMs: 9000,
+    rttMs: 12,
+    congested: false,
+    socketQueueBytes: 0,
+    droppedFrames: false,
+    qualityPreset: 'best',
+    targetFps: 'auto',
+    codecMode: 'auto',
+    autoBitrate: true,
+  });
+  state = res.nextState;
+  assert.equal(state.tier, 'excellent');
+  assert.equal(state.effectiveFps, 60);
+  assert.equal(state.effectiveCodec, 'h264-high');
+  assert.equal(state.bitrateFactor, 1.0);
+
+  // Severe congestion drops straight to constrained -> 15 FPS, VP9, 0.5 floor for Best
+  res = stepNetworkAdaptation(state, {
+    nowMs: 13000,
+    rttMs: 250,
+    congested: true,
+    socketQueueBytes: 600 * 1024,
+    droppedFrames: true,
+    qualityPreset: 'best',
+    targetFps: 'auto',
+    codecMode: 'auto',
+    autoBitrate: true,
+  });
+  state = res.nextState;
+  assert.equal(state.tier, 'constrained');
+  assert.equal(state.effectiveFps, 15);
+  assert.equal(state.effectiveCodec, 'vp9');
+  assert.equal(state.bitrateFactor, 0.5);
+
+  // Explicit manual overrides (fixed 60 FPS, AV1 codec, autoBitrate off) must never be overridden
+  res = stepNetworkAdaptation(state, {
+    nowMs: 17000,
+    rttMs: 260,
+    congested: true,
+    socketQueueBytes: 600 * 1024,
+    droppedFrames: true,
+    qualityPreset: 'best',
+    targetFps: 60,
+    codecMode: 'av1',
+    autoBitrate: false,
+  });
+  assert.equal(res.nextState.effectiveFps, 60);
+  assert.equal(res.nextState.effectiveCodec, 'av1');
+  assert.equal(res.nextState.bitrateFactor, 1.0);
 });
 
 

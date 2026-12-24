@@ -41,6 +41,12 @@ import {
 } from '../domain/crypto';
 import { DecodedFrame, encodeFrame, FrameDecoder, MessageType } from '../domain/protocol';
 import {
+  createInitialNetworkAdaptState,
+  NetworkAdaptState,
+  resolveNumericFps,
+  stepNetworkAdaptation,
+} from '../domain/network-adapt';
+import {
   defaultInteractiveCapabilities,
   evaluateAcl,
   intersectCapabilities,
@@ -98,6 +104,7 @@ interface ActiveSessionInternal {
   terminals: Map<string, PtyHostSession>;
   qualityPreset: QualityPreset;
   targetFps: TargetFps;
+  autoBitrate: boolean;
   codecMode: CodecMode;
   colorDepth: number;
   grayscale: boolean;
@@ -106,6 +113,7 @@ interface ActiveSessionInternal {
   adaptiveBitrateFactor: number;
   lastAdaptiveStepMs: number;
   congestionStreak: number;
+  networkAdapt: NetworkAdaptState;
   lastReportedDroppedFrames: number;
   pingTimer: NodeJS.Timeout | null;
   displayModeAdapted: boolean;
@@ -226,7 +234,7 @@ export class SessionManager extends EventEmitter {
     needed: boolean;
     displayIndices: number[];
     qualityPreset: QualityPreset;
-    targetFps: TargetFps;
+    targetFps: 15 | 24 | 30 | 60;
     codecMode: CodecMode;
     grayscale: boolean;
     audioNeeded: boolean;
@@ -240,7 +248,7 @@ export class SessionManager extends EventEmitter {
         needed: false,
         displayIndices: [],
         qualityPreset: 'balanced',
-        targetFps: this.store.getSettings().targetFps ?? 30,
+        targetFps: resolveNumericFps(this.store.getSettings().targetFps, 30),
         codecMode: this.store.getSettings().codecMode ?? 'auto',
         grayscale: false,
         audioNeeded: false,
@@ -249,8 +257,9 @@ export class SessionManager extends EventEmitter {
     }
     const indices = new Set<number>();
     let bestPreset: QualityPreset = 'fast';
-    let maxFps: TargetFps = 15;
-    let codecMode: CodecMode = hostSessions[0].codecMode;
+    let maxFps: 15 | 24 | 30 | 60 = 15;
+    let codecMode: CodecMode =
+      hostSessions[0].codecMode === 'auto' ? hostSessions[0].networkAdapt.effectiveCodec : hostSessions[0].codecMode;
     let grayscale = true;
     let audioNeeded = false;
     let minBitrateFactor = 1;
@@ -262,8 +271,10 @@ export class SessionManager extends EventEmitter {
       }
       if (s.qualityPreset === 'best') bestPreset = 'best';
       else if (s.qualityPreset === 'balanced' && bestPreset === 'fast') bestPreset = 'balanced';
-      if (s.targetFps > maxFps) maxFps = s.targetFps;
-      if (s.codecMode === 'webp') codecMode = 'webp';
+      const sessionFps = s.targetFps === 'auto' ? s.networkAdapt.effectiveFps : resolveNumericFps(s.targetFps, 30);
+      if (sessionFps > maxFps) maxFps = sessionFps;
+      const sessionCodec = s.codecMode === 'auto' ? s.networkAdapt.effectiveCodec : s.codecMode;
+      if (sessionCodec === 'webp') codecMode = 'webp';
       if (!s.grayscale) grayscale = false;
       if (s.summary.capabilities.hearAudio && s.audioEnabled) audioNeeded = true;
       if (s.adaptiveBitrateFactor < minBitrateFactor) minBitrateFactor = s.adaptiveBitrateFactor;
@@ -315,6 +326,7 @@ export class SessionManager extends EventEmitter {
         congested: wStats.congested,
         rttMs: Math.round(session.rttMs),
         transportMode: session.udpChannel?.isConnected() ? 'udp-p2p' : 'tcp',
+        networkTier: session.networkAdapt.tier,
         activeDisplayIndex: payload.activeDisplayIndex,
         updatedAt: now,
       };
@@ -652,14 +664,15 @@ export class SessionManager extends EventEmitter {
       this.toggleRecording(sessionId, true);
     }
 
-    // Send initial quality & FPS preference
+    // Send initial quality, codec, FPS, and auto-bitrate preference
     this.sendQualityConfig(
       sessionId,
       settings.qualityPreset,
       settings.colorDepth,
       settings.grayscale,
       settings.codecMode ?? 'auto',
-      settings.targetFps ?? 30
+      settings.targetFps ?? 'auto',
+      settings.autoBitrate !== false
     );
     return { ...session.summary };
   }
@@ -1132,7 +1145,8 @@ export class SessionManager extends EventEmitter {
       popoutDisplays: new Set(),
       terminals: new Map(),
       qualityPreset: this.store.getSettings().qualityPreset,
-      targetFps: this.store.getSettings().targetFps ?? 30,
+      targetFps: this.store.getSettings().targetFps ?? 'auto',
+      autoBitrate: this.store.getSettings().autoBitrate !== false,
       codecMode: this.store.getSettings().codecMode ?? 'auto',
       colorDepth: this.store.getSettings().colorDepth,
       grayscale: this.store.getSettings().grayscale,
@@ -1141,6 +1155,10 @@ export class SessionManager extends EventEmitter {
       adaptiveBitrateFactor: 1,
       lastAdaptiveStepMs: Date.now(),
       congestionStreak: 0,
+      networkAdapt: createInitialNetworkAdaptState(
+        this.store.getSettings().targetFps ?? 'auto',
+        this.store.getSettings().codecMode ?? 'auto'
+      ),
       lastReportedDroppedFrames: 0,
       pingTimer: null,
       displayModeAdapted: false,
@@ -1232,59 +1250,62 @@ export class SessionManager extends EventEmitter {
 
   private stepAdaptiveBitrate(session: ActiveSessionInternal, congestedOrDrop: boolean): void {
     const now = Date.now();
-    const prev = session.adaptiveBitrateFactor;
-    let next = prev;
-    let reason = '';
+    const wStats = session.writer.getStats();
+    const prevState = session.networkAdapt;
+    const result = stepNetworkAdaptation(prevState, {
+      nowMs: now,
+      rttMs: session.rttMs,
+      congested: congestedOrDrop || wStats.congested,
+      socketQueueBytes: wStats.queuedBytes,
+      droppedFrames: congestedOrDrop,
+      qualityPreset: session.qualityPreset,
+      targetFps: session.targetFps,
+      codecMode: session.codecMode,
+      autoBitrate: session.autoBitrate,
+    });
 
-    // Respect user's quality preset floor so Best never collapses to low-quality potato mode
-    const floor = session.qualityPreset === 'best' ? 0.6 : session.qualityPreset === 'balanced' ? 0.45 : 0.35;
-    const isCongested = congestedOrDrop || session.rttMs > 180;
+    session.networkAdapt = result.nextState;
+    session.adaptiveBitrateFactor = result.nextState.bitrateFactor;
+    session.lastAdaptiveStepMs = result.nextState.lastChangeMs;
+    session.congestionStreak = result.nextState.degradedStreak;
 
-    if (isCongested) {
-      session.congestionStreak++;
-      const severe = session.rttMs > 260 || session.congestionStreak >= 3;
-      if (severe && now - session.lastAdaptiveStepMs >= 3000) {
-        next = Math.max(floor, Number((prev * 0.84).toFixed(2)));
-        session.lastAdaptiveStepMs = now;
-        session.congestionStreak = 0;
-        reason = congestedOrDrop
-          ? `socket backpressure (RTT ${Math.round(session.rttMs)} ms)`
-          : `high RTT (${Math.round(session.rttMs)} ms)`;
-      }
-    } else if (session.rttMs > 120) {
-      session.congestionStreak = Math.max(0, session.congestionStreak - 1);
-      if (now - session.lastAdaptiveStepMs >= 4000 && prev > 0.8) {
-        next = Math.max(floor, Number((prev * 0.9).toFixed(2)));
-        session.lastAdaptiveStepMs = now;
-        reason = `elevated RTT (${Math.round(session.rttMs)} ms)`;
-      }
-    } else {
-      session.congestionStreak = 0;
-      if (session.rttMs < 75 && !session.writer.getStats().congested && prev < 1) {
-        if (now - session.lastAdaptiveStepMs >= 5000) {
-          next = Math.min(1, Number((prev + 0.08).toFixed(2)));
-          session.lastAdaptiveStepMs = now;
-          reason = `link recovered (RTT ${Math.round(session.rttMs)} ms)`;
-        }
-      }
-    }
+    if (!result.bitrateChanged && !result.demandChanged) return;
 
-    if (next !== prev) {
-      session.adaptiveBitrateFactor = next;
-      const base = this.baseBitrateForPreset(session.qualityPreset);
-      const targetBitrateBps = Math.round(base * next);
-      session.summary.adaptiveBitrateKbps = Math.round(targetBitrateBps / 1000);
+    const base = this.baseBitrateForPreset(session.qualityPreset);
+    const targetBitrateBps = Math.round(base * result.nextState.bitrateFactor);
+    session.summary.adaptiveBitrateKbps = Math.round(targetBitrateBps / 1000);
+
+    if (result.demandChanged) {
+      this.emit('capture-demand-changed', this.getHostCaptureDemand());
+    } else if (result.bitrateChanged) {
       this.emit('capture-bitrate', {
-        factor: next,
+        factor: result.nextState.bitrateFactor,
         targetBitrateBps,
       });
-      this.emitHostDiagEvent(
-        session,
-        next < prev ? 'warn' : 'info',
-        'network',
-        `Adaptive bitrate ${Math.round(prev * 100)}% → ${Math.round(next * 100)}% (${session.summary.adaptiveBitrateKbps} kbps) due to ${reason}`
+    }
+
+    const parts: string[] = [];
+    if (result.bitrateChanged) {
+      parts.push(
+        `bitrate ${Math.round(prevState.bitrateFactor * 100)}%→${Math.round(result.nextState.bitrateFactor * 100)}% (${session.summary.adaptiveBitrateKbps} kbps)`
       );
     }
+    if (prevState.effectiveFps !== result.nextState.effectiveFps) {
+      parts.push(`auto-FPS ${prevState.effectiveFps}→${result.nextState.effectiveFps}`);
+    }
+    if (prevState.effectiveCodec !== result.nextState.effectiveCodec) {
+      parts.push(`auto-codec ${prevState.effectiveCodec}→${result.nextState.effectiveCodec}`);
+    }
+
+    this.emitHostDiagEvent(
+      session,
+      result.nextState.bitrateFactor < prevState.bitrateFactor ||
+        result.nextState.effectiveFps < prevState.effectiveFps
+        ? 'warn'
+        : 'info',
+      'network',
+      `Network adapt [${prevState.tier}→${result.nextState.tier}]: ${parts.join(', ')} (${result.reason})`
+    );
   }
 
   private async initiateUdpHolePunch(session: ActiveSessionInternal): Promise<void> {
@@ -1411,25 +1432,57 @@ export class SessionManager extends EventEmitter {
         if (session.summary.role === 'host') {
           session.qualityPreset = (frame.meta.qualityPreset as QualityPreset) || 'balanced';
           const cm = frame.meta.codecMode;
-          if (cm === 'auto' || cm === 'h264' || cm === 'vp9' || cm === 'webp') {
+          if (
+            cm === 'auto' ||
+            cm === 'hevc' ||
+            cm === 'h264-high' ||
+            cm === 'h264' ||
+            cm === 'av1' ||
+            cm === 'vp9' ||
+            cm === 'webp'
+          ) {
             session.codecMode = cm;
           }
-          const tfps = Number(frame.meta.targetFps);
-          if (tfps === 15 || tfps === 24 || tfps === 30 || tfps === 60) {
-            session.targetFps = tfps;
+          if (frame.meta.targetFps === 'auto') {
+            session.targetFps = 'auto';
+          } else {
+            const tfps = Number(frame.meta.targetFps);
+            if (tfps === 15 || tfps === 24 || tfps === 30 || tfps === 60) {
+              session.targetFps = tfps;
+            }
+          }
+          if (typeof frame.meta.autoBitrate === 'boolean') {
+            session.autoBitrate = frame.meta.autoBitrate;
           }
           session.colorDepth = Number(frame.meta.colorDepth) || 32;
           session.grayscale = Boolean(frame.meta.grayscale);
-          // Reset adaptive factor cleanly when user explicitly selects a new quality preset
-          session.adaptiveBitrateFactor = 1;
+          // Recompute network-adaptive effective targets cleanly while preserving measured tier
+          const now = Date.now();
+          session.networkAdapt = {
+            ...createInitialNetworkAdaptState(session.targetFps, session.codecMode, now),
+            tier: session.networkAdapt.tier,
+          };
+          const synced = stepNetworkAdaptation(session.networkAdapt, {
+            nowMs: now,
+            rttMs: session.rttMs,
+            congested: session.writer.getStats().congested,
+            socketQueueBytes: session.writer.getStats().queuedBytes,
+            droppedFrames: false,
+            qualityPreset: session.qualityPreset,
+            targetFps: session.targetFps,
+            codecMode: session.codecMode,
+            autoBitrate: session.autoBitrate,
+          });
+          session.networkAdapt = synced.nextState;
+          session.adaptiveBitrateFactor = synced.nextState.bitrateFactor;
           session.congestionStreak = 0;
-          session.lastAdaptiveStepMs = Date.now();
+          session.lastAdaptiveStepMs = now;
           this.emit('capture-demand-changed', this.getHostCaptureDemand());
           this.emitHostDiagEvent(
             session,
             'info',
             'encoder',
-            `Stream config updated: quality=${session.qualityPreset}, targetFps=${session.targetFps}, codec=${session.codecMode}`
+            `Stream config updated: quality=${session.qualityPreset}, targetFps=${session.targetFps} (eff ${session.networkAdapt.effectiveFps}), codec=${session.codecMode} (eff ${session.networkAdapt.effectiveCodec}), autoBitrate=${session.autoBitrate}`
           );
         }
         break;
@@ -2331,7 +2384,8 @@ export class SessionManager extends EventEmitter {
     colorDepth: number,
     grayscale: boolean,
     codecMode?: CodecMode,
-    targetFps?: TargetFps
+    targetFps?: TargetFps,
+    autoBitrate?: boolean
   ): void {
     const s = this.sessions.get(sessionId);
     if (!s) return;
@@ -2340,12 +2394,14 @@ export class SessionManager extends EventEmitter {
     s.grayscale = grayscale;
     if (codecMode) s.codecMode = codecMode;
     if (targetFps) s.targetFps = targetFps;
+    if (typeof autoBitrate === 'boolean') s.autoBitrate = autoBitrate;
     s.writer.enqueue(MessageType.QualityConfig, {
       qualityPreset,
       colorDepth,
       grayscale,
       codecMode: s.codecMode,
       targetFps: s.targetFps,
+      autoBitrate: s.autoBitrate,
     });
   }
 
