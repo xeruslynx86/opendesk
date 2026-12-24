@@ -907,9 +907,44 @@ test('Auto Bitrate, Auto FPS, and Auto Codec adapt cleanly to network speed and 
   assert.equal(state.effectiveCodec, 'h264-high');
   assert.equal(state.bitrateFactor, 1.0);
 
-  // Severe congestion drops straight to constrained -> 15 FPS, VP9, 0.5 floor for Best
+  // Isolated frame drop at low RTT steps down 1 tier smoothly (not straight to 15 FPS) and adds backoff
   res = stepNetworkAdaptation(state, {
-    nowMs: 13000,
+    nowMs: 12000,
+    rttMs: 25,
+    congested: false,
+    socketQueueBytes: 120 * 1024,
+    droppedFrames: true,
+    qualityPreset: 'best',
+    targetFps: 'auto',
+    codecMode: 'auto',
+    autoBitrate: true,
+  });
+  state = res.nextState;
+  assert.equal(state.tier, 'good');
+  assert.equal(state.effectiveFps, 30);
+  assert.equal(state.effectiveCodec, 'h264-high');
+  assert.equal(state.congestionBackoffCount, 1);
+
+  // With backoff active, 3 healthy probes after only 7s must NOT re-probe too early (14s backoff cooldown)
+  for (const t of [15000, 17000, 19000]) {
+    res = stepNetworkAdaptation(state, {
+      nowMs: t,
+      rttMs: 20,
+      congested: false,
+      socketQueueBytes: 0,
+      droppedFrames: false,
+      qualityPreset: 'best',
+      targetFps: 'auto',
+      codecMode: 'auto',
+      autoBitrate: true,
+    });
+    state = res.nextState;
+  }
+  assert.equal(state.tier, 'good');
+
+  // Acute high-RTT / deep-queue stall drops straight to constrained -> 15 FPS, HW HEVC, 0.35 emergency floor
+  res = stepNetworkAdaptation(state, {
+    nowMs: 23000,
     rttMs: 250,
     congested: true,
     socketQueueBytes: 600 * 1024,
@@ -922,12 +957,12 @@ test('Auto Bitrate, Auto FPS, and Auto Codec adapt cleanly to network speed and 
   state = res.nextState;
   assert.equal(state.tier, 'constrained');
   assert.equal(state.effectiveFps, 15);
-  assert.equal(state.effectiveCodec, 'vp9');
-  assert.equal(state.bitrateFactor, 0.5);
+  assert.equal(state.effectiveCodec, 'hevc');
+  assert.equal(state.bitrateFactor, 0.35);
 
   // Explicit manual overrides (fixed 60 FPS, AV1 codec, autoBitrate off) must never be overridden
   res = stepNetworkAdaptation(state, {
-    nowMs: 17000,
+    nowMs: 27000,
     rttMs: 260,
     congested: true,
     socketQueueBytes: 600 * 1024,

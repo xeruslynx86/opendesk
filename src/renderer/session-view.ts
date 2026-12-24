@@ -2137,10 +2137,25 @@ function wireToolbarHandlers(
     focusCanvas();
   });
 
-  // Scaling, Image Quality, Target FPS, Codec, Keyboard chips inside popcards
+  // Scaling, Image Quality, Target FPS, Codec, Keyboard chips inside popcards (persisted automatically!)
+  const syncLocalQualitySettings = () => {
+    if (!state.settings) return;
+    state.settings = {
+      ...state.settings,
+      scalingMode: session.scalingMode,
+      qualityPreset: session.qualityPreset,
+      targetFps: session.targetFps,
+      codecMode: session.codecMode,
+      autoBitrate: session.autoBitrate,
+      grayscale: session.grayscale,
+    };
+  };
+
   container.querySelectorAll<HTMLButtonElement>('.scale-chip').forEach((btn) => {
     btn.addEventListener('click', () => {
       session.scalingMode = btn.dataset.scale as SessionUiState['scalingMode'];
+      syncLocalQualitySettings();
+      void window.opendesk.updateSettings({ scalingMode: session.scalingMode });
       applyCanvasScaling(canvas, session);
       rerender();
       focusCanvas();
@@ -2150,6 +2165,7 @@ function wireToolbarHandlers(
   container.querySelectorAll<HTMLButtonElement>('.qual-chip').forEach((btn) => {
     btn.addEventListener('click', () => {
       session.qualityPreset = btn.dataset.qual as SessionUiState['qualityPreset'];
+      syncLocalQualitySettings();
       void window.opendesk.setQuality(
         sid,
         session.qualityPreset,
@@ -2163,7 +2179,7 @@ function wireToolbarHandlers(
         side: 'local',
         level: 'info',
         category: 'encoder',
-        message: `Image quality changed to ${session.qualityPreset} (Target FPS stays ${formatTargetFpsLabel(session)})`,
+        message: `Image quality changed to ${session.qualityPreset} (saved as default; Target FPS stays ${formatTargetFpsLabel(session)})`,
       });
       rerender();
       focusCanvas();
@@ -2175,6 +2191,7 @@ function wireToolbarHandlers(
       const raw = btn.dataset.fps;
       const fps: TargetFps = raw === 'auto' ? 'auto' : ((Number(raw) || 30) as 15 | 24 | 30 | 60);
       session.targetFps = fps;
+      syncLocalQualitySettings();
       void window.opendesk.setQuality(
         sid,
         session.qualityPreset,
@@ -2188,7 +2205,7 @@ function wireToolbarHandlers(
         side: 'local',
         level: 'info',
         category: 'fps',
-        message: `Target FPS changed to ${fps === 'auto' ? 'Auto (network-adaptive)' : `${fps} FPS`} (Image quality stays ${session.qualityPreset})`,
+        message: `Target FPS changed to ${fps === 'auto' ? 'Auto (network-adaptive)' : `${fps} FPS`} (saved as default; Image quality stays ${session.qualityPreset})`,
       });
       rerender();
       focusCanvas();
@@ -2198,6 +2215,7 @@ function wireToolbarHandlers(
   container.querySelectorAll<HTMLButtonElement>('.codec-chip').forEach((btn) => {
     btn.addEventListener('click', () => {
       session.codecMode = btn.dataset.codec as CodecMode;
+      syncLocalQualitySettings();
       void window.opendesk.setQuality(
         sid,
         session.qualityPreset,
@@ -2211,7 +2229,7 @@ function wireToolbarHandlers(
         side: 'local',
         level: 'info',
         category: 'encoder',
-        message: `Requested video codec: ${formatCodecModeShort(session.codecMode)}`,
+        message: `Requested video codec: ${formatCodecModeShort(session.codecMode)} (saved as default)`,
       });
       rerender();
       focusCanvas();
@@ -2220,6 +2238,7 @@ function wireToolbarHandlers(
 
   container.querySelector(`#sw-autobitrate-${sid}`)?.addEventListener('click', () => {
     session.autoBitrate = !session.autoBitrate;
+    syncLocalQualitySettings();
     void window.opendesk.setQuality(
       sid,
       session.qualityPreset,
@@ -2233,7 +2252,7 @@ function wireToolbarHandlers(
       side: 'local',
       level: 'info',
       category: 'network',
-      message: `Auto Bitrate ${session.autoBitrate ? 'enabled (adapts to internet speed)' : 'disabled (fixed 100% preset bitrate)'}`,
+      message: `Auto Bitrate ${session.autoBitrate ? 'enabled (adapts to internet speed)' : 'disabled (fixed 100% preset bitrate)'} (saved as default)`,
     });
     rerender();
     focusCanvas();

@@ -1126,12 +1126,19 @@ export class SessionManager extends EventEmitter {
   ): ActiveSessionInternal {
     summary.transportMode = summary.transportMode ?? 'tcp';
 
+    const lastDropKeyframeByDisplay = new Map<number, number>();
     const writer = new PrioritySocketWriter(socket, {
       onVideoFrameDropped: (displayIndex) => {
         const s = this.sessions.get(summary.sessionId);
         if (s && s.summary.role === 'host') {
           this.stepAdaptiveBitrate(s, true);
-          this.emit('force-keyframe', { displayIndex });
+          const now = Date.now();
+          const lastKf = lastDropKeyframeByDisplay.get(displayIndex) ?? 0;
+          // Throttle recovery keyframes to at most once per 1200ms per display so drops don't trigger a keyframe storm!
+          if (now - lastKf >= 1200) {
+            lastDropKeyframeByDisplay.set(displayIndex, now);
+            this.emit('force-keyframe', { displayIndex });
+          }
         }
       },
     });

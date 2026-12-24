@@ -21,6 +21,8 @@ export interface PriorityWriterOptions {
   maxQueuedVideoFrames?: number;
   /** Maximum queued video bytes before non-keyframes are dropped. */
   maxQueuedVideoBytes?: number;
+  /** Maximum OS/Node socket writableLength bytes before non-keyframes are dropped to prevent TCP bufferbloat. */
+  maxSocketVideoBytes?: number;
   /** Maximum total queued bulk bytes before applying soft backpressure. */
   bulkHighWaterBytes?: number;
   /** Called whenever a video frame is dropped due to congestion so the encoder can schedule a keyframe / step down bitrate. */
@@ -121,6 +123,7 @@ export class PrioritySocketWriter {
   private readonly lanes: [QueuedPacket[], QueuedPacket[], QueuedPacket[], QueuedPacket[]] = [[], [], [], []];
   private readonly maxQueuedVideoFrames: number;
   private readonly maxQueuedVideoBytes: number;
+  private readonly maxSocketVideoBytes: number;
   private readonly bulkHighWaterBytes: number;
   private readonly onVideoFrameDropped?: (displayIndex: number) => void;
 
@@ -143,7 +146,8 @@ export class PrioritySocketWriter {
   ) {
     this.socket = socket;
     this.maxQueuedVideoFrames = options.maxQueuedVideoFrames ?? 3;
-    this.maxQueuedVideoBytes = options.maxQueuedVideoBytes ?? 1_500_000;
+    this.maxQueuedVideoBytes = options.maxQueuedVideoBytes ?? 450 * 1024;
+    this.maxSocketVideoBytes = options.maxSocketVideoBytes ?? 320 * 1024;
     this.bulkHighWaterBytes = options.bulkHighWaterBytes ?? 512 * 1024;
     this.onVideoFrameDropped = options.onVideoFrameDropped;
   }
@@ -176,11 +180,16 @@ export class PrioritySocketWriter {
       if (
         videoLane.length >= this.maxQueuedVideoFrames ||
         this.videoQueuedBytes + encoded.length > this.maxQueuedVideoBytes ||
-        this.socket.writableLength > 2 * 1024 * 1024
+        this.socket.writableLength > this.maxSocketVideoBytes
       ) {
         if (!isKeyframe) {
           this.droppedVideoFrames++;
           this.onVideoFrameDropped?.(displayIndex);
+          return false;
+        }
+        // Extreme TCP socket bloat (> 768 KB already stuck in socket): avoid piling more huge keyframes
+        if (this.socket.writableLength > 768 * 1024) {
+          this.droppedVideoFrames++;
           return false;
         }
         // Keyframe arriving under pressure: drop queued frames for the same display so the fresh keyframe goes out first
@@ -252,11 +261,11 @@ export class PrioritySocketWriter {
       for (const p of lane) total += p.buffer.length;
     }
     return {
-      queuedBytes: total,
+      queuedBytes: total + this.socket.writableLength,
       videoQueuedFrames: this.lanes[FramePriority.Video].length,
       bulkQueuedBytes: this.bulkQueuedBytes,
       droppedVideoFrames: this.droppedVideoFrames,
-      congested: this.waitingDrain || this.socket.writableLength > 512 * 1024 || this.videoQueuedBytes > 512 * 1024,
+      congested: this.waitingDrain || this.socket.writableLength > 256 * 1024 || this.videoQueuedBytes > 256 * 1024,
     };
   }
 

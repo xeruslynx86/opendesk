@@ -949,6 +949,15 @@ function registerIpcHandlers(): void {
         targetFps,
         autoBitrate
       );
+      // Persist chosen stream quality preferences across reconnects and restarts
+      store.updateSettings({
+        qualityPreset,
+        ...(colorDepth === 32 || colorDepth === 16 || colorDepth === 8 ? { colorDepth } : {}),
+        grayscale,
+        ...(codecMode ? { codecMode } : {}),
+        ...(targetFps !== undefined ? { targetFps } : {}),
+        ...(typeof autoBitrate === 'boolean' ? { autoBitrate } : {}),
+      });
       return true;
     }
   );

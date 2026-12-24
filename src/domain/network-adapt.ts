@@ -7,6 +7,7 @@ export interface NetworkAdaptState {
   effectiveCodec: CodecMode;
   degradedStreak: number;
   healthyStreak: number;
+  congestionBackoffCount: number;
   lastChangeMs: number;
 }
 
@@ -70,7 +71,8 @@ export function codecForTier(tier: NetworkSpeedTier): CodecMode {
     case 'moderate':
       return 'hevc';
     case 'constrained':
-      return 'vp9';
+      // Stay on hardware-accelerated HEVC instead of tearing down to CPU VP9 during brief dips
+      return 'hevc';
     default: {
       const _exhaustive: never = tier;
       return _exhaustive;
@@ -79,14 +81,14 @@ export function codecForTier(tier: NetworkSpeedTier): CodecMode {
 }
 
 export function bitrateFactorForTier(tier: NetworkSpeedTier, preset: QualityPreset): number {
-  const floor = preset === 'best' ? 0.5 : preset === 'balanced' ? 0.42 : 0.35;
+  const floor = preset === 'best' ? 0.35 : preset === 'balanced' ? 0.38 : 0.35;
   switch (tier) {
     case 'excellent':
       return 1.0;
     case 'good':
-      return preset === 'best' ? 0.9 : 0.85;
+      return 0.85;
     case 'moderate':
-      return Math.max(floor, 0.64);
+      return Math.max(floor, 0.6);
     case 'constrained':
       return floor;
     default: {
@@ -102,10 +104,10 @@ export function classifyNetworkTier(
   socketQueueBytes: number,
   droppedFrames: boolean
 ): NetworkSpeedTier {
-  if (droppedFrames || congested || rttMs > 165 || socketQueueBytes >= 512 * 1024) {
+  if (droppedFrames || congested || rttMs > 165 || socketQueueBytes >= 384 * 1024) {
     return 'constrained';
   }
-  if (rttMs > 85 || socketQueueBytes >= 192 * 1024) {
+  if (rttMs > 85 || socketQueueBytes >= 160 * 1024) {
     return 'moderate';
   }
   if (rttMs > 0 && rttMs <= 35 && socketQueueBytes < 64 * 1024) {
@@ -128,14 +130,17 @@ export function createInitialNetworkAdaptState(
     effectiveCodec: codecMode === 'auto' ? codecForTier(initialTier) : codecMode,
     degradedStreak: 0,
     healthyStreak: 0,
+    congestionBackoffCount: 0,
     lastChangeMs: nowMs,
   };
 }
 
+const UPGRADE_BACKOFF_COOLDOWNS_MS = [6000, 14000, 24000, 36000, 48000];
+
 /**
  * Hysteresis-guarded network speed adaptation for Auto Bitrate, Auto FPS, and Auto Codec.
- * - Downgrades quickly on drops or severe congestion; otherwise requires 2 consecutive degraded probes.
- * - Upgrades smoothly after 3 consecutive healthy probes + cooldown to avoid oscillation.
+ * - Steps down 1 tier on isolated frame drops / mild congestion; jumps straight to constrained only on acute RTT/queue stalls.
+ * - Uses exponential backoff cooldowns after congestion events to eliminate 6-second sawtooth oscillation into a link ceiling.
  * - Strictly honors explicit user overrides when targetFps !== 'auto', codecMode !== 'auto', or autoBitrate === false.
  */
 export function stepNetworkAdaptation(
@@ -156,19 +161,25 @@ export function stepNetworkAdaptation(
   let nextTier = prev.tier;
   let degradedStreak = prev.degradedStreak;
   let healthyStreak = prev.healthyStreak;
+  let congestionBackoffCount = prev.congestionBackoffCount ?? 0;
   let lastChangeMs = prev.lastChangeMs;
   let reason = '';
 
   if (measuredRank < prevRank) {
     degradedStreak += 1;
     healthyStreak = 0;
-    const severe = input.droppedFrames || input.congested || input.rttMs > 240;
-    const cooldownMs = severe ? 2500 : 4000;
-    if ((severe || degradedStreak >= 2) && elapsed >= cooldownMs) {
-      // Step down smoothly (or straight to constrained on drops/severe congestion)
-      const targetRank = severe ? measuredRank : Math.max(measuredRank, prevRank - 1);
+    const acuteStall = input.rttMs > 240 || input.socketQueueBytes >= 512 * 1024;
+    const dropOrCongested = input.droppedFrames || input.congested;
+    const cooldownMs = acuteStall ? 2000 : dropOrCongested ? 2500 : 4000;
+    if ((acuteStall || dropOrCongested || degradedStreak >= 2) && elapsed >= cooldownMs) {
+      // Jump straight to constrained only on acute high-RTT / deep-queue stalls;
+      // otherwise step down smoothly 1 tier at a time to avoid abrupt 60→15 FPS cliffs.
+      const targetRank = acuteStall ? measuredRank : Math.max(measuredRank, prevRank - 1);
       nextTier = (Object.keys(TIER_RANK) as NetworkSpeedTier[]).find((k) => TIER_RANK[k] === targetRank) ?? measuredTier;
       degradedStreak = 0;
+      if (dropOrCongested || acuteStall) {
+        congestionBackoffCount = Math.min(UPGRADE_BACKOFF_COOLDOWNS_MS.length - 1, congestionBackoffCount + 1);
+      }
       lastChangeMs = input.nowMs;
       reason = input.droppedFrames
         ? `frame drop / socket backpressure (RTT ${Math.round(input.rttMs)} ms)`
@@ -179,17 +190,24 @@ export function stepNetworkAdaptation(
   } else if (measuredRank > prevRank) {
     healthyStreak += 1;
     degradedStreak = 0;
-    if (healthyStreak >= 3 && elapsed >= 6000) {
+    const upgradeCooldownMs =
+      UPGRADE_BACKOFF_COOLDOWNS_MS[Math.min(congestionBackoffCount, UPGRADE_BACKOFF_COOLDOWNS_MS.length - 1)];
+    if (healthyStreak >= 3 && elapsed >= upgradeCooldownMs) {
       // Step up one tier at a time for smooth, glitch-free recovery
       const targetRank = Math.min(measuredRank, prevRank + 1);
       nextTier = (Object.keys(TIER_RANK) as NetworkSpeedTier[]).find((k) => TIER_RANK[k] === targetRank) ?? measuredTier;
       healthyStreak = 0;
+      congestionBackoffCount = Math.max(0, congestionBackoffCount - 1);
       lastChangeMs = input.nowMs;
       reason = `link improved (RTT ${Math.round(input.rttMs)} ms)`;
     }
   } else {
     degradedStreak = 0;
     healthyStreak = 0;
+    if (congestionBackoffCount > 0 && elapsed >= 45000) {
+      congestionBackoffCount -= 1;
+      lastChangeMs = input.nowMs;
+    }
   }
 
   const desiredBitrateFactor = input.autoBitrate
@@ -211,6 +229,7 @@ export function stepNetworkAdaptation(
     effectiveCodec: desiredCodec,
     degradedStreak,
     healthyStreak,
+    congestionBackoffCount,
     lastChangeMs: tierChanged ? input.nowMs : lastChangeMs,
   };
 
