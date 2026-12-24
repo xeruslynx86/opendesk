@@ -12,6 +12,7 @@ import {
   PermissionProfile,
   QualityPreset,
   SpecialKeyAction,
+  TargetFps,
   WhiteboardStroke,
 } from '../domain/types';
 
@@ -101,8 +102,9 @@ const api = {
     qualityPreset: QualityPreset,
     colorDepth: number,
     grayscale: boolean,
-    codecMode?: CodecMode
-  ) => ipcRenderer.invoke('opendesk:set-quality', sessionId, qualityPreset, colorDepth, grayscale, codecMode),
+    codecMode?: CodecMode,
+    targetFps?: TargetFps
+  ) => ipcRenderer.invoke('opendesk:set-quality', sessionId, qualityPreset, colorDepth, grayscale, codecMode, targetFps),
   setAudioEnabled: (sessionId: string, enabled: boolean) =>
     ipcRenderer.invoke('opendesk:set-audio', sessionId, enabled),
   setRemoteInputLock: (sessionId: string, locked: boolean) =>
@@ -190,11 +192,12 @@ const api = {
   openDeployFolder: () => ipcRenderer.invoke('opendesk:open-deploy-folder'),
 
   // Capture Worker Channels
-  getCaptureSources: () => ipcRenderer.invoke('opendesk:capture-sources'),
+  getCaptureSources: (withThumbnails = false) => ipcRenderer.invoke('opendesk:capture-sources', withThumbnails),
   pushCapturedFrame: (header: unknown, bytes: Uint8Array) =>
     ipcRenderer.send('opendesk:captured-frame', header, bytes),
   pushCapturedAudio: (header: unknown, bytes: Uint8Array) =>
     ipcRenderer.send('opendesk:captured-audio', header, bytes),
+  pushCaptureDiag: (payload: unknown) => ipcRenderer.send('opendesk:capture-diag', payload),
 
   // Event Subscriptions
   on: (channel: string, listener: (...args: unknown[]) => void) => {

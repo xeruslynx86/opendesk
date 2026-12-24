@@ -4,7 +4,10 @@ import {
   CapabilityFlags,
   CodecMode,
   FrameHeader,
+  HostDiagStats,
+  SessionDiagEntry,
   SpecialKeyAction,
+  TargetFps,
   WhiteboardStroke,
 } from '../domain/types';
 import { icon } from './icons';
@@ -35,6 +38,250 @@ const liveDecoders = new Map<string, SessionVideoDecoder>();
 const liveAudioDecoders = new Map<string, SessionAudioDecoder>();
 let playbackAudioCtx: AudioContext | null = null;
 let nextAudioTime = 0;
+
+// Active controller session binding for global keyboard capture & fullscreen sync
+let activeControllerCtx: {
+  session: SessionUiState;
+  state: AppState;
+  canvas: HTMLCanvasElement;
+  rerender: () => void;
+} | null = null;
+let globalListenersInstalled = false;
+
+function isLocalEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (target.closest('.term-screen')) return true;
+  return false;
+}
+
+function isEffectiveToolbarPinned(session: SessionUiState): boolean {
+  return session.isFullscreen ? session.toolbarPinnedFullscreen : session.toolbarPinned;
+}
+
+function formatDiagTime(ts: number): string {
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  const ms = String(d.getMilliseconds()).padStart(3, '0');
+  return `${hh}:${mm}:${ss}.${ms}`;
+}
+
+export function classifyStreamHealth(session: SessionUiState): {
+  level: 'ok' | 'warn' | 'err';
+  label: string;
+  detail: string;
+} {
+  const host = session.hostDiag;
+  const rtt = session.rttMs;
+  const congested = session.congested || Boolean(host?.congested);
+  const hostQKb = Math.round(((host?.socketQueueBytes ?? session.socketQueueBytes) || 0) / 1024);
+
+  if (rtt > 200 || (congested && rtt > 100)) {
+    return {
+      level: 'err',
+      label: 'Network / Connection Bottleneck',
+      detail: `High RTT (${rtt} ms) or congested socket (${hostQKb} KB queued, ${host?.droppedVideoFrames ?? session.droppedVideoFrames} dropped). Likely internet/Tailscale link.`,
+    };
+  }
+  if (congested || rtt > 130) {
+    return {
+      level: 'warn',
+      label: 'Network Latency / Backpressure',
+      detail: `RTT ${rtt} ms · Socket queue ${hostQKb} KB · Transport ${session.transportMode.toUpperCase()}.`,
+    };
+  }
+  if (host && (host.encodeQueueSize > 2 || (host.captureFps > 0 && host.captureFps < session.targetFps * 0.65))) {
+    return {
+      level: 'warn',
+      label: 'Host Capture / Encoder Lag',
+      detail: `Host capturing ${host.captureFps}/${session.targetFps} FPS (encode queue ${host.encodeQueueSize}, ${host.encoderDroppedFrames} skipped). Host CPU/GPU is saturated.`,
+    };
+  }
+  if (session.decodeQueueSize > 3 || session.maxFrameGapMs > 380) {
+    return {
+      level: 'warn',
+      label: 'Local Decode / Frame Stall',
+      detail: `Max frame gap ${Math.round(session.maxFrameGapMs)} ms · Decoder queue ${session.decodeQueueSize}.`,
+    };
+  }
+  return {
+    level: 'ok',
+    label: 'Stream Healthy',
+    detail: `Local ${session.fps} FPS · Host ${host ? host.captureFps : '—'} FPS · Target ${session.targetFps} FPS · RTT ${rtt || '—'} ms (${session.transportMode.toUpperCase()})`,
+  };
+}
+
+export function appendSessionDiag(
+  session: SessionUiState,
+  entry: Omit<SessionDiagEntry, 'ts'> & { ts?: number }
+): void {
+  session.diagLogs.push({
+    ts: entry.ts ?? Date.now(),
+    side: entry.side,
+    level: entry.level,
+    category: entry.category,
+    message: entry.message,
+  });
+  if (session.diagLogs.length > 250) {
+    session.diagLogs.splice(0, session.diagLogs.length - 250);
+  }
+  updateDiagDrawerDom(session);
+}
+
+export function applyRemoteDiagTelemetry(
+  session: SessionUiState,
+  hostStats?: HostDiagStats,
+  events?: SessionDiagEntry[]
+): void {
+  if (hostStats) {
+    session.hostDiag = hostStats;
+    session.droppedVideoFrames = hostStats.droppedVideoFrames;
+    session.socketQueueBytes = hostStats.socketQueueBytes;
+    session.congested = hostStats.congested;
+  }
+  if (events && events.length > 0) {
+    for (const ev of events) {
+      session.diagLogs.push(ev);
+    }
+    if (session.diagLogs.length > 250) {
+      session.diagLogs.splice(0, session.diagLogs.length - 250);
+    }
+  }
+  updateDiagDrawerDom(session);
+}
+
+function renderDiagMetricsInnerHtml(session: SessionUiState): string {
+  const health = classifyStreamHealth(session);
+  const host = session.hostDiag;
+  return `
+    <div class="diag-verdict is-${health.level}">
+      <div>
+        <strong>${escapeHtml(health.label)}</strong>
+        <div class="muted" style="font-size:11px;margin-top:2px;">${escapeHtml(health.detail)}</div>
+      </div>
+      <span class="status-pill ${health.level === 'ok' ? 'status-ok' : health.level === 'warn' ? 'status-warn' : 'status-err'}">${health.level === 'ok' ? 'OK' : health.level === 'warn' ? 'WARN' : 'LAG'}</span>
+    </div>
+    <div class="diag-cards">
+      <div class="diag-card">
+        <div class="diag-card__title">This End (Local)</div>
+        <div class="diag-kv"><span class="muted">Render FPS</span><span class="mono">${session.fps} / ${session.targetFps}</span></div>
+        <div class="diag-kv"><span class="muted">Max Frame Gap</span><span class="mono">${Math.round(session.maxFrameGapMs)} ms</span></div>
+        <div class="diag-kv"><span class="muted">Decode Queue</span><span class="mono">${session.decodeQueueSize}</span></div>
+        <div class="diag-kv"><span class="muted">RTT / Link</span><span class="mono">${session.rttMs} ms · ${session.transportMode === 'udp-p2p' ? 'UDP' : 'TCP'}</span></div>
+        <div class="diag-kv"><span class="muted">Quality / Codec</span><span class="mono">${session.qualityPreset} · ${escapeHtml(session.activeCodecLabel || session.codecMode)}</span></div>
+      </div>
+      <div class="diag-card">
+        <div class="diag-card__title">Remote Host</div>
+        <div class="diag-kv"><span class="muted">Capture FPS</span><span class="mono">${host ? `${host.captureFps} / ${host.targetFps}` : 'Waiting…'}</span></div>
+        <div class="diag-kv"><span class="muted">Bitrate (ABR)</span><span class="mono">${host ? `${host.bitrateKbps} kbps (${Math.round(host.adaptiveFactor * 100)}%)` : `${session.adaptiveBitrateKbps ?? '—'} kbps`}</span></div>
+        <div class="diag-kv"><span class="muted">Encode Queue</span><span class="mono">${host ? `${host.encodeQueueSize} (${host.encoderDroppedFrames} skip)` : '—'}</span></div>
+        <div class="diag-kv"><span class="muted">Socket Queue</span><span class="mono">${host ? `${Math.round(host.socketQueueBytes / 1024)} KB${host.congested ? ' (BUSY)' : ''}` : `${Math.round(session.socketQueueBytes / 1024)} KB`}</span></div>
+        <div class="diag-kv"><span class="muted">Net Drops</span><span class="mono">${host ? host.droppedVideoFrames : session.droppedVideoFrames} frames</span></div>
+      </div>
+    </div>
+  `;
+}
+
+function renderDiagLogRowsHtml(session: SessionUiState): string {
+  const filtered = session.diagLogs.filter((e) => {
+    if (session.diagFilter === 'local') return e.side === 'local';
+    if (session.diagFilter === 'remote') return e.side === 'remote';
+    if (session.diagFilter === 'warn') return e.level === 'warn' || e.level === 'error';
+    return true;
+  });
+  if (filtered.length === 0) {
+    return '<div class="muted" style="padding:12px;text-align:center;">No diagnostic events yet. FPS drops, RTT spikes, display switches, and encoder events from both ends appear here live.</div>';
+  }
+  return filtered
+    .slice(-160)
+    .reverse()
+    .map(
+      (e) => `
+      <div class="diag-row lvl-${e.level}">
+        <span class="muted">${formatDiagTime(e.ts)}</span>
+        <span class="diag-badge diag-badge--${e.side}">${e.side === 'local' ? 'LOCAL' : 'HOST'}</span>
+        <span>${escapeHtml(e.message)}</span>
+      </div>
+    `
+    )
+    .join('');
+}
+
+export function updateDiagDrawerDom(session: SessionUiState): void {
+  if (session.drawer !== 'diag') return;
+  const sid = session.summary.sessionId;
+  const metricsEl = document.getElementById(`diag-metrics-${sid}`);
+  if (metricsEl) metricsEl.innerHTML = renderDiagMetricsInnerHtml(session);
+  const logsEl = document.getElementById(`diag-logs-${sid}`);
+  if (logsEl) logsEl.innerHTML = renderDiagLogRowsHtml(session);
+}
+
+function installGlobalSessionListeners(): void {
+  if (globalListenersInstalled) return;
+  globalListenersInstalled = true;
+
+  // Keep fullscreen icon + auto-collapse HUD perfectly in sync with native fullscreen state
+  document.addEventListener('fullscreenchange', () => {
+    const isFs = Boolean(document.fullscreenElement);
+    document.body.classList.toggle('in-session-fullscreen', isFs);
+    if (!activeControllerCtx) return;
+    const { session, rerender } = activeControllerCtx;
+    if (session.isFullscreen === isFs) return;
+    session.isFullscreen = isFs;
+    if (isFs) {
+      // Auto-collapse top bar when entering fullscreen unless user pinned it in fullscreen
+      if (!session.toolbarPinnedFullscreen) {
+        session.toolbarCollapsed = true;
+        session.openPopover = 'none';
+      }
+    } else {
+      session.toolbarCollapsed = false;
+    }
+    rerender();
+  });
+
+  // Global keyboard forwarding while viewing an active remote desktop session:
+  // Clicking toolbar buttons (M1/M2, Quality, Pin, etc.) will NEVER hijack typing into app shortcuts!
+  const handleGlobalKey = (kind: 'down' | 'up') => (ev: KeyboardEvent) => {
+    const ctx = activeControllerCtx;
+    if (!ctx || !ctx.canvas.isConnected) return;
+    if (ctx.session.summary.role !== 'controller' || ctx.session.summary.mode !== 'desktop') return;
+    if (isLocalEditableTarget(ev.target) || isLocalEditableTarget(document.activeElement)) return;
+
+    // Never hijack typing into a modal dialog (consent, password prompt, etc.)
+    if (document.querySelector('.modal-backdrop')) return;
+
+    // If a toolbar button happened to hold focus, blur it and focus the canvas cleanly
+    const activeEl = document.activeElement;
+    if (activeEl instanceof HTMLElement && activeEl !== ctx.canvas) {
+      activeEl.blur();
+      ctx.canvas.focus({ preventScroll: true });
+    }
+
+    ev.preventDefault();
+    ev.stopPropagation();
+
+    window.opendesk.sendKey(ctx.session.summary.sessionId, {
+      kind,
+      mode: ctx.session.keyboardMode,
+      key: ev.key,
+      code: ev.code,
+      ctrl: ev.ctrlKey,
+      alt: ev.altKey,
+      shift: ev.shiftKey,
+      meta: ev.metaKey,
+      sourceOs: ctx.state.platform,
+      swapCmdCtrl: ctx.session.swapCmdCtrl,
+    });
+  };
+
+  window.addEventListener('keydown', handleGlobalKey('down'), true);
+  window.addEventListener('keyup', handleGlobalKey('up'), true);
+}
 
 function base64ToUint8(b64: string): Uint8Array {
   const bin = atob(b64);
@@ -203,6 +450,7 @@ export function updateTelemetryDom(session: SessionUiState, width?: number, heig
   if (pillEl) {
     pillEl.textContent = `${session.fps} FPS${session.rttMs > 0 ? ` · ${session.rttMs} ms` : ''}`;
   }
+  updateDiagDrawerDom(session);
 }
 
 export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHeader, bytes: Uint8Array): void {
@@ -210,12 +458,55 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
   const canvas = liveCanvases.get(sid);
   const now = performance.now();
   session.activeCodecLabel = header.format.toUpperCase();
+
+  // Measure inter-frame arrival gap to diagnose network stalls vs local/host lag
+  if (session.lastFrameRecvMs > 0) {
+    const gapMs = now - session.lastFrameRecvMs;
+    if (gapMs > session.maxFrameGapMs) session.maxFrameGapMs = gapMs;
+    if (gapMs > 380 && now - session.lastFpsDropLogMs >= 3000) {
+      session.lastFpsDropLogMs = now;
+      const host = session.hostDiag;
+      const hint =
+        session.rttMs > 150 || session.congested || host?.congested
+          ? `likely network lag (RTT ${session.rttMs} ms, socket queue ${Math.round(((host?.socketQueueBytes ?? session.socketQueueBytes) || 0) / 1024)} KB)`
+          : host && host.encodeQueueSize > 2
+            ? `likely host encoder lag (queue ${host.encodeQueueSize})`
+            : `no frame received for ${Math.round(gapMs)} ms (Host ${host ? host.captureFps : '?'} FPS, RTT ${session.rttMs} ms)`;
+      appendSessionDiag(session, {
+        side: 'local',
+        level: 'warn',
+        category: 'fps',
+        message: `Frame stall ${Math.round(gapMs)} ms — ${hint}`,
+      });
+    }
+  }
+  session.lastFrameRecvMs = now;
+
   session.frameCountWindow++;
   if (now - session.lastFpsSampleMs >= 1000) {
     session.fps = session.frameCountWindow;
     session.frameCountWindow = 0;
     session.lastFpsSampleMs = now;
+    const dropThreshold = Math.max(8, Math.round(session.targetFps * 0.6));
+    if (session.fps > 0 && session.fps < dropThreshold && now - session.lastFpsDropLogMs >= 5000) {
+      session.lastFpsDropLogMs = now;
+      const host = session.hostDiag;
+      const cause =
+        session.rttMs > 150 || session.congested || host?.congested
+          ? `network congestion (RTT ${session.rttMs} ms, drops ${host?.droppedVideoFrames ?? session.droppedVideoFrames})`
+          : host && host.captureFps < dropThreshold
+            ? `host capture slow (${host.captureFps}/${session.targetFps} FPS, encQueue ${host.encodeQueueSize})`
+            : `local decode/pacing (Host ${host ? host.captureFps : '?'} FPS, RTT ${session.rttMs} ms, decQueue ${session.decodeQueueSize})`;
+      appendSessionDiag(session, {
+        side: 'local',
+        level: 'warn',
+        category: 'fps',
+        message: `FPS dropped to ${session.fps}/${session.targetFps} — ${cause}`,
+      });
+    }
     updateTelemetryDom(session, header.width, header.height);
+    // Decay maxFrameGapMs slowly each second so the live readout reflects recent health
+    session.maxFrameGapMs = Math.round(session.maxFrameGapMs * 0.6);
   }
 
   if (!canvas) return;
@@ -314,6 +605,7 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
     }
 
     entry.lastSeq = header.seq;
+    session.decodeQueueSize = entry.decoder.decodeQueueSize;
 
     if (entry.decoder.state === 'configured' && entry.decoder.decodeQueueSize <= 6) {
       try {
@@ -555,6 +847,38 @@ function renderDrawerContent(session: SessionUiState, state: AppState, rerender:
     `;
   }
 
+  if (session.drawer === 'diag') {
+    return `
+      <div class="side-drawer wide" style="width:460px;">
+        <div class="drawer-header">
+          <span>${icon('activity', 14)} Live Dual-End Diagnostics</span>
+          <div style="display:flex;gap:4px;align-items:center;">
+            <button tabindex="-1" id="diag-copy-${sid}" class="btn-sm" title="Copy diagnostic report to clipboard">${icon('copy', 12)} Copy</button>
+            <button tabindex="-1" id="diag-clear-${sid}" class="btn-sm" title="Clear log">Clear</button>
+            <button tabindex="-1" class="iconbtn drawer-close" title="Close">${icon('close', 14)}</button>
+          </div>
+        </div>
+        <div class="drawer-body" style="gap:10px;">
+          <div id="diag-metrics-${sid}" style="display:flex;flex-direction:column;gap:8px;">
+            ${renderDiagMetricsInnerHtml(session)}
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+            <span class="eyebrow">Event Log (Both Ends)</span>
+            <div style="display:flex;gap:4px;">
+              <button tabindex="-1" class="chip diag-filter-chip ${session.diagFilter === 'all' ? 'is-on' : ''}" data-filter="all">All</button>
+              <button tabindex="-1" class="chip diag-filter-chip ${session.diagFilter === 'local' ? 'is-on' : ''}" data-filter="local">Local</button>
+              <button tabindex="-1" class="chip diag-filter-chip ${session.diagFilter === 'remote' ? 'is-on' : ''}" data-filter="remote">Host</button>
+              <button tabindex="-1" class="chip diag-filter-chip ${session.diagFilter === 'warn' ? 'is-on' : ''}" data-filter="warn">Warnings</button>
+            </div>
+          </div>
+          <div id="diag-logs-${sid}" class="diag-log-list">
+            ${renderDiagLogRowsHtml(session)}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   if (session.drawer === 'terminal') {
     const termHtml = session.terminalText
       ? renderAnsiToHtml(session.terminalText)
@@ -791,6 +1115,7 @@ export function renderSessionView(
           <strong>${escapeHtml(s.peerAlias)} (${escapeHtml(s.peerId)})</strong>
           <span class="muted mono" style="font-size:12px;">${escapeHtml(s.peerAddress)}</span>
           <div style="flex:1;"></div>
+          <button id="sess-diag-${sid}" class="btn-sm ${session.drawer === 'diag' ? 'btn-active' : ''}">${icon('activity', 13)} Logs</button>
           <button id="sess-switch-${sid}" class="btn-sm">${icon('swap', 13)} Switch Sides</button>
           <button id="sess-chat-${sid}" class="btn-sm ${session.drawer === 'chat' ? 'btn-active' : ''}">${icon('chat', 13)} Chat</button>
           <button id="sess-rec-${sid}" class="btn-sm ${s.recording ? 'btn-danger' : ''}">${s.recording ? icon('stop', 12) + ' Stop Rec' : icon('record', 12) + ' Record'}</button>
@@ -844,6 +1169,10 @@ export function renderSessionView(
         showToast('Sent Switch Sides request — waiting for peer consent…', 'info');
       }
     });
+    container.querySelector(`#sess-diag-${sid}`)?.addEventListener('click', () => {
+      session.drawer = session.drawer === 'diag' ? 'none' : 'diag';
+      rerender();
+    });
     container.querySelector(`#sess-chat-${sid}`)?.addEventListener('click', () => {
       session.drawer = session.drawer === 'chat' ? 'none' : 'chat';
       rerender();
@@ -864,6 +1193,7 @@ export function renderSessionView(
 
   const scaleShort = session.scalingMode === 'shrink' ? 'Fit' : session.scalingMode === 'original' ? '1:1' : 'Stretch';
   const codecShort = session.codecMode === 'auto' ? 'Auto' : session.codecMode.toUpperCase();
+  const isPinnedNow = isEffectiveToolbarPinned(session);
 
   container.innerHTML = `
     <div class="session-view" id="session-root-${sid}">
@@ -871,6 +1201,7 @@ export function renderSessionView(
         <!-- Collapsed Top-Center Handle Pill -->
         <button
           id="hud-expand-pill-${sid}"
+          tabindex="-1"
           class="sess-hud-pill ${session.toolbarCollapsed ? '' : 'hidden'}"
           title="Expand Session Controls"
         >
@@ -888,7 +1219,7 @@ export function renderSessionView(
                   ${displays
                     .map(
                       (d) =>
-                        `<button class="chip mon-btn ${s.activeDisplayIndex === d.index ? 'is-on' : ''}" data-idx="${d.index}" title="${escapeHtml(d.name)} (${d.width}×${d.height})">M${d.index + 1}</button>`
+                        `<button tabindex="-1" class="chip mon-btn ${s.activeDisplayIndex === d.index ? 'is-on' : ''}" data-idx="${d.index}" title="${escapeHtml(d.name)} (${d.width}×${d.height})">M${d.index + 1}</button>`
                     )
                     .join('')}
                 </div>
@@ -898,9 +1229,9 @@ export function renderSessionView(
 
           <!-- Display & Stream Popover -->
           <div class="pop-anchor">
-            <button id="pop-btn-display-${sid}" class="btn-sm ${session.openPopover === 'display' ? 'btn-active' : ''}" title="Display, Scaling & Video Codec">
+            <button tabindex="-1" id="pop-btn-display-${sid}" class="btn-sm ${session.openPopover === 'display' ? 'btn-active' : ''}" title="Display, Image Quality, Target FPS & Codec">
               ${icon('sliders', 13)}
-              <span>${scaleShort} · ${codecShort}</span>
+              <span>${scaleShort} · ${session.targetFps} FPS · ${codecShort}</span>
               ${icon('chevron-down', 12)}
             </button>
             ${
@@ -914,10 +1245,10 @@ export function renderSessionView(
                               ${displays
                                 .map(
                                   (d) =>
-                                    `<button class="chip mon-btn ${s.activeDisplayIndex === d.index ? 'is-on' : ''}" data-idx="${d.index}">Display ${d.index + 1} (${d.width}×${d.height})</button>`
+                                    `<button tabindex="-1" class="chip mon-btn ${s.activeDisplayIndex === d.index ? 'is-on' : ''}" data-idx="${d.index}">Display ${d.index + 1} (${d.width}×${d.height})</button>`
                                 )
                                 .join('')}
-                              <button id="btn-popout-${sid}" class="chip">${icon('external', 12)} Popout</button>
+                              <button tabindex="-1" id="btn-popout-${sid}" class="chip">${icon('external', 12)} Popout</button>
                             </div>
                           </div>`
                         : ''
@@ -925,26 +1256,35 @@ export function renderSessionView(
                     <div class="popcard__sec">
                       <span class="popcard__lbl">Viewport Scaling</span>
                       <div class="popcard__chips">
-                        <button class="chip scale-chip ${session.scalingMode === 'shrink' ? 'is-on' : ''}" data-scale="shrink">Fit Window</button>
-                        <button class="chip scale-chip ${session.scalingMode === 'original' ? 'is-on' : ''}" data-scale="original">Original 1:1</button>
-                        <button class="chip scale-chip ${session.scalingMode === 'stretch' ? 'is-on' : ''}" data-scale="stretch">Stretch</button>
+                        <button tabindex="-1" class="chip scale-chip ${session.scalingMode === 'shrink' ? 'is-on' : ''}" data-scale="shrink">Fit Window</button>
+                        <button tabindex="-1" class="chip scale-chip ${session.scalingMode === 'original' ? 'is-on' : ''}" data-scale="original">Original 1:1</button>
+                        <button tabindex="-1" class="chip scale-chip ${session.scalingMode === 'stretch' ? 'is-on' : ''}" data-scale="stretch">Stretch</button>
                       </div>
                     </div>
                     <div class="popcard__sec">
-                      <span class="popcard__lbl">Quality Preset</span>
+                      <span class="popcard__lbl">Image Quality</span>
                       <div class="popcard__chips">
-                        <button class="chip qual-chip ${session.qualityPreset === 'best' ? 'is-on' : ''}" data-qual="best">Best</button>
-                        <button class="chip qual-chip ${session.qualityPreset === 'balanced' ? 'is-on' : ''}" data-qual="balanced">Balanced</button>
-                        <button class="chip qual-chip ${session.qualityPreset === 'fast' ? 'is-on' : ''}" data-qual="fast">Fast</button>
+                        <button tabindex="-1" class="chip qual-chip ${session.qualityPreset === 'best' ? 'is-on' : ''}" data-qual="best">Best</button>
+                        <button tabindex="-1" class="chip qual-chip ${session.qualityPreset === 'balanced' ? 'is-on' : ''}" data-qual="balanced">Balanced</button>
+                        <button tabindex="-1" class="chip qual-chip ${session.qualityPreset === 'fast' ? 'is-on' : ''}" data-qual="fast">Fast</button>
+                      </div>
+                    </div>
+                    <div class="popcard__sec">
+                      <span class="popcard__lbl">Target Frame Rate (FPS)</span>
+                      <div class="popcard__chips">
+                        <button tabindex="-1" class="chip fps-chip ${session.targetFps === 15 ? 'is-on' : ''}" data-fps="15">15 FPS</button>
+                        <button tabindex="-1" class="chip fps-chip ${session.targetFps === 24 ? 'is-on' : ''}" data-fps="24">24 FPS</button>
+                        <button tabindex="-1" class="chip fps-chip ${session.targetFps === 30 ? 'is-on' : ''}" data-fps="30">30 FPS</button>
+                        <button tabindex="-1" class="chip fps-chip ${session.targetFps === 60 ? 'is-on' : ''}" data-fps="60">60 FPS</button>
                       </div>
                     </div>
                     <div class="popcard__sec">
                       <span class="popcard__lbl">Video Codec</span>
                       <div class="popcard__chips">
-                        <button class="chip codec-chip ${session.codecMode === 'auto' ? 'is-on' : ''}" data-codec="auto">Auto GPU</button>
-                        <button class="chip codec-chip ${session.codecMode === 'h264' ? 'is-on' : ''}" data-codec="h264">H.264</button>
-                        <button class="chip codec-chip ${session.codecMode === 'vp9' ? 'is-on' : ''}" data-codec="vp9">VP9</button>
-                        <button class="chip codec-chip ${session.codecMode === 'webp' ? 'is-on' : ''}" data-codec="webp">WebP Text</button>
+                        <button tabindex="-1" class="chip codec-chip ${session.codecMode === 'auto' ? 'is-on' : ''}" data-codec="auto">Auto GPU</button>
+                        <button tabindex="-1" class="chip codec-chip ${session.codecMode === 'h264' ? 'is-on' : ''}" data-codec="h264">H.264</button>
+                        <button tabindex="-1" class="chip codec-chip ${session.codecMode === 'vp9' ? 'is-on' : ''}" data-codec="vp9">VP9</button>
+                        <button tabindex="-1" class="chip codec-chip ${session.codecMode === 'webp' ? 'is-on' : ''}" data-codec="webp">WebP Text</button>
                       </div>
                     </div>
                     <div class="popcard__sec">
@@ -1002,32 +1342,33 @@ export function renderSessionView(
 
           <!-- Compact Icon Tools -->
           <div class="sess-hud__group">
-            <button id="btn-fs-${sid}" class="iconbtn" title="Toggle Fullscreen">${icon('maximize', 14)}</button>
-            <button id="btn-audio-${sid}" class="iconbtn ${!session.audioMuted ? 'is-on' : ''}" title="${session.audioMuted ? 'Unmute Remote Audio' : 'Mute Remote Audio'}">${icon(session.audioMuted ? 'volume-mute' : 'volume', 14)}</button>
-            <button id="btn-wb-${sid}" class="iconbtn ${session.whiteboardEnabled ? 'is-on' : ''}" ${!s.capabilities.useWhiteboard ? 'disabled' : ''} title="Whiteboard Annotation">${icon('pencil', 14)}</button>
-            <button id="btn-shot-${sid}" class="iconbtn" title="Save PNG Screenshot">${icon('camera', 14)}</button>
-            <button id="btn-rec-${sid}" class="iconbtn ${s.recording ? 'is-danger' : ''}" ${!s.capabilities.recordSession ? 'disabled' : ''} title="${s.recording ? 'Stop Recording' : 'Record Session'}">${icon(s.recording ? 'stop' : 'record', 13)}</button>
-            <button id="btn-switch-${sid}" class="iconbtn" title="Switch Sides (Role Reversal)">${icon('swap', 14)}</button>
+            <button tabindex="-1" id="btn-fs-${sid}" class="iconbtn ${session.isFullscreen ? 'is-on' : ''}" title="${session.isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}">${icon(session.isFullscreen ? 'minimize' : 'maximize', 14)}</button>
+            <button tabindex="-1" id="btn-audio-${sid}" class="iconbtn ${!session.audioMuted ? 'is-on' : ''}" title="${session.audioMuted ? 'Unmute Remote Audio' : 'Mute Remote Audio'}">${icon(session.audioMuted ? 'volume-mute' : 'volume', 14)}</button>
+            <button tabindex="-1" id="btn-wb-${sid}" class="iconbtn ${session.whiteboardEnabled ? 'is-on' : ''}" ${!s.capabilities.useWhiteboard ? 'disabled' : ''} title="Whiteboard Annotation">${icon('pencil', 14)}</button>
+            <button tabindex="-1" id="btn-shot-${sid}" class="iconbtn" title="Save PNG Screenshot">${icon('camera', 14)}</button>
+            <button tabindex="-1" id="btn-rec-${sid}" class="iconbtn ${s.recording ? 'is-danger' : ''}" ${!s.capabilities.recordSession ? 'disabled' : ''} title="${s.recording ? 'Stop Recording' : 'Record Session'}">${icon(s.recording ? 'stop' : 'record', 13)}</button>
+            <button tabindex="-1" id="btn-switch-${sid}" class="iconbtn" title="Switch Sides (Role Reversal)">${icon('swap', 14)}</button>
           </div>
 
           <span class="toolbar-sep"></span>
 
           <!-- Workspace Drawers -->
           <div class="sess-hud__group">
-            <button id="btn-files-${sid}" class="chip ${session.drawer === 'files' ? 'is-on' : ''}" ${!s.capabilities.useFileManager ? 'disabled' : ''}>${icon('folder', 13)} Files</button>
-            <button id="btn-term-${sid}" class="chip ${session.drawer === 'terminal' ? 'is-on' : ''}">${icon('terminal', 13)} Shell</button>
-            <button id="btn-tunnels-${sid}" class="chip ${session.drawer === 'tunnels' ? 'is-on' : ''}" ${!s.capabilities.createTcpTunnels ? 'disabled' : ''}>${icon('tunnels', 13)} Tunnels</button>
-            <button id="btn-chat-${sid}" class="chip ${session.drawer === 'chat' ? 'is-on' : ''}">${icon('chat', 13)} Chat</button>
-            <button id="btn-sysinfo-${sid}" class="chip ${session.drawer === 'sysinfo' ? 'is-on' : ''}" ${!s.capabilities.querySysInfo ? 'disabled' : ''}>${icon('sysinfo', 13)} Info</button>
+            <button tabindex="-1" id="btn-files-${sid}" class="chip ${session.drawer === 'files' ? 'is-on' : ''}" ${!s.capabilities.useFileManager ? 'disabled' : ''}>${icon('folder', 13)} Files</button>
+            <button tabindex="-1" id="btn-term-${sid}" class="chip ${session.drawer === 'terminal' ? 'is-on' : ''}">${icon('terminal', 13)} Shell</button>
+            <button tabindex="-1" id="btn-tunnels-${sid}" class="chip ${session.drawer === 'tunnels' ? 'is-on' : ''}" ${!s.capabilities.createTcpTunnels ? 'disabled' : ''}>${icon('tunnels', 13)} Tunnels</button>
+            <button tabindex="-1" id="btn-chat-${sid}" class="chip ${session.drawer === 'chat' ? 'is-on' : ''}">${icon('chat', 13)} Chat</button>
+            <button tabindex="-1" id="btn-sysinfo-${sid}" class="chip ${session.drawer === 'sysinfo' ? 'is-on' : ''}" ${!s.capabilities.querySysInfo ? 'disabled' : ''}>${icon('sysinfo', 13)} Info</button>
+            <button tabindex="-1" id="btn-diag-${sid}" class="chip ${session.drawer === 'diag' ? 'is-on' : ''}" title="Open Live Dual-End Performance & Network Diagnostics Log">${icon('activity', 13)} Logs</button>
           </div>
 
           <div style="flex:1;"></div>
 
-          <!-- Telemetry + Pin/Collapse + Disconnect -->
-          <span id="fps-${sid}" class="mono muted" style="font-size:11.5px;">${escapeHtml(formatTelemetryLabel(session))}</span>
-          <button id="hud-pin-${sid}" class="iconbtn ${session.toolbarPinned ? 'is-on' : ''}" title="${session.toolbarPinned ? 'Pinned (click to auto-hide when controlling screen)' : 'Auto-hide active (click to pin bar open)'}">${icon('pin', 13)}</button>
-          <button id="hud-collapse-${sid}" class="iconbtn" title="Collapse Top Controls">${icon('chevron-up', 15)}</button>
-          <button id="sess-disconnect-${sid}" class="btn-sm btn-danger">Disconnect</button>
+          <!-- Telemetry + Pin/Auto-Hide + Collapse + Disconnect -->
+          <button tabindex="-1" id="fps-${sid}" class="fps-diag-btn ${session.drawer === 'diag' ? 'is-on' : ''}" title="Click to inspect live dual-end FPS & network diagnostics">${escapeHtml(formatTelemetryLabel(session))}</button>
+          <button tabindex="-1" id="hud-pin-${sid}" class="chip hud-pin-btn ${isPinnedNow ? 'is-on' : ''}" title="${isPinnedNow ? 'Top bar pinned open (click to switch to Auto-Hide)' : 'Top bar Auto-Hide enabled (click to pin bar open)'}">${icon('pin', 12)} <span>${isPinnedNow ? 'Pinned' : 'Auto-Hide'}</span></button>
+          <button tabindex="-1" id="hud-collapse-${sid}" class="iconbtn" title="Collapse Top Controls">${icon('chevron-up', 15)}</button>
+          <button tabindex="-1" id="sess-disconnect-${sid}" class="btn-sm btn-danger">Disconnect</button>
         </div>
       </div>
 
@@ -1066,6 +1407,15 @@ export function renderSessionView(
   }
   liveCanvases.set(sid, newCanvas);
   applyCanvasScaling(newCanvas, session);
+
+  // Sync fullscreen state & bind global keyboard forwarding so toolbar clicks never hijack typing
+  session.isFullscreen = Boolean(document.fullscreenElement);
+  document.body.classList.toggle('in-session-fullscreen', session.isFullscreen);
+  installGlobalSessionListeners();
+  activeControllerCtx = { session, state, canvas: newCanvas, rerender };
+  if (!isLocalEditableTarget(document.activeElement) && !document.querySelector('.modal-backdrop')) {
+    newCanvas.focus({ preventScroll: true });
+  }
 
   // Keep canvas fitted accurately whenever the viewport resizes (window resize, drawer open/close)
   liveViewportObservers.get(sid)?.disconnect();
@@ -1119,13 +1469,19 @@ function wireRemoteInputHandlers(
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
   canvas.addEventListener('mouseenter', () => {
-    if (!session.toolbarPinned && !session.toolbarCollapsed && session.openPopover === 'none') {
+    if (!isEffectiveToolbarPinned(session) && !session.toolbarCollapsed && session.openPopover === 'none') {
       session.toolbarCollapsed = true;
       rerender();
     }
   });
 
   canvas.addEventListener('mousemove', (ev) => {
+    // In fullscreen auto-hide mode, pushing pointer to very top edge (y <= 4px) reveals the top bar
+    if (session.isFullscreen && !isEffectiveToolbarPinned(session) && session.toolbarCollapsed && ev.clientY <= 4) {
+      session.toolbarCollapsed = false;
+      rerender();
+      return;
+    }
     const now = performance.now();
     if (now - lastMoveSent < 16) return;
     lastMoveSent = now;
@@ -1189,23 +1545,8 @@ function wireRemoteInputHandlers(
     { passive: false }
   );
 
-  const handleKey = (kind: 'down' | 'up') => (ev: KeyboardEvent) => {
-    ev.preventDefault();
-    window.opendesk.sendKey(sid, {
-      kind,
-      mode: session.keyboardMode,
-      key: ev.key,
-      code: ev.code,
-      ctrl: ev.ctrlKey,
-      alt: ev.altKey,
-      shift: ev.shiftKey,
-      meta: ev.metaKey,
-      sourceOs: state.platform,
-      swapCmdCtrl: session.swapCmdCtrl,
-    });
-  };
-  canvas.addEventListener('keydown', handleKey('down'));
-  canvas.addEventListener('keyup', handleKey('up'));
+  // Keyboard events are captured globally by installGlobalSessionListeners() so
+  // clicking outside the canvas (e.g. M1/M2 buttons) never hijacks typing into app shortcuts.
 
   canvas.addEventListener('dragover', (e) => e.preventDefault());
   canvas.addEventListener('drop', (e) => {
@@ -1277,14 +1618,21 @@ function wireToolbarHandlers(
 ): void {
   const sid = session.summary.sessionId;
 
-  // Collapse / Expand / Pin HUD
+  const focusCanvas = () => {
+    if (document.activeElement instanceof HTMLElement && document.activeElement !== canvas) {
+      document.activeElement.blur();
+    }
+    canvas.focus({ preventScroll: true });
+  };
+
+  // Collapse / Expand / Pin-or-Auto-Hide HUD
   const expandPill = container.querySelector<HTMLElement>(`#hud-expand-pill-${sid}`);
   expandPill?.addEventListener('click', () => {
     session.toolbarCollapsed = false;
     rerender();
   });
   expandPill?.addEventListener('mouseenter', () => {
-    if (!session.toolbarPinned && session.toolbarCollapsed) {
+    if (!isEffectiveToolbarPinned(session) && session.toolbarCollapsed) {
       session.toolbarCollapsed = false;
       rerender();
     }
@@ -1294,15 +1642,29 @@ function wireToolbarHandlers(
     session.openPopover = 'none';
     session.toolbarCollapsed = true;
     rerender();
+    focusCanvas();
   });
 
   container.querySelector(`#hud-pin-${sid}`)?.addEventListener('click', () => {
-    session.toolbarPinned = !session.toolbarPinned;
-    showToast(
-      session.toolbarPinned ? 'Top controls pinned open' : 'Top controls set to auto-collapse on cursor move',
-      'info'
-    );
+    if (session.isFullscreen) {
+      session.toolbarPinnedFullscreen = !session.toolbarPinnedFullscreen;
+      showToast(
+        session.toolbarPinnedFullscreen
+          ? 'Fullscreen top bar pinned open'
+          : 'Fullscreen top bar set to Auto-Hide',
+        'info'
+      );
+    } else {
+      session.toolbarPinned = !session.toolbarPinned;
+      showToast(
+        session.toolbarPinned
+          ? 'Top controls pinned open'
+          : 'Top controls set to Auto-Hide on cursor move',
+        'info'
+      );
+    }
     rerender();
+    focusCanvas();
   });
 
   // Popover toggles
@@ -1317,12 +1679,22 @@ function wireToolbarHandlers(
     rerender();
   });
 
-  // Monitor & Popout
+  // Monitor & Popout — immediately return keyboard focus to the remote canvas!
   container.querySelectorAll<HTMLButtonElement>('.mon-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const idx = Number(btn.dataset.idx);
+      const prevIdx = session.summary.activeDisplayIndex;
       session.openPopover = 'none';
+      if (idx !== prevIdx) {
+        appendSessionDiag(session, {
+          side: 'local',
+          level: 'info',
+          category: 'display',
+          message: `Switching active display: M${prevIdx + 1} → M${idx + 1}`,
+        });
+      }
       void window.opendesk.selectDisplay(sid, idx);
+      focusCanvas();
     });
   });
 
@@ -1330,30 +1702,77 @@ function wireToolbarHandlers(
     session.openPopover = 'none';
     void window.opendesk.openMonitorPopout(sid, session.summary.activeDisplayIndex);
     rerender();
+    focusCanvas();
   });
 
-  // Scaling, Quality, Codec, Keyboard chips inside popcards
+  // Scaling, Image Quality, Target FPS, Codec, Keyboard chips inside popcards
   container.querySelectorAll<HTMLButtonElement>('.scale-chip').forEach((btn) => {
     btn.addEventListener('click', () => {
       session.scalingMode = btn.dataset.scale as SessionUiState['scalingMode'];
       applyCanvasScaling(canvas, session);
       rerender();
+      focusCanvas();
     });
   });
 
   container.querySelectorAll<HTMLButtonElement>('.qual-chip').forEach((btn) => {
     btn.addEventListener('click', () => {
       session.qualityPreset = btn.dataset.qual as SessionUiState['qualityPreset'];
-      void window.opendesk.setQuality(sid, session.qualityPreset, 32, session.grayscale, session.codecMode);
+      void window.opendesk.setQuality(
+        sid,
+        session.qualityPreset,
+        32,
+        session.grayscale,
+        session.codecMode,
+        session.targetFps
+      );
+      appendSessionDiag(session, {
+        side: 'local',
+        level: 'info',
+        category: 'encoder',
+        message: `Image quality changed to ${session.qualityPreset} (Target FPS stays ${session.targetFps})`,
+      });
       rerender();
+      focusCanvas();
+    });
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('.fps-chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const fps = (Number(btn.dataset.fps) || 30) as TargetFps;
+      session.targetFps = fps;
+      void window.opendesk.setQuality(
+        sid,
+        session.qualityPreset,
+        32,
+        session.grayscale,
+        session.codecMode,
+        session.targetFps
+      );
+      appendSessionDiag(session, {
+        side: 'local',
+        level: 'info',
+        category: 'fps',
+        message: `Target FPS changed to ${fps} FPS (Image quality stays ${session.qualityPreset})`,
+      });
+      rerender();
+      focusCanvas();
     });
   });
 
   container.querySelectorAll<HTMLButtonElement>('.codec-chip').forEach((btn) => {
     btn.addEventListener('click', () => {
       session.codecMode = btn.dataset.codec as CodecMode;
-      void window.opendesk.setQuality(sid, session.qualityPreset, 32, session.grayscale, session.codecMode);
+      void window.opendesk.setQuality(
+        sid,
+        session.qualityPreset,
+        32,
+        session.grayscale,
+        session.codecMode,
+        session.targetFps
+      );
       rerender();
+      focusCanvas();
     });
   });
 
@@ -1426,9 +1845,15 @@ function wireToolbarHandlers(
   });
 
   container.querySelector(`#btn-fs-${sid}`)?.addEventListener('click', () => {
-    const root = container.querySelector<HTMLElement>(`#session-root-${sid}`);
-    if (!document.fullscreenElement) void root?.requestFullscreen();
-    else void document.exitFullscreen();
+    if (!document.fullscreenElement) {
+      void document.documentElement.requestFullscreen().catch(() => {
+        const root = container.querySelector<HTMLElement>(`#session-root-${sid}`);
+        void root?.requestFullscreen();
+      });
+    } else {
+      void document.exitFullscreen();
+    }
+    focusCanvas();
   });
 
   container.querySelector(`#btn-audio-${sid}`)?.addEventListener('click', () => {
@@ -1525,6 +1950,8 @@ function wireToolbarHandlers(
   container.querySelector(`#btn-term-${sid}`)?.addEventListener('click', () => toggleDrawer('terminal'));
   container.querySelector(`#btn-sysinfo-${sid}`)?.addEventListener('click', () => toggleDrawer('sysinfo'));
   container.querySelector(`#btn-chat-${sid}`)?.addEventListener('click', () => toggleDrawer('chat'));
+  container.querySelector(`#btn-diag-${sid}`)?.addEventListener('click', () => toggleDrawer('diag'));
+  container.querySelector(`#fps-${sid}`)?.addEventListener('click', () => toggleDrawer('diag'));
 
   container.querySelector(`#sess-disconnect-${sid}`)?.addEventListener('click', () => {
     void window.opendesk.disconnect(sid);
@@ -1551,6 +1978,43 @@ function wireDrawerEvents(container: HTMLElement, session: SessionUiState, reren
 
   container.querySelector(`#sysinfo-refresh-${sid}`)?.addEventListener('click', () => {
     void window.opendesk.requestSysInfo(sid);
+  });
+
+  // Live Diagnostics drawer controls
+  container.querySelectorAll<HTMLButtonElement>('.diag-filter-chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      session.diagFilter = (btn.dataset.filter || 'all') as SessionUiState['diagFilter'];
+      rerender();
+    });
+  });
+
+  container.querySelector(`#diag-clear-${sid}`)?.addEventListener('click', () => {
+    session.diagLogs = [];
+    updateDiagDrawerDom(session);
+  });
+
+  container.querySelector(`#diag-copy-${sid}`)?.addEventListener('click', async () => {
+    const health = classifyStreamHealth(session);
+    const host = session.hostDiag;
+    const header = [
+      `OpenDesk Dual-End Diagnostics Report (${new Date().toISOString()})`,
+      `Peer: ${session.summary.peerAlias} (${session.summary.peerId}) · Role: ${session.summary.role}`,
+      `Status: ${health.label} — ${health.detail}`,
+      `Local: ${session.fps}/${session.targetFps} FPS, RTT ${session.rttMs} ms, Link ${session.transportMode}, Quality ${session.qualityPreset}, Codec ${session.activeCodecLabel || session.codecMode}, MaxGap ${Math.round(session.maxFrameGapMs)} ms, DecQueue ${session.decodeQueueSize}`,
+      host
+        ? `Host: ${host.captureFps}/${host.targetFps} FPS, ${host.width}x${host.height} ${host.codec}, Bitrate ${host.bitrateKbps} kbps (${Math.round(host.adaptiveFactor * 100)}%), EncQueue ${host.encodeQueueSize} (${host.encoderDroppedFrames} skip), SocketQueue ${Math.round(host.socketQueueBytes / 1024)} KB, NetDrops ${host.droppedVideoFrames}`
+        : 'Host: telemetry not received yet',
+      '--- Events ---',
+      ...session.diagLogs.map(
+        (e) => `[${formatDiagTime(e.ts)}] [${e.side.toUpperCase()}] [${e.level.toUpperCase()}] ${e.message}`
+      ),
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(header);
+      showToast('Copied dual-end diagnostics report to clipboard', 'success');
+    } catch {
+      showToast('Failed to copy diagnostics report', 'error');
+    }
   });
 
   const measureTermSize = (): { cols: number; rows: number } => {
@@ -1824,4 +2288,11 @@ export function disposeSessionCanvases(sessionId: string): void {
   liveViewportObservers.delete(sessionId);
   liveCanvases.delete(sessionId);
   liveWbCanvases.delete(sessionId);
+  if (activeControllerCtx?.session.summary.sessionId === sessionId) {
+    activeControllerCtx = null;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+    }
+    document.body.classList.remove('in-session-fullscreen');
+  }
 }

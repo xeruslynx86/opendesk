@@ -28,7 +28,7 @@ import { compareSemver } from '../src/domain/version';
 import { extractZipBufferToDir, resolveActiveLiveBundle } from '../src/integrations/updater';
 import { OpenDeskStore, SecretCipher } from '../src/persistence/store';
 import { computeWin32PhysicalPoint, Win32InputBridge } from '../src/platform/win32-bridge';
-import { PrioritySocketWriter } from '../src/transport/priority-writer';
+import { classifyMessagePriority, FramePriority, PrioritySocketWriter } from '../src/transport/priority-writer';
 import { renderAnsiToHtml } from '../src/renderer/terminal-renderer';
 
 test('Ed25519 identity, deterministic 9-digit ID, TLS cert, and challenge signatures', () => {
@@ -623,6 +623,23 @@ test('OTA bootloader scrubs OPENDESK_LIVE_BOOTED so app.relaunch() never skips n
   assert.ok(mainSrc.includes('delete process.env.OPENDESK_LIVE_BOOTED;'));
   assert.ok(mainSrc.includes('delete process.env.OPENDESK_LIVE_ROOT;'));
   assert.ok(mainSrc.includes('__OPENDESK_LIVE_BOOTED__'));
+});
+
+test('TargetFps persists independently from qualityPreset and DiagTelemetry uses non-blocking Bulk priority', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opendesk-fps-test-'));
+  try {
+    const store = new OpenDeskStore(dir);
+    assert.equal(store.getSettings().targetFps, 30);
+    store.updateSettings({ qualityPreset: 'best', targetFps: 60 });
+    assert.equal(store.getSettings().qualityPreset, 'best');
+    assert.equal(store.getSettings().targetFps, 60);
+    store.updateSettings({ targetFps: 15 });
+    assert.equal(store.getSettings().qualityPreset, 'best');
+    assert.equal(store.getSettings().targetFps, 15);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  assert.equal(classifyMessagePriority(MessageType.DiagTelemetry), FramePriority.Bulk);
 });
 
 

@@ -76,6 +76,7 @@ export enum MessageType {
   PowerAction = 0x46,
   ElevationRequest = 0x47,
   WolRelayRequest = 0x48,
+  DiagTelemetry = 0x49,
 
   // Remote Print (PDF Spool Redirection)
   RemotePrintJob = 0x50,

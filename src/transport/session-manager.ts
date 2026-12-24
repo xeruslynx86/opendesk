@@ -15,16 +15,19 @@ import {
   FileEntry,
   FileTreeEntry,
   FrameHeader,
+  HostDiagStats,
   IncomingConsentRequest,
   KeyInputEvent,
   MouseInputEvent,
   PlatformOS,
   QualityPreset,
+  SessionDiagEntry,
   SessionMode,
   SessionStatsUpdate,
   SpecialKeyAction,
   SwitchSidesConsentRequest,
   SystemInfoSnapshot,
+  TargetFps,
   TcpTunnelRule,
   WhiteboardStroke,
 } from '../domain/types';
@@ -94,6 +97,7 @@ interface ActiveSessionInternal {
   popoutDisplays: Set<number>;
   terminals: Map<string, PtyHostSession>;
   qualityPreset: QualityPreset;
+  targetFps: TargetFps;
   codecMode: CodecMode;
   colorDepth: number;
   grayscale: boolean;
@@ -101,6 +105,8 @@ interface ActiveSessionInternal {
   rttMs: number;
   adaptiveBitrateFactor: number;
   lastAdaptiveStepMs: number;
+  congestionStreak: number;
+  lastReportedDroppedFrames: number;
   pingTimer: NodeJS.Timeout | null;
   displayModeAdapted: boolean;
 }
@@ -206,6 +212,7 @@ export class SessionManager extends EventEmitter {
     needed: boolean;
     displayIndices: number[];
     qualityPreset: QualityPreset;
+    targetFps: TargetFps;
     codecMode: CodecMode;
     grayscale: boolean;
     audioNeeded: boolean;
@@ -219,6 +226,7 @@ export class SessionManager extends EventEmitter {
         needed: false,
         displayIndices: [],
         qualityPreset: 'balanced',
+        targetFps: this.store.getSettings().targetFps ?? 30,
         codecMode: this.store.getSettings().codecMode ?? 'auto',
         grayscale: false,
         audioNeeded: false,
@@ -227,6 +235,7 @@ export class SessionManager extends EventEmitter {
     }
     const indices = new Set<number>();
     let bestPreset: QualityPreset = 'fast';
+    let maxFps: TargetFps = 15;
     let codecMode: CodecMode = hostSessions[0].codecMode;
     let grayscale = true;
     let audioNeeded = false;
@@ -239,6 +248,7 @@ export class SessionManager extends EventEmitter {
       }
       if (s.qualityPreset === 'best') bestPreset = 'best';
       else if (s.qualityPreset === 'balanced' && bestPreset === 'fast') bestPreset = 'balanced';
+      if (s.targetFps > maxFps) maxFps = s.targetFps;
       if (s.codecMode === 'webp') codecMode = 'webp';
       if (!s.grayscale) grayscale = false;
       if (s.summary.capabilities.hearAudio && s.audioEnabled) audioNeeded = true;
@@ -248,11 +258,84 @@ export class SessionManager extends EventEmitter {
       needed: true,
       displayIndices: Array.from(indices).sort((a, b) => a - b),
       qualityPreset: bestPreset,
+      targetFps: maxFps,
       codecMode,
       grayscale,
       audioNeeded,
       adaptiveBitrateFactor: minBitrateFactor,
     };
+  }
+
+  /**
+   * Receives live capture & encoder telemetry from the host capture worker and forwards
+   * combined host capture + socket/network diagnostics to both the local UI and connected controllers.
+   */
+  reportCaptureDiagnostics(payload: {
+    captureFps: number;
+    targetFps: number;
+    encodeQueueSize: number;
+    encoderDroppedFrames: number;
+    bitrateKbps: number;
+    width: number;
+    height: number;
+    codec: string;
+    activeDisplayIndex: number;
+    event?: Omit<SessionDiagEntry, 'ts' | 'side'>;
+  }): void {
+    const now = Date.now();
+    for (const session of this.sessions.values()) {
+      if (session.summary.role !== 'host' || session.summary.mode !== 'desktop') continue;
+      const wStats = session.writer.getStats();
+      const hostStats: HostDiagStats = {
+        captureFps: payload.captureFps,
+        targetFps: payload.targetFps,
+        encodeQueueSize: payload.encodeQueueSize,
+        encoderDroppedFrames: payload.encoderDroppedFrames,
+        bitrateKbps: payload.bitrateKbps,
+        adaptiveFactor: session.adaptiveBitrateFactor,
+        width: payload.width,
+        height: payload.height,
+        codec: payload.codec,
+        droppedVideoFrames: wStats.droppedVideoFrames,
+        socketQueueBytes: wStats.queuedBytes,
+        congested: wStats.congested,
+        rttMs: Math.round(session.rttMs),
+        transportMode: session.udpChannel?.isConnected() ? 'udp-p2p' : 'tcp',
+        activeDisplayIndex: payload.activeDisplayIndex,
+        updatedAt: now,
+      };
+
+      const events: SessionDiagEntry[] = [];
+      if (payload.event) {
+        events.push({ ts: now, side: 'remote', ...payload.event });
+      }
+      if (wStats.droppedVideoFrames > session.lastReportedDroppedFrames) {
+        const delta = wStats.droppedVideoFrames - session.lastReportedDroppedFrames;
+        session.lastReportedDroppedFrames = wStats.droppedVideoFrames;
+        events.push({
+          ts: now,
+          side: 'remote',
+          level: 'warn',
+          category: 'network',
+          message: `Host socket dropped ${delta} stale video frame${delta > 1 ? 's' : ''} (queue ${(wStats.queuedBytes / 1024).toFixed(0)} KB, RTT ${Math.round(session.rttMs)} ms)`,
+        });
+      }
+
+      // Notify local host UI (as side='local')
+      this.emit('diag-telemetry', {
+        sessionId: session.summary.sessionId,
+        hostStats,
+        events: events.map((e) => ({ ...e, side: 'local' as const })),
+      });
+
+      // Forward over control channel to controller (as side='remote')
+      if (!session.socket.destroyed) {
+        session.writer.enqueue(MessageType.DiagTelemetry, {
+          hostStats,
+          events,
+        });
+      }
+    }
   }
 
   /**
@@ -555,13 +638,14 @@ export class SessionManager extends EventEmitter {
       this.toggleRecording(sessionId, true);
     }
 
-    // Send initial quality preference
+    // Send initial quality & FPS preference
     this.sendQualityConfig(
       sessionId,
       settings.qualityPreset,
       settings.colorDepth,
       settings.grayscale,
-      settings.codecMode ?? 'auto'
+      settings.codecMode ?? 'auto',
+      settings.targetFps ?? 30
     );
     return { ...session.summary };
   }
@@ -1034,6 +1118,7 @@ export class SessionManager extends EventEmitter {
       popoutDisplays: new Set(),
       terminals: new Map(),
       qualityPreset: this.store.getSettings().qualityPreset,
+      targetFps: this.store.getSettings().targetFps ?? 30,
       codecMode: this.store.getSettings().codecMode ?? 'auto',
       colorDepth: this.store.getSettings().colorDepth,
       grayscale: this.store.getSettings().grayscale,
@@ -1041,6 +1126,8 @@ export class SessionManager extends EventEmitter {
       rttMs: 0,
       adaptiveBitrateFactor: 1,
       lastAdaptiveStepMs: Date.now(),
+      congestionStreak: 0,
+      lastReportedDroppedFrames: 0,
       pingTimer: null,
       displayModeAdapted: false,
     };
@@ -1110,25 +1197,60 @@ export class SessionManager extends EventEmitter {
     }
   }
 
+  private emitHostDiagEvent(
+    session: ActiveSessionInternal,
+    level: SessionDiagEntry['level'],
+    category: SessionDiagEntry['category'],
+    message: string
+  ): void {
+    const ts = Date.now();
+    this.emit('diag-telemetry', {
+      sessionId: session.summary.sessionId,
+      events: [{ ts, side: 'local' as const, level, category, message }],
+    });
+    if (session.summary.role === 'host' && !session.socket.destroyed) {
+      session.writer.enqueue(MessageType.DiagTelemetry, {
+        events: [{ ts, side: 'remote' as const, level, category, message }],
+      });
+    }
+  }
+
   private stepAdaptiveBitrate(session: ActiveSessionInternal, congestedOrDrop: boolean): void {
     const now = Date.now();
     const prev = session.adaptiveBitrateFactor;
     let next = prev;
+    let reason = '';
 
-    if (congestedOrDrop || session.rttMs > 160) {
-      if (now - session.lastAdaptiveStepMs >= 1000) {
-        next = Math.max(0.25, Number((prev * 0.75).toFixed(2)));
+    // Respect user's quality preset floor so Best never collapses to low-quality potato mode
+    const floor = session.qualityPreset === 'best' ? 0.6 : session.qualityPreset === 'balanced' ? 0.45 : 0.35;
+    const isCongested = congestedOrDrop || session.rttMs > 180;
+
+    if (isCongested) {
+      session.congestionStreak++;
+      const severe = session.rttMs > 260 || session.congestionStreak >= 3;
+      if (severe && now - session.lastAdaptiveStepMs >= 3000) {
+        next = Math.max(floor, Number((prev * 0.84).toFixed(2)));
         session.lastAdaptiveStepMs = now;
+        session.congestionStreak = 0;
+        reason = congestedOrDrop
+          ? `socket backpressure (RTT ${Math.round(session.rttMs)} ms)`
+          : `high RTT (${Math.round(session.rttMs)} ms)`;
       }
-    } else if (session.rttMs > 90) {
-      if (now - session.lastAdaptiveStepMs >= 1500) {
-        next = Math.max(0.45, Math.min(prev, 0.75));
+    } else if (session.rttMs > 120) {
+      session.congestionStreak = Math.max(0, session.congestionStreak - 1);
+      if (now - session.lastAdaptiveStepMs >= 4000 && prev > 0.8) {
+        next = Math.max(floor, Number((prev * 0.9).toFixed(2)));
         session.lastAdaptiveStepMs = now;
+        reason = `elevated RTT (${Math.round(session.rttMs)} ms)`;
       }
-    } else if (session.rttMs < 55 && !session.writer.getStats().congested) {
-      if (now - session.lastAdaptiveStepMs >= 3000 && prev < 1) {
-        next = Math.min(1, Number((prev + 0.1).toFixed(2)));
-        session.lastAdaptiveStepMs = now;
+    } else {
+      session.congestionStreak = 0;
+      if (session.rttMs < 75 && !session.writer.getStats().congested && prev < 1) {
+        if (now - session.lastAdaptiveStepMs >= 5000) {
+          next = Math.min(1, Number((prev + 0.08).toFixed(2)));
+          session.lastAdaptiveStepMs = now;
+          reason = `link recovered (RTT ${Math.round(session.rttMs)} ms)`;
+        }
       }
     }
 
@@ -1141,6 +1263,12 @@ export class SessionManager extends EventEmitter {
         factor: next,
         targetBitrateBps,
       });
+      this.emitHostDiagEvent(
+        session,
+        next < prev ? 'warn' : 'info',
+        'network',
+        `Adaptive bitrate ${Math.round(prev * 100)}% → ${Math.round(next * 100)}% (${session.summary.adaptiveBitrateKbps} kbps) due to ${reason}`
+      );
     }
   }
 
@@ -1190,11 +1318,13 @@ export class SessionManager extends EventEmitter {
       session.summary.transportMode = 'udp-p2p';
       this.emit('session-updated', { ...session.summary });
       this.emitSessionStats(session);
+      this.emitHostDiagEvent(session, 'info', 'network', 'Switched video/audio transport to direct UDP P2P');
     });
     channel.on('fallback-tcp', () => {
       session.summary.transportMode = 'tcp';
       this.emit('session-updated', { ...session.summary });
       this.emitSessionStats(session);
+      this.emitHostDiagEvent(session, 'warn', 'network', 'UDP P2P stalled — fell back to TLS TCP transport');
     });
   }
 
@@ -1207,6 +1337,8 @@ export class SessionManager extends EventEmitter {
       transportMode: session.udpChannel?.isConnected() ? 'udp-p2p' : 'tcp',
       adaptiveBitrateKbps: Math.round((base * session.adaptiveBitrateFactor) / 1000),
       droppedVideoFrames: stats.droppedVideoFrames,
+      socketQueueBytes: stats.queuedBytes,
+      congested: stats.congested,
     };
     session.summary.rttMs = payload.rttMs;
     session.summary.transportMode = payload.transportMode;
@@ -1267,10 +1399,33 @@ export class SessionManager extends EventEmitter {
           if (cm === 'auto' || cm === 'h264' || cm === 'vp9' || cm === 'webp') {
             session.codecMode = cm;
           }
+          const tfps = Number(frame.meta.targetFps);
+          if (tfps === 15 || tfps === 24 || tfps === 30 || tfps === 60) {
+            session.targetFps = tfps;
+          }
           session.colorDepth = Number(frame.meta.colorDepth) || 32;
           session.grayscale = Boolean(frame.meta.grayscale);
+          // Reset adaptive factor cleanly when user explicitly selects a new quality preset
+          session.adaptiveBitrateFactor = 1;
+          session.congestionStreak = 0;
+          session.lastAdaptiveStepMs = Date.now();
           this.emit('capture-demand-changed', this.getHostCaptureDemand());
+          this.emitHostDiagEvent(
+            session,
+            'info',
+            'encoder',
+            `Stream config updated: quality=${session.qualityPreset}, targetFps=${session.targetFps}, codec=${session.codecMode}`
+          );
         }
+        break;
+      }
+
+      case MessageType.DiagTelemetry: {
+        this.emit('diag-telemetry', {
+          sessionId: sid,
+          hostStats: frame.meta.hostStats as HostDiagStats | undefined,
+          events: Array.isArray(frame.meta.events) ? (frame.meta.events as SessionDiagEntry[]) : [],
+        });
         break;
       }
 
@@ -2114,7 +2269,8 @@ export class SessionManager extends EventEmitter {
     qualityPreset: QualityPreset,
     colorDepth: number,
     grayscale: boolean,
-    codecMode?: CodecMode
+    codecMode?: CodecMode,
+    targetFps?: TargetFps
   ): void {
     const s = this.sessions.get(sessionId);
     if (!s) return;
@@ -2122,11 +2278,13 @@ export class SessionManager extends EventEmitter {
     s.colorDepth = colorDepth;
     s.grayscale = grayscale;
     if (codecMode) s.codecMode = codecMode;
+    if (targetFps) s.targetFps = targetFps;
     s.writer.enqueue(MessageType.QualityConfig, {
       qualityPreset,
       colorDepth,
       grayscale,
       codecMode: s.codecMode,
+      targetFps: s.targetFps,
     });
   }
 

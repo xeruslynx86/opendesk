@@ -89,6 +89,7 @@ export function classifyMessagePriority(type: MessageType): FramePriority {
     case MessageType.FileResumeReply:
     case MessageType.SysInfoRequest:
     case MessageType.SysInfoResponse:
+    case MessageType.DiagTelemetry:
     case MessageType.PowerAction:
     case MessageType.ElevationRequest:
     case MessageType.WolRelayRequest:

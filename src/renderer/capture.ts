@@ -1,9 +1,10 @@
-import { CodecMode, FrameHeader, QualityPreset } from '../domain/types';
+import { CodecMode, FrameHeader, QualityPreset, SessionDiagEntry, TargetFps } from '../domain/types';
 
 interface CaptureDemand {
   needed: boolean;
   displayIndices: number[];
   qualityPreset: QualityPreset;
+  targetFps?: TargetFps;
   codecMode?: CodecMode;
   grayscale: boolean;
   audioNeeded: boolean;
@@ -48,6 +49,7 @@ interface DisplayPipeline {
   encoderHeight: number;
   encoderBitrate: number;
   encoderFps: number;
+  lastBitrateReconfigMs: number;
   encoderFailed: boolean;
   forceNextKeyframe: boolean;
 }
@@ -58,6 +60,7 @@ let activeDemand: CaptureDemand = {
   needed: false,
   displayIndices: [],
   qualityPreset: 'balanced',
+  targetFps: 30,
   codecMode: 'auto',
   grayscale: false,
   audioNeeded: false,
@@ -65,6 +68,22 @@ let activeDemand: CaptureDemand = {
 };
 
 const pipelines = new Map<number, DisplayPipeline>();
+let cachedSourcesCache: { res: CaptureSourcesResponse; fetchedAt: number } | null = null;
+let lastDisplaySwitchStartMs: number | null = null;
+let lastDisplaySwitchTargetIdx: number | null = null;
+let lastActiveDisplayKey = '';
+
+// Live host capture/encoder telemetry counters
+let diagFramesEncoded = 0;
+let diagEncoderDrops = 0;
+let diagWindowStartMs = Date.now();
+let diagLastReportMs = 0;
+let diagLastDropWarnMs = 0;
+let diagLastWidth = 0;
+let diagLastHeight = 0;
+let diagLastCodec = 'auto';
+let diagLastBitrateKbps = 0;
+let diagLastQueueSize = 0;
 let captureTimer: number | null = null;
 let audioStream: MediaStream | null = null;
 let audioCtx: AudioContext | null = null;
@@ -112,14 +131,20 @@ class OpenDeskAudioCaptureProcessor extends AudioWorkletProcessor {
 registerProcessor('opendesk-audio-capture', OpenDeskAudioCaptureProcessor);
 `;
 
-function webpPresetParams(preset: QualityPreset): { fps: number; jpegQuality: number; maxWidth: number } {
+function effectiveTargetFps(): number {
+  const configured = activeDemand.targetFps ?? 30;
+  // WebP software path is capped at 30 FPS to avoid CPU saturation; WebCodecs supports full 15/24/30/60
+  return shouldUseWebCodecs() ? configured : Math.min(30, configured);
+}
+
+function webpPresetParams(preset: QualityPreset): { jpegQuality: number; maxWidth: number } {
   switch (preset) {
     case 'best':
-      return { fps: 30, jpegQuality: 0.86, maxWidth: 1920 };
+      return { jpegQuality: 0.88, maxWidth: 1920 };
     case 'balanced':
-      return { fps: 20, jpegQuality: 0.68, maxWidth: 1440 };
+      return { jpegQuality: 0.72, maxWidth: 1440 };
     case 'fast':
-      return { fps: 15, jpegQuality: 0.45, maxWidth: 1024 };
+      return { jpegQuality: 0.5, maxWidth: 1024 };
     default: {
       const _exhaustive: never = preset;
       return _exhaustive;
@@ -127,19 +152,49 @@ function webpPresetParams(preset: QualityPreset): { fps: number; jpegQuality: nu
   }
 }
 
-function videoPresetParams(preset: QualityPreset): { fps: number; bitrate: number; maxWidth: number } {
+function videoPresetParams(preset: QualityPreset): { bitrate: number; maxWidth: number } {
   switch (preset) {
     case 'best':
-      return { fps: 60, bitrate: 6_000_000, maxWidth: 1920 };
+      return { bitrate: 6_000_000, maxWidth: 1920 };
     case 'balanced':
-      return { fps: 30, bitrate: 2_500_000, maxWidth: 1600 };
+      return { bitrate: 2_500_000, maxWidth: 1600 };
     case 'fast':
-      return { fps: 30, bitrate: 1_200_000, maxWidth: 1280 };
+      return { bitrate: 1_200_000, maxWidth: 1280 };
     default: {
       const _exhaustive: never = preset;
       return _exhaustive;
     }
   }
+}
+
+function maybeEmitCaptureDiag(
+  activeDisplayIndex: number,
+  event?: Omit<SessionDiagEntry, 'ts' | 'side'>,
+  force = false
+): void {
+  const now = Date.now();
+  const elapsedMs = Math.max(1, now - diagWindowStartMs);
+  if (!force && !event && now - diagLastReportMs < 1500) return;
+
+  const captureFps = Math.round((diagFramesEncoded * 1000) / elapsedMs);
+  if (now - diagWindowStartMs >= 1500) {
+    diagFramesEncoded = 0;
+    diagWindowStartMs = now;
+  }
+  diagLastReportMs = now;
+
+  api.pushCaptureDiag({
+    captureFps,
+    targetFps: effectiveTargetFps(),
+    encodeQueueSize: diagLastQueueSize,
+    encoderDroppedFrames: diagEncoderDrops,
+    bitrateKbps: diagLastBitrateKbps,
+    width: diagLastWidth,
+    height: diagLastHeight,
+    codec: diagLastCodec,
+    activeDisplayIndex,
+    event,
+  });
 }
 
 function shouldUseWebCodecs(): boolean {
@@ -179,6 +234,7 @@ function createPipeline(displayIndex: number): DisplayPipeline {
     encoderHeight: 0,
     encoderBitrate: 0,
     encoderFps: 0,
+    lastBitrateReconfigMs: 0,
     encoderFailed: false,
     forceNextKeyframe: true,
   };
@@ -251,6 +307,20 @@ async function ensureStreamForPipeline(p: DisplayPipeline, cachedSources?: Captu
     p.videoEl.srcObject = p.videoStream;
     p.videoEl.muted = true;
     await p.videoEl.play();
+    // Wait briefly for the first decoded video frame so we don't fall back to slow thumbnail capture
+    if (p.videoEl.readyState < 2 || p.videoEl.videoWidth <= 0) {
+      await new Promise<void>((resolve) => {
+        const vid = p.videoEl;
+        if (!vid) return resolve();
+        const done = () => {
+          vid.removeEventListener('loadeddata', done);
+          window.clearTimeout(timer);
+          resolve();
+        };
+        const timer = window.setTimeout(done, 350);
+        vid.addEventListener('loadeddata', done, { once: true });
+      });
+    }
     return true;
   } catch {
     p.videoStream = null;
@@ -279,13 +349,18 @@ async function ensureVideoEncoder(
     p.encoderFps === fps &&
     (!wantFormat || p.encoderFormat === wantFormat)
   ) {
-    // Dynamic on-the-fly bitrate reconfiguration without tearing down the hardware encoder
-    if (p.encoderConfig && Math.abs(p.encoderBitrate - bitrate) > 80_000) {
+    // Dynamic on-the-fly bitrate reconfiguration with hysteresis + cooldown
+    // so hardware H.264 encoders don't flush/keyframe-burst and trigger sawtooth oscillation.
+    const deltaBps = Math.abs(p.encoderBitrate - bitrate);
+    const minDeltaBps = Math.max(400_000, Math.round(p.encoderBitrate * 0.15));
+    const now = Date.now();
+    if (p.encoderConfig && deltaBps >= minDeltaBps && now - p.lastBitrateReconfigMs >= 4000) {
       try {
         const updatedConfig: VideoEncoderConfig = { ...p.encoderConfig, bitrate };
         p.encoder.configure(updatedConfig);
         p.encoderConfig = updatedConfig;
         p.encoderBitrate = bitrate;
+        p.lastBitrateReconfigMs = now;
       } catch {
         // if driver rejects dynamic reconfigure, keep existing config
       }
@@ -681,7 +756,8 @@ async function encodeCanvasBytes(
 
 async function captureDisplayWebCodecs(p: DisplayPipeline): Promise<boolean> {
   if (!p.videoEl || p.videoEl.readyState < 2 || p.videoEl.videoWidth <= 0) return false;
-  const { fps, bitrate: baseBitrate, maxWidth } = videoPresetParams(activeDemand.qualityPreset);
+  const fps = effectiveTargetFps();
+  const { bitrate: baseBitrate, maxWidth } = videoPresetParams(activeDemand.qualityPreset);
   const effectiveBitrate = Math.max(300_000, Math.round(baseBitrate * adaptiveBitrateFactor));
   const scale = Math.min(1, maxWidth / p.videoEl.videoWidth);
   // H.264 / VP9 YUV420 requires even dimensions
@@ -693,8 +769,28 @@ async function captureDisplayWebCodecs(p: DisplayPipeline): Promise<boolean> {
     return false;
   }
 
+  diagLastQueueSize = p.encoder.encodeQueueSize;
+  diagLastWidth = w;
+  diagLastHeight = h;
+  diagLastCodec = p.encoderFormat === 'vp9' ? 'VP9' : 'H.264';
+  diagLastBitrateKbps = Math.round(effectiveBitrate / 1000);
+
   // Drop frame under encoder backpressure so latency never builds up
   if (p.encoder.encodeQueueSize > 3) {
+    diagEncoderDrops++;
+    const now = Date.now();
+    if (now - diagLastDropWarnMs >= 3000) {
+      diagLastDropWarnMs = now;
+      maybeEmitCaptureDiag(
+        p.displayIndex,
+        {
+          level: 'warn',
+          category: 'encoder',
+          message: `Host ${diagLastCodec} encoder backpressure (queue=${p.encoder.encodeQueueSize}, skipped frame at ${w}×${h} @ ${fps} FPS)`,
+        },
+        true
+      );
+    }
     return true;
   }
 
@@ -714,12 +810,31 @@ async function captureDisplayWebCodecs(p: DisplayPipeline): Promise<boolean> {
   }
   try {
     p.framesSinceKeyframe++;
-    const keyFrame = p.forceNextKeyframe || p.framesSinceKeyframe >= 120;
+    const keyframeInterval = Math.max(120, fps * 4);
+    const keyFrame = p.forceNextKeyframe || p.framesSinceKeyframe >= keyframeInterval;
     if (keyFrame) {
       p.forceNextKeyframe = false;
       p.framesSinceKeyframe = 0;
     }
     p.encoder.encode(frame, { keyFrame });
+    diagFramesEncoded++;
+
+    if (lastDisplaySwitchStartMs !== null && lastDisplaySwitchTargetIdx === p.displayIndex) {
+      const switchMs = Math.round(performance.now() - lastDisplaySwitchStartMs);
+      lastDisplaySwitchStartMs = null;
+      lastDisplaySwitchTargetIdx = null;
+      maybeEmitCaptureDiag(
+        p.displayIndex,
+        {
+          level: switchMs > 400 ? 'warn' : 'info',
+          category: 'display',
+          message: `Switched capture to Display ${p.displayIndex + 1} (${w}×${h} ${diagLastCodec}) in ${switchMs} ms`,
+        },
+        true
+      );
+    } else {
+      maybeEmitCaptureDiag(p.displayIndex);
+    }
   } finally {
     frame.close();
   }
@@ -831,9 +946,30 @@ async function captureDisplayWebP(p: DisplayPipeline): Promise<void> {
     p.prevImageData = new Uint8ClampedArray(currentData);
     p.prevWidth = w;
     p.prevHeight = h;
+    diagFramesEncoded++;
+    diagLastWidth = w;
+    diagLastHeight = h;
+    diagLastCodec = 'WebP';
+    diagLastQueueSize = 0;
+    if (lastDisplaySwitchStartMs !== null && lastDisplaySwitchTargetIdx === p.displayIndex) {
+      const switchMs = Math.round(performance.now() - lastDisplaySwitchStartMs);
+      lastDisplaySwitchStartMs = null;
+      lastDisplaySwitchTargetIdx = null;
+      maybeEmitCaptureDiag(
+        p.displayIndex,
+        {
+          level: switchMs > 400 ? 'warn' : 'info',
+          category: 'display',
+          message: `Switched capture to Display ${p.displayIndex + 1} (${w}×${h} WebP) in ${switchMs} ms`,
+        },
+        true
+      );
+    } else {
+      maybeEmitCaptureDiag(p.displayIndex);
+    }
   } else {
     // Fallback: desktopCapturer thumbnail snapshot
-    const { sources } = (await api.getCaptureSources()) as CaptureSourcesResponse;
+    const { sources } = (await api.getCaptureSources(true)) as CaptureSourcesResponse;
     const src = sources[p.displayIndex] ?? sources[0];
     if (src?.thumbnailDataUrl) {
       const b64 = src.thumbnailDataUrl.split(',')[1] || '';
@@ -885,14 +1021,21 @@ async function captureAllDisplaysTick(): Promise<void> {
   if (!activeDemand.needed) return;
   const targets = activeDemand.displayIndices.length > 0 ? activeDemand.displayIndices : [0];
 
-  // Fetch capture sources once per tick if any pipeline needs initialization
+  // Fetch lightweight capture sources (no thumbnails) once per tick if any pipeline needs initialization
   let cachedSources: CaptureSourcesResponse | undefined;
   const needsInit = targets.some((idx) => !pipelines.get(idx)?.videoEl);
   if (needsInit) {
-    try {
-      cachedSources = (await api.getCaptureSources()) as CaptureSourcesResponse;
-    } catch {
-      cachedSources = undefined;
+    const now = Date.now();
+    if (cachedSourcesCache && now - cachedSourcesCache.fetchedAt < 10_000) {
+      cachedSources = cachedSourcesCache.res;
+    } else {
+      try {
+        const res = (await api.getCaptureSources(false)) as CaptureSourcesResponse;
+        cachedSourcesCache = { res, fetchedAt: now };
+        cachedSources = res;
+      } catch {
+        cachedSources = undefined;
+      }
     }
   }
 
@@ -916,28 +1059,38 @@ function reconfigureLoop(): void {
   if (!activeDemand.needed) {
     for (const p of pipelines.values()) destroyPipeline(p);
     pipelines.clear();
+    cachedSourcesCache = null;
+    lastActiveDisplayKey = '';
     stopAudioStream();
     return;
   }
 
-  const wanted = new Set(activeDemand.displayIndices.length > 0 ? activeDemand.displayIndices : [0]);
+  const targets = activeDemand.displayIndices.length > 0 ? activeDemand.displayIndices : [0];
+  const displayKey = targets.join(',');
+  const displayChanged = lastActiveDisplayKey !== '' && lastActiveDisplayKey !== displayKey;
+  lastActiveDisplayKey = displayKey;
+
+  if (displayChanged) {
+    lastDisplaySwitchStartMs = performance.now();
+    lastDisplaySwitchTargetIdx = targets[0];
+  }
+
+  const wanted = new Set(targets);
+  // Keep inactive monitor pipelines WARM (do not destroy MediaStream/VideoEncoder)
+  // so switching back and forth between M1/M2 is near-instant (<50 ms) with zero idle CPU cost.
   for (const [idx, p] of pipelines.entries()) {
-    if (!wanted.has(idx)) {
-      destroyPipeline(p);
-      pipelines.delete(idx);
-    } else {
-      // Force fresh keyframe when demand changes (e.g., new popout, codec switch, or controller join)
+    if (wanted.has(idx)) {
       p.prevImageData = null;
       p.forceNextKeyframe = true;
       p.encoderFailed = false;
     }
   }
 
-  const fps = shouldUseWebCodecs()
-    ? videoPresetParams(activeDemand.qualityPreset).fps
-    : webpPresetParams(activeDemand.qualityPreset).fps;
+  const fps = effectiveTargetFps();
 
   void ensureAudioLoopback(activeDemand.audioNeeded);
+  // Fire an immediate tick so monitor switches and quality changes render without waiting a full frame interval
+  void captureAllDisplaysTick();
   captureTimer = window.setInterval(() => {
     void captureAllDisplaysTick();
   }, Math.max(16, Math.round(1000 / fps)));

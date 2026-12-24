@@ -206,6 +206,7 @@ export class OpenDeskStore {
       lanDiscoveryEnabled: true,
       theme: 'dark',
       qualityPreset: 'balanced',
+      targetFps: 30,
       codecMode: 'auto',
       scalingMode: 'shrink',
       keyboardMode: 'translate',

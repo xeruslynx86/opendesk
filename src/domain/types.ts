@@ -3,6 +3,7 @@ export type PlatformOS = 'win32' | 'darwin' | 'linux' | 'unknown';
 export type SessionMode = 'desktop' | 'file-transfer' | 'terminal';
 
 export type QualityPreset = 'best' | 'balanced' | 'fast';
+export type TargetFps = 15 | 24 | 30 | 60;
 
 export type CodecMode = 'auto' | 'h264' | 'vp9' | 'webp';
 
@@ -121,6 +122,7 @@ export interface AppSettings {
   lanDiscoveryEnabled: boolean;
   theme: 'system' | 'dark' | 'light';
   qualityPreset: QualityPreset;
+  targetFps?: TargetFps;
   codecMode: CodecMode;
   scalingMode: ScalingMode;
   keyboardMode: KeyboardMode;
@@ -389,6 +391,35 @@ export interface SessionStatsUpdate {
   transportMode: 'tcp' | 'udp-p2p';
   adaptiveBitrateKbps?: number;
   droppedVideoFrames: number;
+  socketQueueBytes?: number;
+  congested?: boolean;
+}
+
+export interface HostDiagStats {
+  captureFps: number;
+  targetFps: number;
+  encodeQueueSize: number;
+  encoderDroppedFrames: number;
+  bitrateKbps: number;
+  adaptiveFactor: number;
+  width: number;
+  height: number;
+  codec: string;
+  droppedVideoFrames: number;
+  socketQueueBytes: number;
+  congested: boolean;
+  rttMs: number;
+  transportMode: 'tcp' | 'udp-p2p';
+  activeDisplayIndex: number;
+  updatedAt: number;
+}
+
+export interface SessionDiagEntry {
+  ts: number;
+  side: 'local' | 'remote';
+  level: 'info' | 'warn' | 'error';
+  category: 'fps' | 'network' | 'encoder' | 'display' | 'session';
+  message: string;
 }
 
 export interface RecordingMetadata {

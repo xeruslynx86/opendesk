@@ -13,6 +13,8 @@ export type IconName =
   | 'sliders'
   | 'bolt'
   | 'maximize'
+  | 'minimize'
+  | 'activity'
   | 'volume'
   | 'volume-mute'
   | 'lock'
@@ -59,6 +61,9 @@ const PATHS: Record<IconName, string> = {
   bolt: '<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>',
   maximize:
     '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>',
+  minimize:
+    '<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>',
+  activity: '<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>',
   volume: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a10 10 0 0 1 0 14"/>',
   'volume-mute':
     '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/>',

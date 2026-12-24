@@ -112,11 +112,20 @@ export function renderSettingsView(
             </select>
           </div>
           <div class="field">
-            <label>Default Quality Preset</label>
+            <label>Default Image Quality</label>
             <select id="set-quality">
-              <option value="best" ${settings.qualityPreset === 'best' ? 'selected' : ''}>Best Audio/Video Quality</option>
+              <option value="best" ${settings.qualityPreset === 'best' ? 'selected' : ''}>Best (High Bitrate / Sharp)</option>
               <option value="balanced" ${settings.qualityPreset === 'balanced' ? 'selected' : ''}>Balanced</option>
-              <option value="fast" ${settings.qualityPreset === 'fast' ? 'selected' : ''}>Optimize Reaction Time</option>
+              <option value="fast" ${settings.qualityPreset === 'fast' ? 'selected' : ''}>Fast (Low Bandwidth)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Default Target FPS</label>
+            <select id="set-fps">
+              <option value="15" ${(settings.targetFps ?? 30) === 15 ? 'selected' : ''}>15 FPS (Power / Low Bandwidth)</option>
+              <option value="24" ${(settings.targetFps ?? 30) === 24 ? 'selected' : ''}>24 FPS (Smooth Office)</option>
+              <option value="30" ${(settings.targetFps ?? 30) === 30 ? 'selected' : ''}>30 FPS (Default)</option>
+              <option value="60" ${(settings.targetFps ?? 30) === 60 ? 'selected' : ''}>60 FPS (High Motion)</option>
             </select>
           </div>
           <div class="field">
@@ -244,6 +253,7 @@ export function renderSettingsView(
       state.settings = (await window.opendesk.updateSettings({
         theme: val('set-theme') as 'system' | 'dark' | 'light',
         qualityPreset: val('set-quality') as 'best' | 'balanced' | 'fast',
+        targetFps: (Number(val('set-fps')) || 30) as 15 | 24 | 30 | 60,
         codecMode: val('set-codec') as CodecMode,
         keyboardMode: val('set-kb') as 'translate' | 'scancode',
         swapCmdCtrl: chk('set-swap-cmd'),

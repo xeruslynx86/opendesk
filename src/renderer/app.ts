@@ -10,10 +10,12 @@ import {
   DiscoveredPeer,
   FileEntry,
   FrameHeader,
+  HostDiagStats,
   IncomingConsentRequest,
   PermissionProfile,
   RecentConnectionEntry,
   RecordingMetadata,
+  SessionDiagEntry,
   SessionMode,
   SessionStatsUpdate,
   SwitchSidesConsentRequest,
@@ -27,6 +29,8 @@ import {
 import { icon } from './icons';
 import { AppState, CAPABILITY_LABELS, createInitialState, SessionUiState } from './state';
 import {
+  appendSessionDiag,
+  applyRemoteDiagTelemetry,
   disposeSessionCanvases,
   drawIncomingScreenFrame,
   loadLocalFiles,
@@ -61,6 +65,7 @@ function createSessionUi(summary: ActiveSessionSummary): SessionUiState {
     swapCmdCtrl: state.settings?.swapCmdCtrl ?? false,
     autoAdaptResolution: state.settings?.autoAdaptResolution ?? false,
     qualityPreset: state.settings?.qualityPreset ?? 'balanced',
+    targetFps: state.settings?.targetFps ?? 30,
     codecMode: state.settings?.codecMode ?? 'auto',
     activeCodecLabel: '',
     grayscale: state.settings?.grayscale ?? false,
@@ -72,6 +77,8 @@ function createSessionUi(summary: ActiveSessionSummary): SessionUiState {
     drawer: summary.mode === 'terminal' ? 'terminal' : 'none',
     toolbarCollapsed: false,
     toolbarPinned: true,
+    toolbarPinnedFullscreen: false,
+    isFullscreen: Boolean(document.fullscreenElement),
     openPopover: 'none',
     chat: [],
     terminalText: '',
@@ -87,9 +94,27 @@ function createSessionUi(summary: ActiveSessionSummary): SessionUiState {
     fps: 0,
     frameCountWindow: 0,
     lastFpsSampleMs: performance.now(),
+    lastFrameRecvMs: 0,
+    maxFrameGapMs: 0,
+    decodeQueueSize: 0,
     rttMs: summary.rttMs ?? 0,
     transportMode: summary.transportMode ?? 'tcp',
     adaptiveBitrateKbps: summary.adaptiveBitrateKbps,
+    droppedVideoFrames: 0,
+    socketQueueBytes: 0,
+    congested: false,
+    diagLogs: [
+      {
+        ts: Date.now(),
+        side: 'local',
+        level: 'info',
+        category: 'session',
+        message: `Session connected (${summary.role}) with ${summary.peerAlias || summary.peerId} over ${summary.transportMode || 'tcp'}`,
+      },
+    ],
+    diagFilter: 'all',
+    lastFpsDropLogMs: 0,
+    lastRttWarnLogMs: 0,
     canvasWidth: 1280,
     canvasHeight: 720,
   };
@@ -1890,10 +1915,36 @@ function subscribeIpcEvents(): void {
       ui.rttMs = p.rttMs;
       ui.transportMode = p.transportMode;
       ui.adaptiveBitrateKbps = p.adaptiveBitrateKbps;
+      ui.droppedVideoFrames = p.droppedVideoFrames;
+      if (typeof p.socketQueueBytes === 'number') ui.socketQueueBytes = p.socketQueueBytes;
+      if (typeof p.congested === 'boolean') ui.congested = p.congested;
       ui.summary.rttMs = p.rttMs;
       ui.summary.transportMode = p.transportMode;
       ui.summary.adaptiveBitrateKbps = p.adaptiveBitrateKbps;
+
+      const now = performance.now();
+      if (p.rttMs > 170 && now - ui.lastRttWarnLogMs >= 5000) {
+        ui.lastRttWarnLogMs = now;
+        appendSessionDiag(ui, {
+          side: 'local',
+          level: 'warn',
+          category: 'network',
+          message: `High network latency detected: RTT ${p.rttMs} ms (${p.transportMode.toUpperCase()})`,
+        });
+      }
       updateTelemetryDom(ui);
+    }
+  });
+
+  window.opendesk.on('opendesk:diag-telemetry', (payload: unknown) => {
+    const p = payload as {
+      sessionId: string;
+      hostStats?: HostDiagStats;
+      events?: SessionDiagEntry[];
+    };
+    const ui = state.sessions.get(p.sessionId);
+    if (ui) {
+      applyRemoteDiagTelemetry(ui, p.hostStats, p.events);
     }
   });
 

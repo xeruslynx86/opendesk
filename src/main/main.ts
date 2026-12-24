@@ -31,7 +31,9 @@ import {
   OpenDeskShortcut,
   PermissionProfile,
   QualityPreset,
+  SessionDiagEntry,
   SpecialKeyAction,
+  TargetFps,
   WhiteboardStroke,
 } from '../domain/types';
 import { buildTotpUri, hashPassword, verifyTotpCode } from '../domain/crypto';
@@ -426,6 +428,20 @@ function createMainWindow(): void {
   });
 
   mainWindow.setMenuBarVisibility(false);
+  if (process.platform === 'darwin') {
+    // Minimal macOS menu so standard app quit works without Ctrl/Cmd+R/W/Zoom stealing remote keystrokes
+    Menu.setApplicationMenu(
+      Menu.buildFromTemplate([
+        {
+          label: 'OpenDesk',
+          submenu: [{ role: 'about' }, { type: 'separator' }, { role: 'quit' }],
+        },
+      ])
+    );
+  } else {
+    Menu.setApplicationMenu(null);
+    mainWindow.setMenu(null);
+  }
   void mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
 
   mainWindow.on('focus', () => {
@@ -570,6 +586,10 @@ function wireSessionManagerEvents(): void {
 
   sessionManager.on('session-stats', (stats) => {
     broadcastToUi('opendesk:session-stats', stats);
+  });
+
+  sessionManager.on('diag-telemetry', (payload) => {
+    broadcastToUi('opendesk:diag-telemetry', payload);
   });
 
   sessionManager.on('history-updated', (recentList) => {
@@ -825,9 +845,10 @@ function registerIpcHandlers(): void {
       qualityPreset: QualityPreset,
       colorDepth: number,
       grayscale: boolean,
-      codecMode?: CodecMode
+      codecMode?: CodecMode,
+      targetFps?: TargetFps
     ) => {
-      sessionManager.sendQualityConfig(sessionId, qualityPreset, colorDepth, grayscale, codecMode);
+      sessionManager.sendQualityConfig(sessionId, qualityPreset, colorDepth, grayscale, codecMode, targetFps);
       return true;
     }
   );
@@ -1040,11 +1061,13 @@ function registerIpcHandlers(): void {
   });
 
   // Capture Worker IPC
-  ipcMain.handle('opendesk:capture-sources', async () => {
+  ipcMain.handle('opendesk:capture-sources', async (_ev, withThumbnails = false) => {
     const displays = refreshDisplaysCache();
     const sources = await desktopCapturer.getSources({
       types: ['screen'],
-      thumbnailSize: { width: 1280, height: 720 },
+      // Only pay the PNG thumbnail cost when explicitly needed (WebP fallback).
+      // Normal WebCodecs / getUserMedia capture only needs source IDs + displayId!
+      thumbnailSize: withThumbnails ? { width: 1280, height: 720 } : { width: 1, height: 1 },
     });
     return {
       displays,
@@ -1052,7 +1075,7 @@ function registerIpcHandlers(): void {
         id: s.id,
         displayId: s.display_id,
         name: s.name,
-        thumbnailDataUrl: s.thumbnail.toDataURL(),
+        thumbnailDataUrl: withThumbnails ? s.thumbnail.toDataURL() : '',
       })),
     };
   });
@@ -1064,6 +1087,27 @@ function registerIpcHandlers(): void {
   ipcMain.on('opendesk:captured-audio', (_ev, header: AudioChunkHeader, bytes: Uint8Array) => {
     sessionManager.broadcastCapturedAudio(header, Buffer.from(bytes));
   });
+
+  ipcMain.on(
+    'opendesk:capture-diag',
+    (
+      _ev,
+      payload: {
+        captureFps: number;
+        targetFps: number;
+        encodeQueueSize: number;
+        encoderDroppedFrames: number;
+        bitrateKbps: number;
+        width: number;
+        height: number;
+        codec: string;
+        activeDisplayIndex: number;
+        event?: Omit<SessionDiagEntry, 'ts' | 'side'>;
+      }
+    ) => {
+      sessionManager.reportCaptureDiagnostics(payload);
+    }
+  );
 }
 
 function handleLaunchTarget(targetOrShortcut?: string, shortcutFile?: string): void {

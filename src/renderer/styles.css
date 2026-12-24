@@ -1064,6 +1064,175 @@ button:disabled {
   background: var(--pop-bg);
 }
 
+/* Fullscreen session layout: hide app chrome & float HUD cleanly over top edge */
+body.in-session-fullscreen .sidebar,
+body.in-session-fullscreen .topbar {
+  display: none !important;
+}
+
+body.in-session-fullscreen .sess-hud-wrap {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 45;
+  pointer-events: none;
+}
+
+body.in-session-fullscreen .sess-hud,
+body.in-session-fullscreen .sess-hud-pill {
+  pointer-events: auto;
+}
+
+body.in-session-fullscreen .sess-hud {
+  background: rgba(14, 18, 24, 0.92);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+}
+
+/* Diagnostics Drawer (Dual-End Live Telemetry & Log) */
+.diag-verdict {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  font-size: 12px;
+}
+
+.diag-verdict.is-ok {
+  border-color: rgba(63, 185, 80, 0.35);
+  background: rgba(63, 185, 80, 0.08);
+}
+
+.diag-verdict.is-warn {
+  border-color: rgba(210, 153, 34, 0.4);
+  background: rgba(210, 153, 34, 0.1);
+}
+
+.diag-verdict.is-err {
+  border-color: rgba(248, 81, 73, 0.45);
+  background: rgba(248, 81, 73, 0.1);
+}
+
+.diag-cards {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.diag-card {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+}
+
+.diag-card__title {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+
+.diag-kv {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.diag-log-list {
+  flex: 1;
+  min-height: 220px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.diag-row {
+  display: grid;
+  grid-template-columns: 58px 52px 1fr;
+  gap: 6px;
+  align-items: baseline;
+  padding: 3px 5px;
+  border-radius: 4px;
+}
+
+.diag-row.lvl-warn {
+  background: rgba(210, 153, 34, 0.1);
+  color: #f0c264;
+}
+
+.diag-row.lvl-error {
+  background: rgba(248, 81, 73, 0.12);
+  color: #ff8e88;
+}
+
+.diag-badge {
+  display: inline-flex;
+  justify-content: center;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+.diag-badge--local {
+  background: rgba(127, 160, 196, 0.18);
+  color: var(--accent-bright);
+}
+
+.diag-badge--remote {
+  background: rgba(154, 127, 214, 0.2);
+  color: #c7b4f7;
+}
+
+.fps-diag-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.fps-diag-btn:hover,
+.fps-diag-btn.is-on {
+  color: var(--text);
+  border-color: var(--line);
+  background: var(--surface-2);
+}
+
+.hud-pin-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
 /* MB TOOL JUSTINE .popcard dropdown menus */
 .pop-anchor {
   position: relative;

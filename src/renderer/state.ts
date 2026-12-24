@@ -9,14 +9,17 @@ import {
   CodecMode,
   DiscoveredPeer,
   FileEntry,
+  HostDiagStats,
   IdentityData,
   PermissionProfile,
   PlatformOS,
   RecentConnectionEntry,
   RecordingMetadata,
   ScalingMode,
+  SessionDiagEntry,
   SystemInfoSnapshot,
   TailscaleStatusSnapshot,
+  TargetFps,
   TcpTunnelRule,
   TrustedPeer,
   UpdateStatus,
@@ -39,6 +42,7 @@ export interface SessionUiState {
   swapCmdCtrl: boolean;
   autoAdaptResolution: boolean;
   qualityPreset: 'best' | 'balanced' | 'fast';
+  targetFps: TargetFps;
   codecMode: CodecMode;
   activeCodecLabel: string;
   grayscale: boolean;
@@ -47,9 +51,11 @@ export interface SessionUiState {
   whiteboardTool: 'pen' | 'line' | 'arrow' | 'rect';
   whiteboardColor: string;
   strokes: WhiteboardStroke[];
-  drawer: 'none' | 'chat' | 'files' | 'sysinfo' | 'terminal' | 'tunnels';
+  drawer: 'none' | 'chat' | 'files' | 'sysinfo' | 'terminal' | 'tunnels' | 'diag';
   toolbarCollapsed: boolean;
   toolbarPinned: boolean;
+  toolbarPinnedFullscreen: boolean;
+  isFullscreen: boolean;
   openPopover: 'none' | 'display' | 'actions';
   chat: ChatMessage[];
   sysInfo?: SystemInfoSnapshot;
@@ -66,9 +72,20 @@ export interface SessionUiState {
   fps: number;
   frameCountWindow: number;
   lastFpsSampleMs: number;
+  lastFrameRecvMs: number;
+  maxFrameGapMs: number;
+  decodeQueueSize: number;
   rttMs: number;
   transportMode: 'tcp' | 'udp-p2p';
   adaptiveBitrateKbps?: number;
+  droppedVideoFrames: number;
+  socketQueueBytes: number;
+  congested: boolean;
+  hostDiag?: HostDiagStats;
+  diagLogs: SessionDiagEntry[];
+  diagFilter: 'all' | 'local' | 'remote' | 'warn';
+  lastFpsDropLogMs: number;
+  lastRttWarnLogMs: number;
   canvasWidth: number;
   canvasHeight: number;
 }
