@@ -1848,6 +1848,7 @@ function subscribeIpcEvents(): void {
   });
 
   window.opendesk.on('opendesk:audio-chunk', (payload: unknown) => {
+    if (state.popoutSessionId) return;
     const p = payload as { sessionId: string; header: AudioChunkHeader; bytes: Uint8Array };
     const ui = state.sessions.get(p.sessionId);
     if (ui) {

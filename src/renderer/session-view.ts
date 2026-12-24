@@ -1,3 +1,4 @@
+import { buildAudioPlaybackWorkletSource } from '../domain/audio-jitter';
 import {
   ALL_CAPABILITY_KEYS,
   AudioChunkHeader,
@@ -29,6 +30,19 @@ interface SessionAudioDecoder {
   decoder: AudioDecoder;
   sampleRate: number;
   channels: number;
+  lastDescriptionBase64?: string;
+}
+
+interface SessionAudioPlayer {
+  ctx: AudioContext;
+  sampleRate: number;
+  workletNode: AudioWorkletNode | null;
+  workletBlobUrl: string | null;
+  workletReady: boolean;
+  workletFailed: boolean;
+  pendingPcm: Array<{ left: Float32Array<ArrayBuffer>; right: Float32Array<ArrayBuffer> | null }>;
+  fallbackNextTime: number;
+  closed: boolean;
 }
 
 const liveCanvases = new Map<string, HTMLCanvasElement>();
@@ -36,9 +50,8 @@ const liveWbCanvases = new Map<string, HTMLCanvasElement>();
 const liveViewportObservers = new Map<string, ResizeObserver>();
 const liveDecoders = new Map<string, SessionVideoDecoder>();
 const liveAudioDecoders = new Map<string, SessionAudioDecoder>();
+const liveAudioPlayers = new Map<string, SessionAudioPlayer>();
 const hudHideTimers = new Map<string, ReturnType<typeof setTimeout>>();
-let playbackAudioCtx: AudioContext | null = null;
-let nextAudioTime = 0;
 
 // Active controller session binding for global keyboard capture & fullscreen sync
 let activeControllerCtx: {
@@ -473,20 +486,156 @@ function base64ToUint8(b64: string): Uint8Array {
   return out;
 }
 
-function scheduleAudioBuffer(audioBuf: AudioBuffer): void {
-  if (!playbackAudioCtx) return;
-  if (playbackAudioCtx.state === 'suspended') {
-    void playbackAudioCtx.resume();
+function closeSessionAudioPlayer(sessionId: string): void {
+  const player = liveAudioPlayers.get(sessionId);
+  if (!player) return;
+  player.closed = true;
+  player.pendingPcm = [];
+  if (player.workletNode) {
+    try {
+      player.workletNode.disconnect();
+    } catch {
+      // ignore
+    }
+    player.workletNode = null;
   }
-  const src = playbackAudioCtx.createBufferSource();
+  if (player.workletBlobUrl) {
+    URL.revokeObjectURL(player.workletBlobUrl);
+    player.workletBlobUrl = null;
+  }
+  try {
+    if (player.ctx.state !== 'closed') {
+      void player.ctx.close();
+    }
+  } catch {
+    // ignore
+  }
+  liveAudioPlayers.delete(sessionId);
+}
+
+function resetSessionAudioPlayback(sessionId: string): void {
+  const player = liveAudioPlayers.get(sessionId);
+  if (!player || player.closed) return;
+  player.pendingPcm = [];
+  player.fallbackNextTime = 0;
+  if (player.workletReady && player.workletNode) {
+    player.workletNode.port.postMessage({ type: 'reset' });
+  }
+}
+
+function scheduleFallbackAudioPcm(
+  player: SessionAudioPlayer,
+  left: Float32Array<ArrayBuffer>,
+  right: Float32Array<ArrayBuffer> | null
+): void {
+  if (player.closed || player.ctx.state === 'closed') return;
+  if (player.ctx.state === 'suspended') {
+    void player.ctx.resume();
+  }
+  const numCh = right ? 2 : 1;
+  const audioBuf = player.ctx.createBuffer(numCh, left.length, player.sampleRate);
+  audioBuf.copyToChannel(left, 0);
+  if (right) audioBuf.copyToChannel(right, 1);
+
+  const src = player.ctx.createBufferSource();
   src.buffer = audioBuf;
-  src.connect(playbackAudioCtx.destination);
-  const now = playbackAudioCtx.currentTime;
-  if (nextAudioTime < now || nextAudioTime > now + 0.22) {
-    nextAudioTime = now + 0.02;
+  src.connect(player.ctx.destination);
+  const now = player.ctx.currentTime;
+  // Smooth 90ms jitter cushion on fallback path; never overlap already-scheduled buffers
+  if (player.fallbackNextTime < now + 0.01) {
+    player.fallbackNextTime = now + 0.09;
+  } else if (player.fallbackNextTime > now + 0.35) {
+    // Drop excess stale chunk instead of overlapping on top of active playback
+    return;
   }
-  src.start(nextAudioTime);
-  nextAudioTime += audioBuf.duration;
+  src.start(player.fallbackNextTime);
+  player.fallbackNextTime += audioBuf.duration;
+}
+
+function postPcmToPlayer(
+  player: SessionAudioPlayer,
+  left: Float32Array<ArrayBuffer>,
+  right: Float32Array<ArrayBuffer> | null
+): void {
+  if (player.closed || player.ctx.state === 'closed') return;
+  if (player.ctx.state === 'suspended') {
+    void player.ctx.resume();
+  }
+  if (player.workletReady && player.workletNode) {
+    const transfer: Transferable[] = [left.buffer];
+    if (right) transfer.push(right.buffer);
+    player.workletNode.port.postMessage({ type: 'pcm', left, right }, transfer);
+    return;
+  }
+  if (player.workletFailed) {
+    scheduleFallbackAudioPcm(player, left, right);
+    return;
+  }
+  // Buffer briefly (~5-15ms) while AudioWorklet module finishes initializing
+  if (player.pendingPcm.length >= 20) {
+    player.pendingPcm.shift();
+  }
+  player.pendingPcm.push({ left, right });
+}
+
+function getOrCreateAudioPlayer(sessionId: string, sampleRate: number): SessionAudioPlayer {
+  const existing = liveAudioPlayers.get(sessionId);
+  if (existing && !existing.closed && existing.ctx.state !== 'closed' && existing.sampleRate === sampleRate) {
+    return existing;
+  }
+  closeSessionAudioPlayer(sessionId);
+
+  const ctx = new AudioContext({ sampleRate, latencyHint: 'interactive' });
+  const player: SessionAudioPlayer = {
+    ctx,
+    sampleRate,
+    workletNode: null,
+    workletBlobUrl: null,
+    workletReady: false,
+    workletFailed: false,
+    pendingPcm: [],
+    fallbackNextTime: 0,
+    closed: false,
+  };
+  liveAudioPlayers.set(sessionId, player);
+
+  if (typeof AudioWorkletNode !== 'undefined' && ctx.audioWorklet) {
+    const blob = new Blob([buildAudioPlaybackWorkletSource()], { type: 'application/javascript' });
+    const blobUrl = URL.createObjectURL(blob);
+    player.workletBlobUrl = blobUrl;
+    ctx.audioWorklet
+      .addModule(blobUrl)
+      .then(() => {
+        if (player.closed || ctx.state === 'closed') return;
+        const node = new AudioWorkletNode(ctx, 'opendesk-audio-playback', {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+        });
+        node.connect(ctx.destination);
+        player.workletNode = node;
+        player.workletReady = true;
+        // Flush any chunks decoded during async module startup
+        for (const item of player.pendingPcm) {
+          const transfer: Transferable[] = [item.left.buffer];
+          if (item.right) transfer.push(item.right.buffer);
+          node.port.postMessage({ type: 'pcm', left: item.left, right: item.right }, transfer);
+        }
+        player.pendingPcm = [];
+      })
+      .catch(() => {
+        if (player.closed) return;
+        player.workletFailed = true;
+        for (const item of player.pendingPcm) {
+          scheduleFallbackAudioPcm(player, item.left, item.right);
+        }
+        player.pendingPcm = [];
+      });
+  } else {
+    player.workletFailed = true;
+  }
+
+  return player;
 }
 
 function closeSessionAudioDecoder(sessionId: string): void {
@@ -507,11 +656,7 @@ export function playAudioChunk(session: SessionUiState, header: AudioChunkHeader
   try {
     const sampleRate = header.sampleRate || 48000;
     const channels = Math.max(1, Math.min(2, header.channels || 1));
-
-    if (!playbackAudioCtx || playbackAudioCtx.state === 'closed') {
-      playbackAudioCtx = new AudioContext({ sampleRate, latencyHint: 'interactive' });
-      nextAudioTime = playbackAudioCtx.currentTime;
-    }
+    const player = getOrCreateAudioPlayer(sid, sampleRate);
 
     if (header.format === 'opus') {
       if (typeof AudioDecoder === 'undefined' || typeof EncodedAudioChunk === 'undefined') return;
@@ -522,20 +667,24 @@ export function playAudioChunk(session: SessionUiState, header: AudioChunkHeader
         entry.sampleRate !== sampleRate ||
         entry.channels !== channels
       ) {
+        const cachedDesc = header.descriptionBase64 ?? entry?.lastDescriptionBase64;
         closeSessionAudioDecoder(sid);
         const decoder = new AudioDecoder({
           output: (audioData) => {
             try {
-              if (!playbackAudioCtx) return;
+              const activePlayer = liveAudioPlayers.get(sid);
+              if (!activePlayer || activePlayer.closed) return;
               const numCh = Math.max(1, audioData.numberOfChannels);
               const numFrames = audioData.numberOfFrames;
-              const audioBuf = playbackAudioCtx.createBuffer(numCh, numFrames, audioData.sampleRate);
-              for (let ch = 0; ch < numCh; ch++) {
-                const plane = new Float32Array(numFrames);
-                audioData.copyTo(plane, { planeIndex: ch, format: 'f32-planar' });
-                audioBuf.copyToChannel(plane, ch);
+              if (numFrames <= 0) return;
+              const left = new Float32Array(numFrames);
+              audioData.copyTo(left, { planeIndex: 0, format: 'f32-planar' });
+              let right: Float32Array<ArrayBuffer> | null = null;
+              if (numCh > 1) {
+                right = new Float32Array(numFrames);
+                audioData.copyTo(right, { planeIndex: 1, format: 'f32-planar' });
               }
-              scheduleAudioBuffer(audioBuf);
+              postPcmToPlayer(activePlayer, left, right);
             } catch {
               // ignore playback scheduling error
             } finally {
@@ -551,18 +700,20 @@ export function playAudioChunk(session: SessionUiState, header: AudioChunkHeader
           sampleRate,
           numberOfChannels: channels,
         };
-        if (header.descriptionBase64) {
-          cfg.description = base64ToUint8(header.descriptionBase64);
+        if (cachedDesc) {
+          cfg.description = base64ToUint8(cachedDesc);
         }
         decoder.configure(cfg);
-        entry = { decoder, sampleRate, channels };
+        entry = { decoder, sampleRate, channels, lastDescriptionBase64: cachedDesc };
         liveAudioDecoders.set(sid, entry);
+      } else if (header.descriptionBase64) {
+        entry.lastDescriptionBase64 = header.descriptionBase64;
       }
 
-      if (entry.decoder.state === 'configured' && entry.decoder.decodeQueueSize < 10) {
+      if (entry.decoder.state === 'configured' && entry.decoder.decodeQueueSize < 16) {
         const chunk = new EncodedAudioChunk({
           type: 'key',
-          timestamp: header.timestampMs * 1000,
+          timestamp: Math.max(0, header.timestampMs) * 1000,
           data: bytes,
         });
         entry.decoder.decode(chunk);
@@ -576,9 +727,7 @@ export function playAudioChunk(session: SessionUiState, header: AudioChunkHeader
     for (let i = 0; i < int16.length; i++) {
       float32[i] = int16[i] / 0x8000;
     }
-    const audioBuf = playbackAudioCtx.createBuffer(1, float32.length, header.sampleRate || 24000);
-    audioBuf.copyToChannel(float32, 0);
-    scheduleAudioBuffer(audioBuf);
+    postPcmToPlayer(player, float32, null);
   } catch {
     // ignore audio decode error
   }
@@ -2340,6 +2489,7 @@ function wireToolbarHandlers(
 
   container.querySelector(`#btn-audio-${sid}`)?.addEventListener('click', () => {
     session.audioMuted = !session.audioMuted;
+    resetSessionAudioPlayback(sid);
     void window.opendesk.setAudioEnabled(sid, !session.audioMuted);
     rerender();
   });
@@ -2752,6 +2902,7 @@ export function disposeSessionCanvases(sessionId: string): void {
   clearHudHideTimer(sessionId);
   closeSessionDecoder(sessionId);
   closeSessionAudioDecoder(sessionId);
+  closeSessionAudioPlayer(sessionId);
   liveViewportObservers.get(sessionId)?.disconnect();
   liveViewportObservers.delete(sessionId);
   liveCanvases.delete(sessionId);

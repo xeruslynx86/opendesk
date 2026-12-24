@@ -626,11 +626,14 @@ function wireSessionManagerEvents(): void {
   });
 
   sessionManager.on('audio-chunk', (payload: { sessionId: string; header: AudioChunkHeader; data: Buffer }) => {
-    broadcastToUi('opendesk:audio-chunk', {
-      sessionId: payload.sessionId,
-      header: payload.header,
-      bytes: new Uint8Array(payload.data),
-    });
+    // Route audio strictly to mainWindow so popped-out monitor windows never play duplicate out-of-phase audio
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('opendesk:audio-chunk', {
+        sessionId: payload.sessionId,
+        header: payload.header,
+        bytes: new Uint8Array(payload.data),
+      });
+    }
   });
 
   sessionManager.on('capture-demand-changed', (demand) => {

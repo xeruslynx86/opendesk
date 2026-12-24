@@ -1,3 +1,4 @@
+import { AudioSilenceGate } from '../domain/audio-jitter';
 import { CodecMode, FrameHeader, QualityPreset, SessionDiagEntry, TargetFps } from '../domain/types';
 
 interface CaptureDemand {
@@ -92,6 +93,11 @@ let audioWorkletNode: AudioWorkletNode | null = null;
 let audioWorkletBlobUrl: string | null = null;
 let audioEncoder: AudioEncoder | null = null;
 let audioTimestampUs = 0;
+let audioStarting = false;
+let audioSessionGen = 0;
+let lastOpusDescriptionBase64: string | undefined;
+let audioChunkCounter = 0;
+const audioSilenceGate = new AudioSilenceGate(0.00015, 30); // ~600ms hangover tail
 let adaptiveBitrateFactor = 1;
 let frameSeq = 0;
 
@@ -99,7 +105,7 @@ const AUDIO_WORKLET_CODE = `
 class OpenDeskAudioCaptureProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.frameTarget = 960; // 20ms at 48kHz
+    this.frameTarget = Math.max(128, Math.round((sampleRate || 48000) * 0.02)); // 20ms at actual sampleRate
     this.bufL = new Float32Array(this.frameTarget);
     this.bufR = new Float32Array(this.frameTarget);
     this.offset = 0;
@@ -790,7 +796,36 @@ async function ensureAudioLoopback(enabled: boolean): Promise<void> {
     stopAudioStream();
     return;
   }
-  if (audioStream) return;
+  if (audioStream || audioStarting) return;
+  audioStarting = true;
+  const myGen = ++audioSessionGen;
+  let localStream: MediaStream | null = null;
+  let localCtx: AudioContext | null = null;
+  let localEncoder: AudioEncoder | null = null;
+  let localWorkletNode: AudioWorkletNode | null = null;
+  let localBlobUrl: string | null = null;
+
+  const abortLocal = () => {
+    try {
+      if (localWorkletNode) {
+        localWorkletNode.port.onmessage = null;
+        localWorkletNode.disconnect();
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      if (localEncoder && localEncoder.state !== 'closed') localEncoder.close();
+    } catch {
+      // ignore
+    }
+    if (localBlobUrl) URL.revokeObjectURL(localBlobUrl);
+    if (localCtx) void localCtx.close();
+    if (localStream) {
+      for (const t of localStream.getTracks()) t.stop();
+    }
+  };
+
   try {
     const constraints = {
       audio: {
@@ -804,95 +839,140 @@ async function ensureAudioLoopback(enabled: boolean): Promise<void> {
         },
       },
     } as unknown as MediaStreamConstraints;
-    audioStream = await navigator.mediaDevices.getUserMedia(constraints);
+    localStream = await navigator.mediaDevices.getUserMedia(constraints);
     // Stop extra video track immediately; we only want system loopback audio
-    for (const vt of audioStream.getVideoTracks()) vt.stop();
-    if (audioStream.getAudioTracks().length === 0) {
-      stopAudioStream();
+    for (const vt of localStream.getVideoTracks()) vt.stop();
+    if (myGen !== audioSessionGen || !activeDemand.needed || !activeDemand.audioNeeded || localStream.getAudioTracks().length === 0) {
+      abortLocal();
       return;
     }
 
-    audioCtx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
-    const sampleRate = audioCtx.sampleRate;
-    const src = audioCtx.createMediaStreamSource(audioStream);
+    localCtx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+    if (localCtx.state === 'suspended') {
+      await localCtx.resume();
+    }
+    if (myGen !== audioSessionGen || !activeDemand.needed || !activeDemand.audioNeeded) {
+      abortLocal();
+      return;
+    }
 
-    // Try WebCodecs Opus encoder (48kHz stereo @ ~64 kbps)
+    const sampleRate = localCtx.sampleRate;
+    const src = localCtx.createMediaStreamSource(localStream);
+
+    // Try WebCodecs Opus encoder (48kHz stereo @ 96 kbps, 20ms frames)
     let useOpus = false;
+    lastOpusDescriptionBase64 = undefined;
+    audioChunkCounter = 0;
+    audioSilenceGate.reset();
+
     if (typeof AudioEncoder !== 'undefined' && typeof AudioData !== 'undefined') {
-      try {
-        const opusCfg: AudioEncoderConfig = {
+      const candidateConfigs: AudioEncoderConfig[] = [
+        {
           codec: 'opus',
           sampleRate,
           numberOfChannels: 2,
-          bitrate: 64_000,
-        };
-        const sup = await AudioEncoder.isConfigSupported(opusCfg);
-        if (sup.supported) {
-          audioEncoder = new AudioEncoder({
-            output: (chunk, metadata) => {
-              const bytes = new Uint8Array(chunk.byteLength);
-              chunk.copyTo(bytes);
-              let descriptionBase64: string | undefined;
-              const desc = metadata?.decoderConfig?.description;
-              if (desc) {
-                const view =
-                  desc instanceof ArrayBuffer
-                    ? new Uint8Array(desc)
-                    : new Uint8Array((desc as ArrayBufferView).buffer, (desc as ArrayBufferView).byteOffset, (desc as ArrayBufferView).byteLength);
-                descriptionBase64 = uint8ToBase64(view);
-              }
-              api.pushCapturedAudio(
-                {
-                  sampleRate,
-                  channels: 2,
-                  format: 'opus',
-                  timestampMs: Date.now(),
-                  descriptionBase64,
-                },
-                bytes
-              );
-            },
-            error: () => {
-              // fallback handled gracefully on next reconfigure
-              try {
-                audioEncoder?.close();
-              } catch {
-                // ignore
-              }
-              audioEncoder = null;
-            },
-          });
-          audioEncoder.configure(opusCfg);
-          useOpus = true;
+          bitrate: 96_000,
+          opus: { frameDuration: 20_000 },
+        } as AudioEncoderConfig,
+        {
+          codec: 'opus',
+          sampleRate,
+          numberOfChannels: 2,
+          bitrate: 96_000,
+        },
+      ];
+      for (const opusCfg of candidateConfigs) {
+        try {
+          const sup = await AudioEncoder.isConfigSupported(opusCfg);
+          if (myGen !== audioSessionGen) {
+            abortLocal();
+            return;
+          }
+          if (sup.supported) {
+            localEncoder = new AudioEncoder({
+              output: (chunk, metadata) => {
+                if (myGen !== audioSessionGen) return;
+                const bytes = new Uint8Array(chunk.byteLength);
+                chunk.copyTo(bytes);
+                const desc = metadata?.decoderConfig?.description;
+                if (desc) {
+                  const view =
+                    desc instanceof ArrayBuffer
+                      ? new Uint8Array(desc)
+                      : new Uint8Array(
+                          (desc as ArrayBufferView).buffer,
+                          (desc as ArrayBufferView).byteOffset,
+                          (desc as ArrayBufferView).byteLength
+                        );
+                  lastOpusDescriptionBase64 = uint8ToBase64(view);
+                }
+                // Re-attach OpusHead periodically (~every 2s) so late unmuters or decoder resets always have config
+                const attachDesc = audioChunkCounter === 0 || audioChunkCounter % 100 === 0;
+                audioChunkCounter++;
+                api.pushCapturedAudio(
+                  {
+                    sampleRate,
+                    channels: 2,
+                    format: 'opus',
+                    timestampMs: Math.max(0, Math.round(chunk.timestamp / 1000)),
+                    descriptionBase64: attachDesc ? lastOpusDescriptionBase64 : undefined,
+                  },
+                  bytes
+                );
+              },
+              error: () => {
+                try {
+                  if (localEncoder && localEncoder.state !== 'closed') localEncoder.close();
+                } catch {
+                  // ignore
+                }
+                if (audioEncoder === localEncoder) audioEncoder = null;
+                localEncoder = null;
+              },
+            });
+            localEncoder.configure(opusCfg);
+            useOpus = true;
+            break;
+          }
+        } catch {
+          localEncoder = null;
         }
-      } catch {
-        audioEncoder = null;
       }
     }
 
     const blob = new Blob([AUDIO_WORKLET_CODE], { type: 'application/javascript' });
-    audioWorkletBlobUrl = URL.createObjectURL(blob);
-    await audioCtx.audioWorklet.addModule(audioWorkletBlobUrl);
-    audioWorkletNode = new AudioWorkletNode(audioCtx, 'opendesk-audio-capture', {
+    localBlobUrl = URL.createObjectURL(blob);
+    await localCtx.audioWorklet.addModule(localBlobUrl);
+    if (myGen !== audioSessionGen || !activeDemand.needed || !activeDemand.audioNeeded) {
+      abortLocal();
+      return;
+    }
+
+    localWorkletNode = new AudioWorkletNode(localCtx, 'opendesk-audio-capture', {
       numberOfInputs: 1,
       numberOfOutputs: 0,
       channelCount: 2,
     });
     audioTimestampUs = 0;
 
-    audioWorkletNode.port.onmessage = (ev: MessageEvent<{ left: Float32Array; right: Float32Array }>) => {
-      if (!activeDemand.needed || !activeDemand.audioNeeded) return;
+    localWorkletNode.port.onmessage = (ev: MessageEvent<{ left: Float32Array; right: Float32Array }>) => {
+      if (myGen !== audioSessionGen || !activeDemand.needed || !activeDemand.audioNeeded) return;
       const { left, right } = ev.data;
       const frames = left.length;
+      const frameDurationUs = Math.round((frames / sampleRate) * 1_000_000);
 
-      // Energy gate: skip pure silence to conserve bandwidth
-      let energy = 0;
-      for (let i = 0; i < frames; i += 4) {
-        energy += Math.abs(left[i]) + Math.abs(right[i]);
+      // Hangover silence gate (~600ms tail): never chops mid-word or soft reverb tails
+      if (!audioSilenceGate.shouldTransmit(left, right)) {
+        audioTimestampUs += frameDurationUs;
+        return;
       }
-      if (energy / (frames / 2) < 0.0005) return;
 
-      if (useOpus && audioEncoder && audioEncoder.state === 'configured' && audioEncoder.encodeQueueSize < 8) {
+      if (useOpus && localEncoder && localEncoder.state === 'configured') {
+        if (localEncoder.encodeQueueSize >= 8) {
+          // Drop single overloaded chunk cleanly rather than injecting mismatched mono PCM16 into an Opus stream
+          audioTimestampUs += frameDurationUs;
+          return;
+        }
         try {
           const planar = new Float32Array(frames * 2);
           planar.set(left, 0);
@@ -905,39 +985,73 @@ async function ensureAudioLoopback(enabled: boolean): Promise<void> {
             timestamp: audioTimestampUs,
             data: planar,
           });
-          audioTimestampUs += Math.round((frames / sampleRate) * 1_000_000);
-          audioEncoder.encode(audioData);
+          audioTimestampUs += frameDurationUs;
+          localEncoder.encode(audioData);
           audioData.close();
           return;
         } catch {
-          // fall through to PCM16 fallback
+          // fall through only if encoder threw synchronously
         }
       }
 
-      // PCM16 fallback via AudioWorklet (zero ScriptProcessorNode)
+      // PCM16 fallback via AudioWorklet (used only if WebCodecs Opus is unavailable)
       const pcm16 = new Int16Array(frames);
       for (let i = 0; i < frames; i++) {
         const mono = Math.max(-1, Math.min(1, (left[i] + right[i]) * 0.5));
         pcm16[i] = mono < 0 ? mono * 0x8000 : mono * 0x7fff;
       }
+      const tsMs = Math.round(audioTimestampUs / 1000);
+      audioTimestampUs += frameDurationUs;
       api.pushCapturedAudio(
         {
           sampleRate,
           channels: 1,
           format: 'pcm16',
-          timestampMs: Date.now(),
+          timestampMs: tsMs,
         },
         new Uint8Array(pcm16.buffer)
       );
     };
 
-    src.connect(audioWorkletNode);
+    src.connect(localWorkletNode);
+
+    // Commit initialized resources
+    audioStream = localStream;
+    audioCtx = localCtx;
+    audioEncoder = localEncoder;
+    audioWorkletNode = localWorkletNode;
+    audioWorkletBlobUrl = localBlobUrl;
+
+    const primaryDisplay = activeDemand.displayIndices[0] ?? 0;
+    maybeEmitCaptureDiag(
+      primaryDisplay,
+      {
+        level: 'info',
+        category: 'encoder',
+        message: useOpus
+          ? `Host audio capture ready: Opus ${sampleRate}Hz 2ch @ 96 kbps`
+          : `Host audio capture ready: PCM16 fallback ${sampleRate}Hz 1ch`,
+      },
+      true
+    );
   } catch {
-    stopAudioStream();
+    abortLocal();
+    if (myGen === audioSessionGen) {
+      stopAudioStream();
+    }
+  } finally {
+    if (myGen === audioSessionGen) {
+      audioStarting = false;
+    }
   }
 }
 
 function stopAudioStream(): void {
+  audioSessionGen++;
+  audioStarting = false;
+  lastOpusDescriptionBase64 = undefined;
+  audioChunkCounter = 0;
+  audioSilenceGate.reset();
   if (audioWorkletNode) {
     try {
       audioWorkletNode.port.onmessage = null;

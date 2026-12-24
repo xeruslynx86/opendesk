@@ -30,6 +30,7 @@ import {
   createInitialNetworkAdaptState,
   stepNetworkAdaptation,
 } from '../src/domain/network-adapt';
+import { AudioJitterBuffer, AudioSilenceGate, buildAudioPlaybackWorkletSource } from '../src/domain/audio-jitter';
 import { extractZipBufferToDir, resolveActiveLiveBundle } from '../src/integrations/updater';
 import { OpenDeskStore, SecretCipher } from '../src/persistence/store';
 import { DiagFileLogger } from '../src/persistence/diag-logger';
@@ -975,6 +976,91 @@ test('Auto Bitrate, Auto FPS, and Auto Codec adapt cleanly to network speed and 
   assert.equal(res.nextState.effectiveFps, 60);
   assert.equal(res.nextState.effectiveCodec, 'av1');
   assert.equal(res.nextState.bitrateFactor, 1.0);
+});
+
+test('AudioJitterBuffer absorbs bursty TCP jitter with zero underruns and click-free ramps', () => {
+  const sr = 48000;
+  const chunkFrames = 960; // 20ms
+  const quantum = 128;
+  const jb = new AudioJitterBuffer({ sampleRate: sr, baseTargetMs: 85, maxTargetMs: 170 });
+
+  const makeTone = (val: number) => {
+    const l = new Float32Array(chunkFrames).fill(val);
+    const r = new Float32Array(chunkFrames).fill(-val);
+    return { l, r };
+  };
+
+  // While priming (<85ms), output stays silent without reporting underruns
+  const outL = new Float32Array(quantum);
+  const outR = new Float32Array(quantum);
+  for (let i = 0; i < 4; i++) {
+    const { l, r } = makeTone(0.5);
+    jb.push(l, r);
+    jb.pull(outL, outR);
+  }
+  assert.equal(jb.getStats().priming, true);
+  assert.equal(jb.getStats().underrunCount, 0);
+
+  // Pushing 5th 20ms chunk crosses 85ms target -> playback starts smoothly with fade-in
+  const fifth = makeTone(0.5);
+  jb.push(fifth.l, fifth.r);
+  jb.pull(outL, outR);
+  assert.equal(jb.getStats().priming, false);
+  assert.ok(outL[0] < 0.05 && outL[quantum - 1] > outL[0], 'expected smooth fade-in on playback start');
+
+  // Simulate realistic bursty TCP arrival: 60ms of playback (22 quanta) followed by 3 back-to-back 20ms packets
+  for (let cycle = 0; cycle < 20; cycle++) {
+    for (let q = 0; q < 22; q++) {
+      jb.pull(outL, outR);
+    }
+    for (let p = 0; p < 3; p++) {
+      const t = makeTone(0.5);
+      jb.push(t.l, t.r);
+    }
+  }
+  assert.equal(jb.getStats().underrunCount, 0, '60ms TCP burst jitter must not cause audio underruns');
+
+  // Drain buffer completely to simulate a severe stall -> click-free ramp down + adaptive cushion widening
+  while (!jb.getStats().priming) {
+    jb.pull(outL, outR);
+  }
+  assert.equal(jb.getStats().underrunCount, 1);
+  assert.ok(jb.getStats().targetMs > 85, 'underrun must adaptively widen jitter cushion');
+
+  // Push huge backlog (500ms with zero pulls) -> overflow trim keeps latency strictly bounded <= maxBufferMs (380ms)
+  for (let i = 0; i < 25; i++) {
+    const t = makeTone(0.25);
+    jb.push(t.l, t.r);
+  }
+  assert.ok(jb.getStats().overflowTrimCount >= 1);
+  assert.ok(jb.getStats().bufferedMs <= 380, 'overflow trim must keep latency bounded');
+
+  // Verify gentle catch-up activates when above highWater and drains smoothly without underruns
+  jb.pull(outL, outR);
+  assert.equal(jb.getStats().catchingUp, true, 'expected gentle 1.03x catch-up when buffer exceeds high-water');
+
+  // Worklet source string contains the registered processor name
+  assert.match(buildAudioPlaybackWorkletSource(), /opendesk-audio-playback/);
+});
+
+test('AudioSilenceGate preserves soft endings via hangover tail before gating true silence', () => {
+  const gate = new AudioSilenceGate(0.00015, 3);
+  const loud = new Float32Array(960).fill(0.1);
+  const silent = new Float32Array(960).fill(0);
+
+  // Pure silence before any audio -> gated
+  assert.equal(gate.shouldTransmit(silent, silent), false);
+
+  // Active sound opens gate
+  assert.equal(gate.shouldTransmit(loud, loud), true);
+
+  // Next 3 quiet chunks stay open (hangover tail)
+  assert.equal(gate.shouldTransmit(silent, silent), true);
+  assert.equal(gate.shouldTransmit(silent, silent), true);
+  assert.equal(gate.shouldTransmit(silent, silent), true);
+
+  // 4th consecutive silent chunk closes gate cleanly
+  assert.equal(gate.shouldTransmit(silent, silent), false);
 });
 
 
