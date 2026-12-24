@@ -297,8 +297,8 @@ function installGlobalSessionListeners(): void {
       return;
     }
 
-    // Never hijack typing into a modal dialog (consent, password prompt, etc.)
-    if (document.querySelector('.modal-backdrop')) {
+    // Never hijack typing into an actively open modal dialog (consent, password prompt, etc.)
+    if (document.querySelector('.modal-backdrop:not(.hidden)')) {
       if (kind === 'down') {
         appendSessionDiag(ctx.session, {
           side: 'local',
@@ -1522,7 +1522,7 @@ export function renderSessionView(
   document.body.classList.toggle('in-session-fullscreen', session.isFullscreen);
   installGlobalSessionListeners();
   activeControllerCtx = { session, state, canvas: newCanvas, rerender };
-  if (!isLocalEditableTarget(document.activeElement) && !document.querySelector('.modal-backdrop')) {
+  if (!isLocalEditableTarget(document.activeElement) && !document.querySelector('.modal-backdrop:not(.hidden)')) {
     newCanvas.focus({ preventScroll: true });
   }
 

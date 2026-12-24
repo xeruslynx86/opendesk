@@ -784,6 +784,12 @@ test('DiagFileLogger writes and tails structured diagnostic entries', () => {
   }
 });
 
+test('session-view modal guard ignores permanently mounted .modal-backdrop.hidden', () => {
+  const src = fs.readFileSync(path.resolve('src/renderer/session-view.ts'), 'utf8');
+  assert.ok(src.includes('.modal-backdrop:not(.hidden)'));
+  assert.ok(!src.includes("querySelector('.modal-backdrop')"));
+});
+
 
 
 
