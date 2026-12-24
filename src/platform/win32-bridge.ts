@@ -103,9 +103,80 @@ public static class OpenDeskWin32 {
     [DllImport("user32.dll")]
     public static extern IntPtr LoadCursor(IntPtr hInstance, IntPtr lpCursorName);
 
+    [DllImport("user32.dll")]
+    public static extern IntPtr CreateCursor(
+        IntPtr hInst,
+        int xHotSpot,
+        int yHotSpot,
+        int nWidth,
+        int nHeight,
+        byte[] pvANDPlane,
+        byte[] pvXORPlane
+    );
+
+    [DllImport("user32.dll")]
+    public static extern bool SetSystemCursor(IntPtr hcur, uint id);
+
+    [DllImport("user32.dll")]
+    public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, IntPtr pvParam, uint fWinIni);
+
     private static readonly object StdoutLock = new object();
+    private static readonly object CursorBlankLock = new object();
     private static volatile bool CursorWatchEnabled = false;
     private static volatile bool CursorForceEmit = false;
+    private static bool SystemCursorsHidden = false;
+
+    private static readonly uint[] AllSystemCursorIds = new uint[] {
+        32512, // OCR_NORMAL
+        32513, // OCR_IBEAM
+        32514, // OCR_WAIT
+        32515, // OCR_CROSS
+        32516, // OCR_UP
+        32642, // OCR_SIZENWSE
+        32643, // OCR_SIZENESW
+        32644, // OCR_SIZEWE
+        32645, // OCR_SIZENS
+        32646, // OCR_SIZEALL
+        32648, // OCR_NO
+        32649, // OCR_HAND
+        32650, // OCR_APPSTARTING
+        32651  // OCR_HELP
+    };
+
+    public static void HideSystemCursors() {
+        lock (CursorBlankLock) {
+            if (SystemCursorsHidden) return;
+            byte[] andMask = new byte[128];
+            for (int i = 0; i < andMask.Length; i++) andMask[i] = 0xFF;
+            byte[] xorMask = new byte[128];
+            int hidden = 0;
+            foreach (uint ocrId in AllSystemCursorIds) {
+                try {
+                    IntPtr blank = CreateCursor(IntPtr.Zero, 0, 0, 32, 32, andMask, xorMask);
+                    if (blank != IntPtr.Zero && SetSystemCursor(blank, ocrId)) {
+                        hidden++;
+                    }
+                } catch {}
+            }
+            if (hidden > 0) {
+                SystemCursorsHidden = true;
+            }
+            WriteOut("INFO:CursorBlanking hidden=" + hidden + "/" + AllSystemCursorIds.Length);
+        }
+    }
+
+    public static void RestoreSystemCursors() {
+        lock (CursorBlankLock) {
+            if (!SystemCursorsHidden) return;
+            SystemCursorsHidden = false;
+            bool ok = false;
+            try {
+                // SPI_SETCURSORS (0x0057) reloads all standard OS cursors immediately
+                ok = SystemParametersInfo(0x0057, 0, IntPtr.Zero, 0);
+            } catch {}
+            WriteOut("INFO:CursorBlanking restored=" + ok);
+        }
+    }
 
     private static void WriteOut(string msg) {
         lock (StdoutLock) {
@@ -471,9 +542,12 @@ public static class OpenDeskWin32 {
             }
         } catch {}
         StartCursorWatchThread();
+        AppDomain.CurrentDomain.ProcessExit += (s, e) => { RestoreSystemCursors(); };
+        Console.CancelKeyPress += (s, e) => { RestoreSystemCursors(); };
         WriteOut("INFO:Win32 helper started elevated=" + isElevated + " pid=" + Process.GetCurrentProcess().Id + " initialReleasedMods=" + initialReleased + " mods=" + GetModifierSnapshot());
         WriteOut("READY");
 
+        try {
         string line;
         while ((line = Console.In.ReadLine()) != null) {
             if (line.Length == 0) continue;
@@ -559,7 +633,12 @@ public static class OpenDeskWin32 {
                 } else if (op == "CW" && p.Length >= 2) {
                     bool en = p[1] == "1";
                     CursorWatchEnabled = en;
-                    if (en) CursorForceEmit = true;
+                    if (en) {
+                        HideSystemCursors();
+                        CursorForceEmit = true;
+                    } else {
+                        RestoreSystemCursors();
+                    }
                 } else if (op == "SR" && p.Length >= 5) {
                     string r = SetBestResolution(ParseInt(p[2]), ParseInt(p[3]), ParseInt(p[4]));
                     WriteOut("RES:" + p[1] + ":" + r);
@@ -567,6 +646,9 @@ public static class OpenDeskWin32 {
                     RestoreResolution();
                 }
             } catch {}
+        }
+        } finally {
+            RestoreSystemCursors();
         }
     }
 }
@@ -931,6 +1013,9 @@ export class Win32InputBridge {
     if (this.proc && this.ready) {
       this.emitKeyCommands(this.keyTracker.releaseAll());
     }
+    if (this.cursorWatchEnabled) {
+      this.setCursorWatchEnabled(false);
+    }
     if (this.inputLocked) {
       this.setInputLock(false);
     }
@@ -938,14 +1023,23 @@ export class Win32InputBridge {
       void this.restoreDisplayResolution();
     }
     if (this.proc) {
+      const p = this.proc;
+      this.proc = null;
+      this.ready = false;
       try {
-        this.proc.stdin.end();
-        this.proc.kill();
+        p.stdin.end();
       } catch {
         // ignore
       }
-      this.proc = null;
-      this.ready = false;
+      // Give the helper a brief moment to execute RestoreSystemCursors() on EOF before force-killing
+      const killTimer = setTimeout(() => {
+        try {
+          if (!p.killed) p.kill();
+        } catch {
+          // ignore
+        }
+      }, 200);
+      killTimer.unref?.();
     }
   }
 }

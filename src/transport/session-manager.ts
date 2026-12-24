@@ -352,6 +352,7 @@ export class SessionManager extends EventEmitter {
       const events: SessionDiagEntry[] = [];
       if (payload.event) {
         events.push({ ts: now, side: 'remote', ...payload.event });
+        this.hooks.onDiagLog?.('main', payload.event.level, payload.event.category, `[capture] ${payload.event.message}`);
       }
       if (wStats.droppedVideoFrames > session.lastReportedDroppedFrames) {
         const delta = wStats.droppedVideoFrames - session.lastReportedDroppedFrames;
