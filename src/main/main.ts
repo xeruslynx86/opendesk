@@ -41,6 +41,7 @@ import { renderQrSvg } from '../domain/qr';
 import { parseCliArgs, parseOpenDeskTarget } from '../domain/uri';
 import { sendWakeOnLan } from '../domain/wol';
 import { OpenDeskStore, PeerCredentialLookup, resolveDefaultDataDir, SecretCipher } from '../persistence/store';
+import { DiagFileLogger } from '../persistence/diag-logger';
 import { LanDiscoveryService } from '../transport/lan-discovery';
 import { TailscaleDiscoveryService } from '../transport/tailscale-discovery';
 import { probeTcpPeer } from '../transport/tls-transport';
@@ -120,6 +121,13 @@ if (!isDelegatedLiveBoot) {
 
 function bootMainProcess(): void {
 const store = new OpenDeskStore(dataDir, 'default', cli.portable);
+const diagLogger = new DiagFileLogger(dataDir);
+diagLogger.write(
+  'main',
+  'info',
+  'session',
+  `Boot v${runtimeVersion} platform=${process.platform} arch=${process.arch} liveRoot=${process.env.OPENDESK_LIVE_ROOT ?? 'bundled'} exec=${process.execPath}`
+);
 
 // --- Headless CLI Queries (Immediate stdout output without launching GUI) ---
 function handleImmediateCliFlags(): boolean {
@@ -301,6 +309,7 @@ function setSessionBorder(enabled: boolean, _label = ''): void {
   borderWindow.setAlwaysOnTop(true, 'floating');
   // Exclude from remote desktop capture so the controller never sees a duplicate overlay bar
   borderWindow.setContentProtection(true);
+  diagLogger.write('main', 'info', 'display', `setSessionBorder enabled=true bounds=${x},${y} ${pillW}x${pillH}`);
   void borderWindow.loadURL(
     `data:text/html;charset=utf-8,${encodeURIComponent(
       `<!doctype html><html><body style="margin:0;padding:0;overflow:hidden;background:transparent;pointer-events:none;font-family:system-ui,-apple-system,sans-serif;display:flex;justify-content:center;"><div style="height:13px;line-height:13px;padding:0 7px;border-radius:0 0 5px 5px;background:rgba(14,18,24,0.52);color:rgba(230,234,240,0.78);font-size:8.5px;font-weight:600;letter-spacing:0.03em;display:inline-flex;align-items:center;gap:4px;border:1px solid rgba(127,160,196,0.22);border-top:none;opacity:0.65;"><span style="width:4px;height:4px;border-radius:50%;background:#4ade80;display:inline-block;"></span>OpenDesk</div></body></html>`
@@ -362,6 +371,9 @@ const sessionManager = new SessionManager(store, osBridge, {
   },
   setPrivacyCurtain,
   setSessionBorder,
+  onDiagLog: (side, level, category, message) => {
+    diagLogger.write(side, level, category, message);
+  },
   onRemotePrintJob: async ({ fileName, pdfBytes }) => {
     const policy = store.getSettings().remotePrintPolicy;
     if (policy === 'dismiss') return;
@@ -1116,6 +1128,34 @@ function registerIpcHandlers(): void {
       sessionManager.reportCaptureDiagnostics(payload);
     }
   );
+
+  ipcMain.on(
+    'opendesk:diag-log',
+    (
+      _ev,
+      payload: {
+        side?: 'local' | 'remote' | 'main';
+        level: SessionDiagEntry['level'];
+        category: SessionDiagEntry['category'];
+        message: string;
+      }
+    ) => {
+      diagLogger.write(payload.side ?? 'local', payload.level, payload.category, payload.message);
+    }
+  );
+
+  ipcMain.handle('opendesk:open-logs-dir', async () => {
+    await shell.openPath(diagLogger.logsDir);
+    return { ok: true, logsDir: diagLogger.logsDir, logPath: diagLogger.logPath };
+  });
+
+  ipcMain.handle('opendesk:read-diag-log', (_ev, maxLines = 250) => {
+    return {
+      logPath: diagLogger.logPath,
+      logsDir: diagLogger.logsDir,
+      tail: diagLogger.readTail(maxLines),
+    };
+  });
 }
 
 function handleLaunchTarget(targetOrShortcut?: string, shortcutFile?: string): void {

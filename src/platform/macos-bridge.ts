@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DisplayInfo, KeyInputEvent, MouseInputEvent, SpecialKeyAction } from '../domain/types';
 import { translateKeyForMac } from '../domain/keymap';
+import type { BridgeDiagHandler } from './os-bridge';
 
 let cachedAppleSilicon: boolean | null = null;
 
@@ -47,7 +48,17 @@ export class MacOsInputBridge {
   private inputLocked = false;
   private resolutionAdapted = false;
   private stdoutBuf = '';
+  private stderrBuf = '';
+  private diagHandler: BridgeDiagHandler | null = null;
   private pendingRes = new Map<string, (res: { ok: boolean; width?: number; height?: number; message?: string }) => void>();
+
+  setDiagHandler(handler: BridgeDiagHandler | null): void {
+    this.diagHandler = handler;
+  }
+
+  private emitDiag(level: 'info' | 'warn' | 'error', message: string): void {
+    this.diagHandler?.(level, message);
+  }
 
   private findSwiftSource(): string | null {
     const sources = [
@@ -140,10 +151,11 @@ export class MacOsInputBridge {
       this.ready = false;
       return;
     }
-    this.proc.stdin.on('error', () => {
-      // Ignore EPIPE if helper exits while stdin is flushing
+    this.proc.stdin.on('error', (err) => {
+      this.emitDiag('warn', `[MacBridge] stdin error: ${err.message}`);
     });
-    this.proc.on('error', () => {
+    this.proc.on('error', (err) => {
+      this.emitDiag('error', `[MacBridge] process error: ${err.message}`);
       this.proc = null;
       this.ready = false;
       this.inputLocked = false;
@@ -151,6 +163,15 @@ export class MacOsInputBridge {
         resolve({ ok: false, message: 'macOS helper process error' });
       }
       this.pendingRes.clear();
+    });
+    this.proc.stderr.on('data', (chunk: Buffer) => {
+      this.stderrBuf += chunk.toString('utf8');
+      while (this.stderrBuf.includes('\n')) {
+        const idx = this.stderrBuf.indexOf('\n');
+        const line = this.stderrBuf.slice(0, idx).trim();
+        this.stderrBuf = this.stderrBuf.slice(idx + 1);
+        if (line) this.emitDiag('error', `[MacBridge stderr] ${line}`);
+      }
     });
     this.proc.stdout.on('data', (chunk: Buffer) => {
       this.stdoutBuf += chunk.toString('utf8');
@@ -160,10 +181,16 @@ export class MacOsInputBridge {
         this.stdoutBuf = this.stdoutBuf.slice(idx + 1);
         if (line === 'READY') {
           this.ready = true;
+          const queuedCount = this.queue.length;
           for (const queued of this.queue) {
             this.proc?.stdin.write(queued);
           }
           this.queue = [];
+          this.emitDiag('info', `[MacBridge] READY (flushed ${queuedCount} queued cmds)`);
+        } else if (line.startsWith('INFO:') || line.startsWith('LOG:')) {
+          this.emitDiag('info', `[MacBridge] ${line.slice(line.indexOf(':') + 1)}`);
+        } else if (line.startsWith('ERR:')) {
+          this.emitDiag('error', `[MacBridge] ${line.slice(4)}`);
         } else if (line.startsWith('RES:')) {
           const parts = line.split(':');
           const reqId = parts[1];

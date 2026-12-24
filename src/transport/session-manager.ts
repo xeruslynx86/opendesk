@@ -123,6 +123,12 @@ export interface SessionManagerHooks {
   setSessionBorder: (enabled: boolean, label?: string) => void;
   onRemotePrintJob: (job: { sessionId: string; fileName: string; pdfBytes: Buffer }) => void;
   getExecutableInfo: () => { execPath: string; args: string[] };
+  onDiagLog?: (
+    side: 'local' | 'remote' | 'main',
+    level: SessionDiagEntry['level'],
+    category: SessionDiagEntry['category'],
+    message: string
+  ) => void;
 }
 
 export class SessionManager extends EventEmitter {
@@ -148,6 +154,14 @@ export class SessionManager extends EventEmitter {
     this.store = store;
     this.osBridge = osBridge;
     this.hooks = hooks;
+    this.osBridge.setDiagHandler?.((level, message) => {
+      this.hooks.onDiagLog?.('main', level, 'input', message);
+      for (const s of this.sessions.values()) {
+        if (s.summary.role === 'host') {
+          this.emitHostDiagEvent(s, level, 'input', message);
+        }
+      }
+    });
   }
 
   async startServer(): Promise<number> {
@@ -1204,6 +1218,7 @@ export class SessionManager extends EventEmitter {
     message: string
   ): void {
     const ts = Date.now();
+    this.hooks.onDiagLog?.('local', level, category, `[sid=${session.summary.sessionId.slice(0, 8)}] ${message}`);
     this.emit('diag-telemetry', {
       sessionId: session.summary.sessionId,
       events: [{ ts, side: 'local' as const, level, category, message }],
@@ -1421,10 +1436,14 @@ export class SessionManager extends EventEmitter {
       }
 
       case MessageType.DiagTelemetry: {
+        const events = Array.isArray(frame.meta.events) ? (frame.meta.events as SessionDiagEntry[]) : [];
+        for (const ev of events) {
+          this.hooks.onDiagLog?.('remote', ev.level, ev.category, `[sid=${sid.slice(0, 8)}] ${ev.message}`);
+        }
         this.emit('diag-telemetry', {
           sessionId: sid,
           hostStats: frame.meta.hostStats as HostDiagStats | undefined,
-          events: Array.isArray(frame.meta.events) ? (frame.meta.events as SessionDiagEntry[]) : [],
+          events,
         });
         break;
       }
@@ -1571,29 +1590,50 @@ export class SessionManager extends EventEmitter {
       }
 
       case MessageType.KeyInput: {
-        if (session.summary.role === 'host' && cap.controlInput) {
-          const ev = frame.meta as unknown as KeyInputEvent;
-          this.osBridge.injectKey(ev);
-          if (
-            cap.accessClipboard &&
-            ev.kind === 'down' &&
-            (ev.ctrl || ev.meta) &&
-            (ev.code === 'KeyC' ||
-              ev.code === 'KeyX' ||
-              ev.key.toLowerCase() === 'c' ||
-              ev.key.toLowerCase() === 'x')
-          ) {
-            this.scheduleQuickClipboardSync();
-          }
+        const ev = frame.meta as unknown as KeyInputEvent;
+        if (session.summary.role !== 'host' || !cap.controlInput) {
+          this.emitHostDiagEvent(
+            session,
+            'warn',
+            'input',
+            `Host dropped KeyInput ${ev.kind} ${ev.code} (role=${session.summary.role} controlInput=${cap.controlInput})`
+          );
+          break;
+        }
+        this.hooks.onDiagLog?.(
+          'main',
+          'info',
+          'input',
+          `Host recv KeyInput ${ev.kind} code=${ev.code} key=${ev.key} ctrl=${ev.ctrl ? 1 : 0} alt=${ev.alt ? 1 : 0} shift=${ev.shift ? 1 : 0} meta=${ev.meta ? 1 : 0} swap=${ev.swapCmdCtrl ? 1 : 0} mode=${ev.mode}`
+        );
+        this.osBridge.injectKey(ev);
+        if (
+          cap.accessClipboard &&
+          ev.kind === 'down' &&
+          (ev.ctrl || ev.meta) &&
+          (ev.code === 'KeyC' ||
+            ev.code === 'KeyX' ||
+            ev.key.toLowerCase() === 'c' ||
+            ev.key.toLowerCase() === 'x')
+        ) {
+          this.scheduleQuickClipboardSync();
         }
         break;
       }
 
       case MessageType.SpecialKey: {
-        if (session.summary.role === 'host' && cap.controlInput) {
-          const action = frame.meta.action as SpecialKeyAction;
-          this.osBridge.injectSpecialKey(action);
+        const action = frame.meta.action as SpecialKeyAction;
+        if (session.summary.role !== 'host' || !cap.controlInput) {
+          this.emitHostDiagEvent(
+            session,
+            'warn',
+            'input',
+            `Host dropped SpecialKey ${action} (role=${session.summary.role} controlInput=${cap.controlInput})`
+          );
+          break;
         }
+        this.emitHostDiagEvent(session, 'info', 'input', `Host recv SpecialKey ${action}`);
+        this.osBridge.injectSpecialKey(action);
         break;
       }
 
@@ -2189,25 +2229,46 @@ export class SessionManager extends EventEmitter {
 
   sendKeyInput(sessionId: string, ev: KeyInputEvent): void {
     const s = this.sessions.get(sessionId);
-    if (!s || s.summary.role !== 'controller' || !s.summary.capabilities.controlInput) return;
-    let clipboardPushed = false;
+    if (!s || s.summary.role !== 'controller' || !s.summary.capabilities.controlInput) {
+      this.hooks.onDiagLog?.(
+        'main',
+        'warn',
+        'input',
+        `Controller dropped sendKeyInput ${ev.kind} ${ev.code} (hasSession=${Boolean(s)} role=${s?.summary.role ?? 'none'} controlInput=${s?.summary.capabilities.controlInput ?? false})`
+      );
+      return;
+    }
     if (
       s.summary.capabilities.accessClipboard &&
       ev.kind === 'down' &&
       (ev.ctrl || ev.meta) &&
       (ev.code === 'KeyV' || ev.key.toLowerCase() === 'v')
     ) {
-      clipboardPushed = this.syncClipboardNow();
+      this.syncClipboardNow();
     }
-    // If we just pushed a clipboard frame over TCP right before Ctrl/Cmd+V, keep this KeyInput on TCP too
-    // so the remote host applies the clipboard update strictly before executing Paste.
-    if (!clipboardPushed && s.udpChannel?.isConnected() && s.udpChannel.sendFrame(MessageType.KeyInput, ev)) return;
+    // Always deliver keyboard events over reliable, strictly ordered TLS TCP (FramePriority.Input)
+    // so modifier/key sequences can never be dropped or reordered by UDP P2P.
+    this.hooks.onDiagLog?.(
+      'main',
+      'info',
+      'input',
+      `Controller tx KeyInput TCP ${ev.kind} code=${ev.code} ctrl=${ev.ctrl ? 1 : 0} alt=${ev.alt ? 1 : 0} shift=${ev.shift ? 1 : 0} meta=${ev.meta ? 1 : 0} swap=${ev.swapCmdCtrl ? 1 : 0}`
+    );
     s.writer.enqueue(MessageType.KeyInput, ev);
   }
 
   sendSpecialKey(sessionId: string, action: SpecialKeyAction): void {
     const s = this.sessions.get(sessionId);
-    if (!s || s.summary.role !== 'controller' || !s.summary.capabilities.controlInput) return;
+    if (!s || s.summary.role !== 'controller' || !s.summary.capabilities.controlInput) {
+      this.hooks.onDiagLog?.(
+        'main',
+        'warn',
+        'input',
+        `Controller dropped sendSpecialKey ${action} (hasSession=${Boolean(s)} role=${s?.summary.role ?? 'none'} controlInput=${s?.summary.capabilities.controlInput ?? false})`
+      );
+      return;
+    }
+    this.hooks.onDiagLog?.('main', 'info', 'input', `Controller tx SpecialKey TCP ${action}`);
     s.writer.enqueue(MessageType.SpecialKey, { action });
   }
 

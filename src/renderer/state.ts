@@ -83,7 +83,7 @@ export interface SessionUiState {
   congested: boolean;
   hostDiag?: HostDiagStats;
   diagLogs: SessionDiagEntry[];
-  diagFilter: 'all' | 'local' | 'remote' | 'warn';
+  diagFilter: 'all' | 'local' | 'remote' | 'input' | 'warn';
   lastFpsDropLogMs: number;
   lastRttWarnLogMs: number;
   canvasWidth: number;

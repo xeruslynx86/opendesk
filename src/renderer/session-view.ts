@@ -126,8 +126,16 @@ export function appendSessionDiag(
     category: entry.category,
     message: entry.message,
   });
-  if (session.diagLogs.length > 250) {
-    session.diagLogs.splice(0, session.diagLogs.length - 250);
+  if (session.diagLogs.length > 400) {
+    session.diagLogs.splice(0, session.diagLogs.length - 400);
+  }
+  if (entry.side === 'local') {
+    window.opendesk.logDiag({
+      side: 'local',
+      level: entry.level,
+      category: entry.category,
+      message: entry.message,
+    });
   }
   updateDiagDrawerDom(session);
 }
@@ -147,8 +155,8 @@ export function applyRemoteDiagTelemetry(
     for (const ev of events) {
       session.diagLogs.push(ev);
     }
-    if (session.diagLogs.length > 250) {
-      session.diagLogs.splice(0, session.diagLogs.length - 250);
+    if (session.diagLogs.length > 400) {
+      session.diagLogs.splice(0, session.diagLogs.length - 400);
     }
   }
   updateDiagDrawerDom(session);
@@ -190,6 +198,7 @@ function renderDiagLogRowsHtml(session: SessionUiState): string {
   const filtered = session.diagLogs.filter((e) => {
     if (session.diagFilter === 'local') return e.side === 'local';
     if (session.diagFilter === 'remote') return e.side === 'remote';
+    if (session.diagFilter === 'input') return e.category === 'input';
     if (session.diagFilter === 'warn') return e.level === 'warn' || e.level === 'error';
     return true;
   });
@@ -244,16 +253,62 @@ function installGlobalSessionListeners(): void {
     rerender();
   });
 
+  const describeEl = (el: EventTarget | null): string => {
+    if (!(el instanceof HTMLElement)) return String(el);
+    return `${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''}`;
+  };
+
   // Global keyboard forwarding while viewing an active remote desktop session:
   // Clicking toolbar buttons (M1/M2, Quality, Pin, etc.) will NEVER hijack typing into app shortcuts!
   const handleGlobalKey = (kind: 'down' | 'up') => (ev: KeyboardEvent) => {
     const ctx = activeControllerCtx;
-    if (!ctx || !ctx.canvas.isConnected) return;
+    if (!ctx) {
+      if (kind === 'down') {
+        window.opendesk.logDiag({
+          side: 'local',
+          level: 'warn',
+          category: 'input',
+          message: `Key ${kind} ${ev.code} dropped: activeControllerCtx is null`,
+        });
+      }
+      return;
+    }
+    if (!ctx.canvas.isConnected) {
+      if (kind === 'down') {
+        appendSessionDiag(ctx.session, {
+          side: 'local',
+          level: 'warn',
+          category: 'input',
+          message: `Key ${kind} ${ev.code} dropped: canvas disconnected from DOM`,
+        });
+      }
+      return;
+    }
     if (ctx.session.summary.role !== 'controller' || ctx.session.summary.mode !== 'desktop') return;
-    if (isLocalEditableTarget(ev.target) || isLocalEditableTarget(document.activeElement)) return;
+    if (isLocalEditableTarget(ev.target) || isLocalEditableTarget(document.activeElement)) {
+      if (kind === 'down') {
+        appendSessionDiag(ctx.session, {
+          side: 'local',
+          level: 'info',
+          category: 'input',
+          message: `Key ${kind} ${ev.code} passed to local input (target=${describeEl(ev.target)} active=${describeEl(document.activeElement)})`,
+        });
+      }
+      return;
+    }
 
     // Never hijack typing into a modal dialog (consent, password prompt, etc.)
-    if (document.querySelector('.modal-backdrop')) return;
+    if (document.querySelector('.modal-backdrop')) {
+      if (kind === 'down') {
+        appendSessionDiag(ctx.session, {
+          side: 'local',
+          level: 'info',
+          category: 'input',
+          message: `Key ${kind} ${ev.code} passed to open modal`,
+        });
+      }
+      return;
+    }
 
     // If a toolbar button happened to hold focus, blur it and focus the canvas cleanly
     const activeEl = document.activeElement;
@@ -276,12 +331,25 @@ function installGlobalSessionListeners(): void {
       (ev.code === 'ArrowLeft' || ev.code === 'ArrowRight')
     ) {
       if (kind === 'down' && !ev.repeat) {
-        void window.opendesk.sendSpecialKey(
-          ctx.session.summary.sessionId,
-          ev.code === 'ArrowLeft' ? 'desktop-left' : 'desktop-right'
-        );
+        const act = ev.code === 'ArrowLeft' ? 'desktop-left' : 'desktop-right';
+        appendSessionDiag(ctx.session, {
+          side: 'local',
+          level: 'info',
+          category: 'input',
+          message: `UI atomic shortcut ${ev.code} (ctrl=1 meta=1) -> special:${act}`,
+        });
+        void window.opendesk.sendSpecialKey(ctx.session.summary.sessionId, act);
       }
       return;
+    }
+
+    if (kind === 'down' || ev.code.startsWith('Meta') || ev.code.startsWith('Control') || ev.code.startsWith('Alt') || ev.code.startsWith('Shift')) {
+      appendSessionDiag(ctx.session, {
+        side: 'local',
+        level: 'info',
+        category: 'input',
+        message: `UI key ${kind} code=${ev.code} key=${ev.key} ctrl=${ev.ctrlKey ? 1 : 0} alt=${ev.altKey ? 1 : 0} shift=${ev.shiftKey ? 1 : 0} meta=${ev.metaKey ? 1 : 0} swap=${ctx.session.swapCmdCtrl ? 1 : 0} mode=${ctx.session.keyboardMode}`,
+      });
     }
 
     window.opendesk.sendKey(ctx.session.summary.sessionId, {
@@ -298,18 +366,24 @@ function installGlobalSessionListeners(): void {
     });
   };
 
-  const releaseRemoteKeys = () => {
+  const releaseRemoteKeys = (reason: string) => {
     const ctx = activeControllerCtx;
     if (!ctx || !ctx.canvas.isConnected) return;
     if (ctx.session.summary.role !== 'controller' || ctx.session.summary.mode !== 'desktop') return;
+    appendSessionDiag(ctx.session, {
+      side: 'local',
+      level: 'info',
+      category: 'input',
+      message: `UI ${reason} -> sendSpecialKey(release-keys)`,
+    });
     void window.opendesk.sendSpecialKey(ctx.session.summary.sessionId, 'release-keys');
   };
 
   window.addEventListener('keydown', handleGlobalKey('down'), true);
   window.addEventListener('keyup', handleGlobalKey('up'), true);
-  window.addEventListener('blur', releaseRemoteKeys);
+  window.addEventListener('blur', () => releaseRemoteKeys('window.blur'));
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) releaseRemoteKeys();
+    if (document.hidden) releaseRemoteKeys('document.hidden');
   });
 }
 
@@ -883,7 +957,8 @@ function renderDrawerContent(session: SessionUiState, state: AppState, rerender:
         <div class="drawer-header">
           <span>${icon('activity', 14)} Live Dual-End Diagnostics</span>
           <div style="display:flex;gap:4px;align-items:center;">
-            <button tabindex="-1" id="diag-copy-${sid}" class="btn-sm" title="Copy diagnostic report to clipboard">${icon('copy', 12)} Copy</button>
+            <button tabindex="-1" id="diag-open-logs-${sid}" class="btn-sm" title="Open opendesk-diag.log folder">Log File</button>
+            <button tabindex="-1" id="diag-copy-${sid}" class="btn-sm" title="Copy diagnostic report + file log tail to clipboard">${icon('copy', 12)} Copy</button>
             <button tabindex="-1" id="diag-clear-${sid}" class="btn-sm" title="Clear log">Clear</button>
             <button tabindex="-1" class="iconbtn drawer-close" title="Close">${icon('close', 14)}</button>
           </div>
@@ -894,11 +969,12 @@ function renderDrawerContent(session: SessionUiState, state: AppState, rerender:
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
             <span class="eyebrow">Event Log (Both Ends)</span>
-            <div style="display:flex;gap:4px;">
+            <div style="display:flex;gap:4px;flex-wrap:wrap;">
               <button tabindex="-1" class="chip diag-filter-chip ${session.diagFilter === 'all' ? 'is-on' : ''}" data-filter="all">All</button>
+              <button tabindex="-1" class="chip diag-filter-chip ${session.diagFilter === 'input' ? 'is-on' : ''}" data-filter="input">Input</button>
               <button tabindex="-1" class="chip diag-filter-chip ${session.diagFilter === 'local' ? 'is-on' : ''}" data-filter="local">Local</button>
               <button tabindex="-1" class="chip diag-filter-chip ${session.diagFilter === 'remote' ? 'is-on' : ''}" data-filter="remote">Host</button>
-              <button tabindex="-1" class="chip diag-filter-chip ${session.diagFilter === 'warn' ? 'is-on' : ''}" data-filter="warn">Warnings</button>
+              <button tabindex="-1" class="chip diag-filter-chip ${session.diagFilter === 'warn' ? 'is-on' : ''}" data-filter="warn">Warn</button>
             </div>
           </div>
           <div id="diag-logs-${sid}" class="diag-log-list">
@@ -2021,6 +2097,11 @@ function wireDrawerEvents(container: HTMLElement, session: SessionUiState, reren
     });
   });
 
+  container.querySelector(`#diag-open-logs-${sid}`)?.addEventListener('click', async () => {
+    const res = await window.opendesk.openLogsDir();
+    showToast(`Opened logs: ${res.logPath}`, 'info');
+  });
+
   container.querySelector(`#diag-clear-${sid}`)?.addEventListener('click', () => {
     session.diagLogs = [];
     updateDiagDrawerDom(session);
@@ -2029,18 +2110,21 @@ function wireDrawerEvents(container: HTMLElement, session: SessionUiState, reren
   container.querySelector(`#diag-copy-${sid}`)?.addEventListener('click', async () => {
     const health = classifyStreamHealth(session);
     const host = session.hostDiag;
+    const fileLog = await window.opendesk.readDiagLog(250).catch(() => ({ logPath: '', logsDir: '', tail: '' }));
     const header = [
       `OpenDesk Dual-End Diagnostics Report (${new Date().toISOString()})`,
-      `Peer: ${session.summary.peerAlias} (${session.summary.peerId}) · Role: ${session.summary.role}`,
+      `Peer: ${session.summary.peerAlias} (${session.summary.peerId}) · Role: ${session.summary.role} · PeerOS: ${session.summary.peerOs} · LocalOS: ${activeControllerCtx?.state.platform ?? 'unknown'}`,
+      `Input Settings: swapCmdCtrl=${session.swapCmdCtrl} mode=${session.keyboardMode} controlInput=${session.summary.capabilities.controlInput}`,
       `Status: ${health.label} — ${health.detail}`,
       `Local: ${session.fps}/${session.targetFps} FPS, RTT ${session.rttMs} ms, Link ${session.transportMode}, Quality ${session.qualityPreset}, Codec ${session.activeCodecLabel || session.codecMode}, MaxGap ${Math.round(session.maxFrameGapMs)} ms, DecQueue ${session.decodeQueueSize}`,
       host
         ? `Host: ${host.captureFps}/${host.targetFps} FPS, ${host.width}x${host.height} ${host.codec}, Bitrate ${host.bitrateKbps} kbps (${Math.round(host.adaptiveFactor * 100)}%), EncQueue ${host.encodeQueueSize} (${host.encoderDroppedFrames} skip), SocketQueue ${Math.round(host.socketQueueBytes / 1024)} KB, NetDrops ${host.droppedVideoFrames}`
         : 'Host: telemetry not received yet',
-      '--- Events ---',
+      '--- Live Dual-End Events ---',
       ...session.diagLogs.map(
-        (e) => `[${formatDiagTime(e.ts)}] [${e.side.toUpperCase()}] [${e.level.toUpperCase()}] ${e.message}`
+        (e) => `[${formatDiagTime(e.ts)}] [${e.side.toUpperCase()}] [${e.level.toUpperCase()}][${e.category}] ${e.message}`
       ),
+      ...(fileLog.tail ? [`--- Local File Log (${fileLog.logPath}) ---`, fileLog.tail] : []),
     ].join('\n');
     try {
       await navigator.clipboard.writeText(header);

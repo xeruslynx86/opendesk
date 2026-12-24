@@ -27,6 +27,7 @@ import { parseSameUserProofFilename, parseTailscaleStatusJson } from '../src/tra
 import { compareSemver } from '../src/domain/version';
 import { extractZipBufferToDir, resolveActiveLiveBundle } from '../src/integrations/updater';
 import { OpenDeskStore, SecretCipher } from '../src/persistence/store';
+import { DiagFileLogger } from '../src/persistence/diag-logger';
 import { computeWin32PhysicalPoint, Win32InputBridge } from '../src/platform/win32-bridge';
 import { classifyMessagePriority, FramePriority, PrioritySocketWriter } from '../src/transport/priority-writer';
 import { renderAnsiToHtml } from '../src/renderer/terminal-renderer';
@@ -767,6 +768,20 @@ test('Win32KeyTracker self-heals stuck Win/Ctrl modifiers and matches KU/KK keyu
   // releaseAll() flushes everything and emits OS-level release-all (RK)
   const flushed = tracker.releaseAll();
   assert.equal(flushed[flushed.length - 1].kind, 'release-all');
+});
+
+test('DiagFileLogger writes and tails structured diagnostic entries', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opendesk-diaglog-test-'));
+  try {
+    const logger = new DiagFileLogger(dir);
+    logger.write('main', 'info', 'input', 'Win32Bridge READY elevated=True');
+    logger.write('remote', 'error', 'input', 'SendInput sent=0 err=5 fg=Taskmgr');
+    const tail = logger.readTail(10);
+    assert.ok(tail.includes('[MAIN][INFO][input] Win32Bridge READY elevated=True'));
+    assert.ok(tail.includes('[REMOTE][ERROR][input] SendInput sent=0 err=5 fg=Taskmgr'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 

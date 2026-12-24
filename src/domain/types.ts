@@ -422,7 +422,7 @@ export interface SessionDiagEntry {
   ts: number;
   side: 'local' | 'remote';
   level: 'info' | 'warn' | 'error';
-  category: 'fps' | 'network' | 'encoder' | 'display' | 'session';
+  category: 'fps' | 'network' | 'encoder' | 'display' | 'session' | 'input';
   message: string;
 }
 

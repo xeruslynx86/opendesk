@@ -5,13 +5,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { DisplayInfo, KeyInputEvent, MouseInputEvent, SpecialKeyAction } from '../domain/types';
 import { Win32KeyCommand, Win32KeyTracker } from '../domain/keymap';
+import type { BridgeDiagHandler } from './os-bridge';
 
 const WIN32_HELPER_PS1 = `
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -TypeDefinition @"
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Threading;
 
 public static class OpenDeskWin32 {
@@ -54,6 +58,12 @@ public static class OpenDeskWin32 {
 
     [DllImport("user32.dll")]
     public static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
     [DllImport("user32.dll")]
     public static extern int GetSystemMetrics(int nIndex);
@@ -256,7 +266,35 @@ public static class OpenDeskWin32 {
         SendInput(1, inputs, INPUT_SIZE);
     }
 
-    public static void KeyEvent(ushort vk, ushort scan, uint flags) {
+    public static string GetForegroundProcessName() {
+        try {
+            IntPtr hwnd = GetForegroundWindow();
+            if (hwnd == IntPtr.Zero) return "none";
+            uint pid = 0;
+            GetWindowThreadProcessId(hwnd, out pid);
+            if (pid == 0) return "pid0";
+            using (Process p = Process.GetProcessById((int)pid)) {
+                return p.ProcessName;
+            }
+        } catch {
+            return "unknown";
+        }
+    }
+
+    public static string GetModifierSnapshot() {
+        List<string> active = new List<string>();
+        if ((GetAsyncKeyState(0x5B) & 0x8000) != 0) active.Add("LW");
+        if ((GetAsyncKeyState(0x5C) & 0x8000) != 0) active.Add("RW");
+        if ((GetAsyncKeyState(0xA2) & 0x8000) != 0) active.Add("LC");
+        if ((GetAsyncKeyState(0xA3) & 0x8000) != 0) active.Add("RC");
+        if ((GetAsyncKeyState(0xA4) & 0x8000) != 0) active.Add("LA");
+        if ((GetAsyncKeyState(0xA5) & 0x8000) != 0) active.Add("RA");
+        if ((GetAsyncKeyState(0xA0) & 0x8000) != 0) active.Add("LS");
+        if ((GetAsyncKeyState(0xA1) & 0x8000) != 0) active.Add("RS");
+        return active.Count == 0 ? "none" : string.Join(",", active.ToArray());
+    }
+
+    public static uint KeyEvent(ushort vk, ushort scan, uint flags, out int err) {
         ushort resolvedScan = scan;
         if (resolvedScan == 0 && vk > 0 && (flags & KEYEVENTF_UNICODE) == 0) {
             resolvedScan = (ushort)MapVirtualKeyW(vk, 0);
@@ -266,49 +304,66 @@ public static class OpenDeskWin32 {
         inputs[0].U.ki.wVk = vk;
         inputs[0].U.ki.wScan = resolvedScan;
         inputs[0].U.ki.dwFlags = flags;
-        SendInput(1, inputs, INPUT_SIZE);
+        uint sent = SendInput(1, inputs, INPUT_SIZE);
+        err = sent == 0 ? Marshal.GetLastWin32Error() : 0;
+        return sent;
     }
 
-    public static void KeyUnicode(ushort ch, bool up) {
+    public static uint KeyUnicode(ushort ch, bool up, out int err) {
         INPUT[] inputs = new INPUT[1];
         inputs[0].type = INPUT_KEYBOARD;
         inputs[0].U.ki.wVk = 0;
         inputs[0].U.ki.wScan = ch;
         inputs[0].U.ki.dwFlags = KEYEVENTF_UNICODE | (up ? KEYEVENTF_KEYUP : 0);
-        SendInput(1, inputs, INPUT_SIZE);
+        uint sent = SendInput(1, inputs, INPUT_SIZE);
+        err = sent == 0 ? Marshal.GetLastWin32Error() : 0;
+        return sent;
     }
 
     public static void KeyCombo(ushort[] vks) {
-        foreach (var vk in vks) KeyEvent(vk, 0, 0);
-        for (int i = vks.Length - 1; i >= 0; i--) KeyEvent(vks[i], 0, KEYEVENTF_KEYUP);
+        int err;
+        foreach (var vk in vks) KeyEvent(vk, 0, 0, out err);
+        for (int i = vks.Length - 1; i >= 0; i--) KeyEvent(vks[i], 0, KEYEVENTF_KEYUP, out err);
     }
 
-    public static void KeyComboExt(ushort[] vks, bool[] exts, int holdMs) {
+    public static uint KeyComboExt(ushort[] vks, bool[] exts, int holdMs, out int lastErr) {
+        uint totalSent = 0;
+        lastErr = 0;
+        int err;
         for (int i = 0; i < vks.Length; i++) {
             uint flags = (i < exts.Length && exts[i]) ? KEYEVENTF_EXTENDEDKEY : 0;
-            KeyEvent(vks[i], 0, flags);
+            uint s = KeyEvent(vks[i], 0, flags, out err);
+            totalSent += s;
+            if (err != 0) lastErr = err;
         }
         if (holdMs > 0) Thread.Sleep(holdMs);
         for (int i = vks.Length - 1; i >= 0; i--) {
             uint flags = KEYEVENTF_KEYUP | ((i < exts.Length && exts[i]) ? KEYEVENTF_EXTENDEDKEY : 0);
-            KeyEvent(vks[i], 0, flags);
+            uint s = KeyEvent(vks[i], 0, flags, out err);
+            totalSent += s;
+            if (err != 0) lastErr = err;
         }
+        return totalSent;
     }
 
-    public static void ReleaseAllModifiers() {
+    public static int ReleaseAllModifiers() {
         ushort[] mods = new ushort[] { 0x5B, 0x5C, 0xA2, 0xA3, 0xA4, 0xA5, 0xA0, 0xA1, 0x11, 0x12, 0x10 };
         bool winWasDown = ((GetAsyncKeyState(0x5B) & 0x8000) != 0) || ((GetAsyncKeyState(0x5C) & 0x8000) != 0);
+        int err;
+        int count = 0;
         if (winWasDown) {
             // Suppress Start Menu popup when releasing a stuck Windows key
-            KeyEvent(0xFF, 0, 0);
-            KeyEvent(0xFF, 0, KEYEVENTF_KEYUP);
+            KeyEvent(0xFF, 0, 0, out err);
+            KeyEvent(0xFF, 0, KEYEVENTF_KEYUP, out err);
         }
         foreach (var vk in mods) {
             if ((GetAsyncKeyState(vk) & 0x8000) != 0) {
                 bool ext = (vk == 0x5B || vk == 0x5C || vk == 0xA3 || vk == 0xA5);
-                KeyEvent(vk, 0, KEYEVENTF_KEYUP | (ext ? KEYEVENTF_EXTENDEDKEY : 0));
+                KeyEvent(vk, 0, KEYEVENTF_KEYUP | (ext ? KEYEVENTF_EXTENDEDKEY : 0), out err);
+                count++;
             }
         }
+        return count;
     }
 
     private static int ParseInt(string s) {
@@ -318,7 +373,14 @@ public static class OpenDeskWin32 {
 
     public static void RunLoop() {
         EnablePerMonitorDpi();
-        ReleaseAllModifiers();
+        int initialReleased = ReleaseAllModifiers();
+        bool isElevated = false;
+        try {
+            using (WindowsIdentity id = WindowsIdentity.GetCurrent()) {
+                isElevated = new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+            }
+        } catch {}
+        Console.Out.WriteLine("INFO:Win32 helper started elevated=" + isElevated + " pid=" + Process.GetCurrentProcess().Id + " initialReleasedMods=" + initialReleased + " mods=" + GetModifierSnapshot());
         Console.Out.WriteLine("READY");
         Console.Out.Flush();
 
@@ -353,42 +415,59 @@ public static class OpenDeskWin32 {
                 } else if (op == "HW" && p.Length >= 2) {
                     MouseButton(MOUSEEVENTF_HWHEEL, unchecked((uint)ParseInt(p[1])));
                 } else if (op == "KU" && p.Length >= 3) {
-                    KeyUnicode((ushort)ParseInt(p[1]), p[2] == "1");
+                    ushort ch = (ushort)ParseInt(p[1]);
+                    bool up = p[2] == "1";
+                    int err;
+                    uint sent = KeyUnicode(ch, up, out err);
+                    if (sent == 0 || !up) {
+                        Console.Out.WriteLine((sent == 0 ? "ERR:" : "LOG:") + "KU ch=" + ch + " up=" + (up ? 1 : 0) + " sent=" + sent + " err=" + err + " fg=" + GetForegroundProcessName() + " mods=" + GetModifierSnapshot());
+                        Console.Out.Flush();
+                    }
                 } else if (op == "KK" && p.Length >= 6) {
                     ushort vk = (ushort)ParseInt(p[1]);
                     ushort scan = (ushort)ParseInt(p[2]);
                     bool ext = p[3] == "1";
                     bool useScan = p[4] == "1";
                     bool up = p[5] == "1";
+                    uint sent = 0;
+                    int err = 0;
                     if (useScan && scan > 0) {
                         uint flags = KEYEVENTF_SCANCODE | (ext ? KEYEVENTF_EXTENDEDKEY : 0) | (up ? KEYEVENTF_KEYUP : 0);
-                        KeyEvent(0, scan, flags);
+                        sent = KeyEvent(0, scan, flags, out err);
                     } else if (vk > 0) {
                         uint flags = (ext ? KEYEVENTF_EXTENDEDKEY : 0) | (up ? KEYEVENTF_KEYUP : 0);
-                        KeyEvent(vk, scan, flags);
+                        sent = KeyEvent(vk, scan, flags, out err);
                     }
+                    Console.Out.WriteLine((sent == 0 ? "ERR:" : "LOG:") + "KK vk=0x" + vk.ToString("X2") + " scan=0x" + scan.ToString("X2") + " ext=" + (ext ? 1 : 0) + " up=" + (up ? 1 : 0) + " sent=" + sent + " err=" + err + " fg=" + GetForegroundProcessName() + " mods=" + GetModifierSnapshot());
+                    Console.Out.Flush();
                 } else if (op == "RK") {
-                    ReleaseAllModifiers();
+                    int rel = ReleaseAllModifiers();
+                    Console.Out.WriteLine("LOG:RK released=" + rel + " fg=" + GetForegroundProcessName() + " mods=" + GetModifierSnapshot());
+                    Console.Out.Flush();
                 } else if (op == "SP" && p.Length >= 2) {
+                    int spErr = 0;
+                    uint spSent = 0;
                     switch (p[1]) {
                         case "ctrl-alt-del": try { SendSAS(false); } catch {} break;
                         case "alt-tab":      KeyCombo(new ushort[] { 0x12, 0x09 }); break;
-                        case "win-cmd":      KeyComboExt(new ushort[] { 0x5B }, new bool[] { true }, 15); break;
-                        case "print-screen": KeyComboExt(new ushort[] { 0x2C }, new bool[] { true }, 15); break;
+                        case "win-cmd":      spSent = KeyComboExt(new ushort[] { 0x5B }, new bool[] { true }, 15, out spErr); break;
+                        case "print-screen": spSent = KeyComboExt(new ushort[] { 0x2C }, new bool[] { true }, 15, out spErr); break;
                         case "lock-screen":  LockWorkStation(); break;
                         case "task-manager": KeyCombo(new ushort[] { 0x11, 0x10, 0x1B }); break;
                         case "desktop-left":
                             ReleaseAllModifiers();
-                            KeyComboExt(new ushort[] { 0x5B, 0xA2, 0x25 }, new bool[] { true, false, true }, 25);
+                            spSent = KeyComboExt(new ushort[] { 0x5B, 0xA2, 0x25 }, new bool[] { true, false, true }, 25, out spErr);
                             break;
                         case "desktop-right":
                             ReleaseAllModifiers();
-                            KeyComboExt(new ushort[] { 0x5B, 0xA2, 0x27 }, new bool[] { true, false, true }, 25);
+                            spSent = KeyComboExt(new ushort[] { 0x5B, 0xA2, 0x27 }, new bool[] { true, false, true }, 25, out spErr);
                             break;
                         case "release-keys":
                             ReleaseAllModifiers();
                             break;
                     }
+                    Console.Out.WriteLine((spErr != 0 ? "ERR:" : "LOG:") + "SP act=" + p[1] + " sent=" + spSent + " err=" + spErr + " fg=" + GetForegroundProcessName() + " mods=" + GetModifierSnapshot());
+                    Console.Out.Flush();
                 } else if (op == "BL" && p.Length >= 2) {
                     BlockInput(p[1] == "1");
                 } else if (op == "SR" && p.Length >= 5) {
@@ -436,8 +515,18 @@ export class Win32InputBridge {
   private resolutionAdapted = false;
   private pendingRes = new Map<string, (res: { ok: boolean; width?: number; height?: number; message?: string }) => void>();
   private stdoutBuf = '';
+  private stderrBuf = '';
   private scriptPath: string | null = null;
   private readonly keyTracker = new Win32KeyTracker();
+  private diagHandler: BridgeDiagHandler | null = null;
+
+  setDiagHandler(handler: BridgeDiagHandler | null): void {
+    this.diagHandler = handler;
+  }
+
+  private emitDiag(level: 'info' | 'warn' | 'error', message: string): void {
+    this.diagHandler?.(level, message);
+  }
 
   ensureHelperScriptPath(): string {
     if (this.scriptPath && fs.existsSync(this.scriptPath)) {
@@ -505,12 +594,23 @@ export class Win32InputBridge {
       return;
     }
 
-    this.proc.stdin.on('error', () => {
-      // Ignore EPIPE if helper exits while stdin is being flushed
+    this.proc.stdin.on('error', (err) => {
+      this.emitDiag('warn', `[Win32Bridge] stdin error: ${err.message}`);
     });
 
-    this.proc.on('error', () => {
+    this.proc.on('error', (err) => {
+      this.emitDiag('error', `[Win32Bridge] process error: ${err.message}`);
       this.resetProcessState('Win32 helper process error');
+    });
+
+    this.proc.stderr.on('data', (chunk: Buffer) => {
+      this.stderrBuf += chunk.toString('utf8');
+      while (this.stderrBuf.includes('\n')) {
+        const idx = this.stderrBuf.indexOf('\n');
+        const line = this.stderrBuf.slice(0, idx).trim();
+        this.stderrBuf = this.stderrBuf.slice(idx + 1);
+        if (line) this.emitDiag('error', `[Win32Bridge stderr] ${line}`);
+      }
     });
 
     this.proc.stdout.on('data', (chunk: Buffer) => {
@@ -521,10 +621,18 @@ export class Win32InputBridge {
         this.stdoutBuf = this.stdoutBuf.slice(idx + 1);
         if (line === 'READY') {
           this.ready = true;
+          const queuedCount = this.queue.length;
           for (const queued of this.queue) {
             this.proc?.stdin.write(queued);
           }
           this.queue = [];
+          this.emitDiag('info', `[Win32Bridge] READY (flushed ${queuedCount} queued cmds)`);
+        } else if (line.startsWith('INFO:')) {
+          this.emitDiag('info', `[Win32Bridge] ${line.slice(5)}`);
+        } else if (line.startsWith('LOG:')) {
+          this.emitDiag('info', `[Win32Bridge] ${line.slice(4)}`);
+        } else if (line.startsWith('ERR:')) {
+          this.emitDiag('error', `[Win32Bridge] ${line.slice(4)}`);
         } else if (line.startsWith('RES:')) {
           const parts = line.split(':');
           const reqId = parts[1];
@@ -545,7 +653,8 @@ export class Win32InputBridge {
       }
     });
 
-    this.proc.on('exit', () => {
+    this.proc.on('exit', (code, signal) => {
+      this.emitDiag('warn', `[Win32Bridge] exited code=${code ?? 'null'} signal=${signal ?? 'none'}`);
       this.resetProcessState('Win32 helper exited');
     });
   }

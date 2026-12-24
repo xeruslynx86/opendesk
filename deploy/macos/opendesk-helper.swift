@@ -368,6 +368,7 @@ func handleCommand(_ cmd: InputCommand) {
     }
 }
 
+print("INFO:axTrusted=\(AXIsProcessTrusted())")
 print("READY")
 fflush(stdout)
 

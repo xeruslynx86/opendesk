@@ -9,8 +9,11 @@ export interface DisplayResolutionResult {
   message?: string;
 }
 
+export type BridgeDiagHandler = (level: 'info' | 'warn' | 'error', message: string) => void;
+
 export interface OsInputBridge {
   start(): void;
+  setDiagHandler?(handler: BridgeDiagHandler | null): void;
   injectMouse(ev: MouseInputEvent, displays: DisplayInfo[]): void;
   injectKey(ev: KeyInputEvent): void;
   injectSpecialKey(action: SpecialKeyAction): void;

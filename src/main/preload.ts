@@ -190,6 +190,15 @@ const api = {
   getAuditLogs: () => ipcRenderer.invoke('opendesk:audit-logs'),
   exportAuditCsv: () => ipcRenderer.invoke('opendesk:export-audit-csv'),
   openDeployFolder: () => ipcRenderer.invoke('opendesk:open-deploy-folder'),
+  logDiag: (payload: {
+    side?: 'local' | 'remote' | 'main';
+    level: 'info' | 'warn' | 'error';
+    category: 'fps' | 'network' | 'encoder' | 'display' | 'session' | 'input';
+    message: string;
+  }) => ipcRenderer.send('opendesk:diag-log', payload),
+  openLogsDir: () => ipcRenderer.invoke('opendesk:open-logs-dir') as Promise<{ ok: boolean; logsDir: string; logPath: string }>,
+  readDiagLog: (maxLines = 250) =>
+    ipcRenderer.invoke('opendesk:read-diag-log', maxLines) as Promise<{ logPath: string; logsDir: string; tail: string }>,
 
   // Capture Worker Channels
   getCaptureSources: (withThumbnails = false) => ipcRenderer.invoke('opendesk:capture-sources', withThumbnails),
