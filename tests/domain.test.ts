@@ -20,7 +20,7 @@ import {
 import { renderQrSvg } from '../src/domain/qr';
 import { encodeFrame, FrameDecoder, MessageType } from '../src/domain/protocol';
 import { evaluateAcl, isExactAllowedRoot, isPathWithinAllowedDirs } from '../src/domain/security';
-import { applyCmdCtrlSwap, translateKeyForMac, translateKeyForWindows } from '../src/domain/keymap';
+import { applyCmdCtrlSwap, translateKeyForMac, translateKeyForWindows, Win32KeyTracker } from '../src/domain/keymap';
 import { buildMagicPacket } from '../src/domain/wol';
 import { parseCliArgs, parseOpenDeskTarget } from '../src/domain/uri';
 import { parseSameUserProofFilename, parseTailscaleStatusJson } from '../src/transport/tailscale-discovery';
@@ -640,6 +640,133 @@ test('TargetFps persists independently from qualityPreset and DiagTelemetry uses
     fs.rmSync(dir, { recursive: true, force: true });
   }
   assert.equal(classifyMessagePriority(MessageType.DiagTelemetry), FramePriority.Bulk);
+});
+
+test('Win32KeyTracker self-heals stuck Win/Ctrl modifiers and matches KU/KK keyup cleanly', () => {
+  const tracker = new Win32KeyTracker();
+
+  // Simulate Mac -> Windows holding Cmd+Ctrl (swapped) and dropping both keyups after Space/desktop switch
+  const d1 = tracker.process({
+    kind: 'down',
+    mode: 'translate',
+    key: 'Meta',
+    code: 'MetaLeft',
+    ctrl: false,
+    alt: false,
+    shift: false,
+    meta: true,
+    sourceOs: 'darwin',
+    swapCmdCtrl: true,
+  });
+  assert.equal(d1.length, 1);
+  assert.equal(d1[0].kind, 'kk');
+  if (d1[0].kind === 'kk') assert.equal(d1[0].vk, 0xa2); // VK_LCONTROL
+
+  const d2 = tracker.process({
+    kind: 'down',
+    mode: 'translate',
+    key: 'Control',
+    code: 'ControlLeft',
+    ctrl: true,
+    alt: false,
+    shift: false,
+    meta: true,
+    sourceOs: 'darwin',
+    swapCmdCtrl: true,
+  });
+  assert.equal(d2.length, 1);
+  if (d2[0].kind === 'kk') assert.equal(d2[0].vk, 0x5b); // VK_LWIN
+
+  // Now user types normal 'a' with NO modifiers held (keyups for MetaLeft & ControlLeft were dropped)
+  const typing = tracker.process({
+    kind: 'down',
+    mode: 'translate',
+    key: 'a',
+    code: 'KeyA',
+    ctrl: false,
+    alt: false,
+    shift: false,
+    meta: false,
+    sourceOs: 'darwin',
+    swapCmdCtrl: true,
+  });
+  // Must release BOTH stuck VK_LWIN (0x5b) and VK_LCONTROL (0xa2) BEFORE typing 'a'
+  const releasedVks = typing
+    .filter((c): c is Extract<typeof c, { kind: 'kk' }> => c.kind === 'kk' && c.up)
+    .map((c) => c.vk);
+  assert.ok(releasedVks.includes(0x5b));
+  assert.ok(releasedVks.includes(0xa2));
+  const lastCmd = typing[typing.length - 1];
+  assert.equal(lastCmd.kind, 'ku');
+  if (lastCmd.kind === 'ku') {
+    assert.equal(lastCmd.codeUnit, 'a'.charCodeAt(0));
+    assert.equal(lastCmd.up, false);
+  }
+
+  // Test Cmd+C where user releases Cmd BEFORE releasing C (must still emit KK VK_C UP, not KU 'c' UP)
+  tracker.process({
+    kind: 'down',
+    mode: 'translate',
+    key: 'Meta',
+    code: 'MetaLeft',
+    ctrl: false,
+    alt: false,
+    shift: false,
+    meta: true,
+    sourceOs: 'darwin',
+    swapCmdCtrl: true,
+  });
+  const cDown = tracker.process({
+    kind: 'down',
+    mode: 'translate',
+    key: 'c',
+    code: 'KeyC',
+    ctrl: false,
+    alt: false,
+    shift: false,
+    meta: true,
+    sourceOs: 'darwin',
+    swapCmdCtrl: true,
+  });
+  assert.ok(cDown.some((c) => c.kind === 'kk' && c.vk === 0x43 && !c.up));
+
+  // Release MetaLeft first (swapped -> ControlLeft up)
+  tracker.process({
+    kind: 'up',
+    mode: 'translate',
+    key: 'Meta',
+    code: 'MetaLeft',
+    ctrl: false,
+    alt: false,
+    shift: false,
+    meta: false,
+    sourceOs: 'darwin',
+    swapCmdCtrl: true,
+  });
+
+  // Now release KeyC (meta is now false) — must emit KK VK_C UP, never mismatched KU UP
+  const cUp = tracker.process({
+    kind: 'up',
+    mode: 'translate',
+    key: 'c',
+    code: 'KeyC',
+    ctrl: false,
+    alt: false,
+    shift: false,
+    meta: false,
+    sourceOs: 'darwin',
+    swapCmdCtrl: true,
+  });
+  assert.equal(cUp.length, 1);
+  assert.equal(cUp[0].kind, 'kk');
+  if (cUp[0].kind === 'kk') {
+    assert.equal(cUp[0].vk, 0x43);
+    assert.equal(cUp[0].up, true);
+  }
+
+  // releaseAll() flushes everything and emits OS-level release-all (RK)
+  const flushed = tracker.releaseAll();
+  assert.equal(flushed[flushed.length - 1].kind, 'release-all');
 });
 
 

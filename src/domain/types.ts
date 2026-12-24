@@ -127,6 +127,7 @@ export interface AppSettings {
   scalingMode: ScalingMode;
   keyboardMode: KeyboardMode;
   swapCmdCtrl?: boolean;
+  swapCmdCtrlAuto?: boolean;
   autoAdaptResolution?: boolean;
   colorDepth: ColorDepth;
   grayscale: boolean;
@@ -290,7 +291,10 @@ export type SpecialKeyAction =
   | 'win-cmd'
   | 'print-screen'
   | 'lock-screen'
-  | 'task-manager';
+  | 'task-manager'
+  | 'desktop-left'
+  | 'desktop-right'
+  | 'release-keys';
 
 export interface FileEntry {
   name: string;

@@ -344,6 +344,20 @@ func handleCommand(_ cmd: InputCommand) {
         case "task-manager", "ctrl-alt-del":
             // Command+Option+Escape Force Quit Applications dialog
             postKeyChord(virtualKey: 0x35, flags: [.maskCommand, .maskAlternate])
+        case "desktop-left":
+            // Control+Left Arrow (switch macOS Space left)
+            postKeyChord(virtualKey: 0x7B, flags: [.maskControl])
+        case "desktop-right":
+            // Control+Right Arrow (switch macOS Space right)
+            postKeyChord(virtualKey: 0x7C, flags: [.maskControl])
+        case "release-keys":
+            // Release all macOS modifier keys cleanly
+            for modCode: CGKeyCode in [0x37, 0x36, 0x3B, 0x3E, 0x3A, 0x3D, 0x38, 0x3C] {
+                if let up = CGEvent(keyboardEventSource: nil, virtualKey: modCode, keyDown: false) {
+                    up.flags = []
+                    postTaggedEvent(up)
+                }
+            }
         case "lock-screen":
             lockScreenImmediately()
         default:

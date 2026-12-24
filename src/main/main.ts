@@ -270,32 +270,40 @@ function setPrivacyCurtain(enabled: boolean): void {
   }
 }
 
-function setSessionBorder(enabled: boolean, label = ''): void {
+function setSessionBorder(enabled: boolean, _label = ''): void {
   if (borderWindow && !borderWindow.isDestroyed()) {
     borderWindow.destroy();
     borderWindow = null;
   }
   if (!enabled) return;
   const primary = screen.getPrimaryDisplay();
+  const pillW = 96;
+  const pillH = 14;
+  const x = primary.bounds.x + Math.max(0, primary.bounds.width - 280);
+  const y = primary.bounds.y;
   borderWindow = new BrowserWindow({
-    x: primary.bounds.x,
-    y: primary.bounds.y,
-    width: primary.bounds.width,
-    height: primary.bounds.height,
+    x,
+    y,
+    width: pillW,
+    height: pillH,
     frame: false,
+    thickFrame: false,
     transparent: true,
+    backgroundColor: '#00000000',
     alwaysOnTop: true,
     skipTaskbar: true,
     focusable: false,
     hasShadow: false,
     resizable: false,
+    movable: false,
   });
   borderWindow.setIgnoreMouseEvents(true);
   borderWindow.setAlwaysOnTop(true, 'floating');
-  const safeLabel = label.replace(/[<>&"]/g, '');
+  // Exclude from remote desktop capture so the controller never sees a duplicate overlay bar
+  borderWindow.setContentProtection(true);
   void borderWindow.loadURL(
     `data:text/html;charset=utf-8,${encodeURIComponent(
-      `<!doctype html><html><body style="margin:0;height:100vh;box-sizing:border-box;border:2px solid #7fa0c4;pointer-events:none;font-family:system-ui;"><div style="position:fixed;top:0;left:50%;transform:translateX(-50%);background:#14181e;color:#e6eaf0;padding:3px 12px;border-radius:0 0 7px 7px;font-size:11.5px;font-weight:600;border:1px solid #3a4454;border-top:none;">OpenDesk Active Session · ${safeLabel}</div></body></html>`
+      `<!doctype html><html><body style="margin:0;padding:0;overflow:hidden;background:transparent;pointer-events:none;font-family:system-ui,-apple-system,sans-serif;display:flex;justify-content:center;"><div style="height:13px;line-height:13px;padding:0 7px;border-radius:0 0 5px 5px;background:rgba(14,18,24,0.52);color:rgba(230,234,240,0.78);font-size:8.5px;font-weight:600;letter-spacing:0.03em;display:inline-flex;align-items:center;gap:4px;border:1px solid rgba(127,160,196,0.22);border-top:none;opacity:0.65;"><span style="width:4px;height:4px;border-radius:50%;background:#4ade80;display:inline-block;"></span>OpenDesk</div></body></html>`
     )}`
   );
 }

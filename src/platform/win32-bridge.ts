@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DisplayInfo, KeyInputEvent, MouseInputEvent, SpecialKeyAction } from '../domain/types';
-import { translateKeyForWindows } from '../domain/keymap';
+import { Win32KeyCommand, Win32KeyTracker } from '../domain/keymap';
 
 const WIN32_HELPER_PS1 = `
 $ErrorActionPreference = 'SilentlyContinue'
@@ -12,6 +12,7 @@ Add-Type -TypeDefinition @"
 using System;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 public static class OpenDeskWin32 {
     [StructLayout(LayoutKind.Sequential)]
@@ -47,6 +48,12 @@ public static class OpenDeskWin32 {
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    [DllImport("user32.dll")]
+    public static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll")]
+    public static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
 
     [DllImport("user32.dll")]
     public static extern int GetSystemMetrics(int nIndex);
@@ -250,10 +257,14 @@ public static class OpenDeskWin32 {
     }
 
     public static void KeyEvent(ushort vk, ushort scan, uint flags) {
+        ushort resolvedScan = scan;
+        if (resolvedScan == 0 && vk > 0 && (flags & KEYEVENTF_UNICODE) == 0) {
+            resolvedScan = (ushort)MapVirtualKeyW(vk, 0);
+        }
         INPUT[] inputs = new INPUT[1];
         inputs[0].type = INPUT_KEYBOARD;
         inputs[0].U.ki.wVk = vk;
-        inputs[0].U.ki.wScan = scan;
+        inputs[0].U.ki.wScan = resolvedScan;
         inputs[0].U.ki.dwFlags = flags;
         SendInput(1, inputs, INPUT_SIZE);
     }
@@ -272,6 +283,34 @@ public static class OpenDeskWin32 {
         for (int i = vks.Length - 1; i >= 0; i--) KeyEvent(vks[i], 0, KEYEVENTF_KEYUP);
     }
 
+    public static void KeyComboExt(ushort[] vks, bool[] exts, int holdMs) {
+        for (int i = 0; i < vks.Length; i++) {
+            uint flags = (i < exts.Length && exts[i]) ? KEYEVENTF_EXTENDEDKEY : 0;
+            KeyEvent(vks[i], 0, flags);
+        }
+        if (holdMs > 0) Thread.Sleep(holdMs);
+        for (int i = vks.Length - 1; i >= 0; i--) {
+            uint flags = KEYEVENTF_KEYUP | ((i < exts.Length && exts[i]) ? KEYEVENTF_EXTENDEDKEY : 0);
+            KeyEvent(vks[i], 0, flags);
+        }
+    }
+
+    public static void ReleaseAllModifiers() {
+        ushort[] mods = new ushort[] { 0x5B, 0x5C, 0xA2, 0xA3, 0xA4, 0xA5, 0xA0, 0xA1, 0x11, 0x12, 0x10 };
+        bool winWasDown = ((GetAsyncKeyState(0x5B) & 0x8000) != 0) || ((GetAsyncKeyState(0x5C) & 0x8000) != 0);
+        if (winWasDown) {
+            // Suppress Start Menu popup when releasing a stuck Windows key
+            KeyEvent(0xFF, 0, 0);
+            KeyEvent(0xFF, 0, KEYEVENTF_KEYUP);
+        }
+        foreach (var vk in mods) {
+            if ((GetAsyncKeyState(vk) & 0x8000) != 0) {
+                bool ext = (vk == 0x5B || vk == 0x5C || vk == 0xA3 || vk == 0xA5);
+                KeyEvent(vk, 0, KEYEVENTF_KEYUP | (ext ? KEYEVENTF_EXTENDEDKEY : 0));
+            }
+        }
+    }
+
     private static int ParseInt(string s) {
         int v;
         return int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out v) ? v : 0;
@@ -279,6 +318,7 @@ public static class OpenDeskWin32 {
 
     public static void RunLoop() {
         EnablePerMonitorDpi();
+        ReleaseAllModifiers();
         Console.Out.WriteLine("READY");
         Console.Out.Flush();
 
@@ -327,14 +367,27 @@ public static class OpenDeskWin32 {
                         uint flags = (ext ? KEYEVENTF_EXTENDEDKEY : 0) | (up ? KEYEVENTF_KEYUP : 0);
                         KeyEvent(vk, scan, flags);
                     }
+                } else if (op == "RK") {
+                    ReleaseAllModifiers();
                 } else if (op == "SP" && p.Length >= 2) {
                     switch (p[1]) {
                         case "ctrl-alt-del": try { SendSAS(false); } catch {} break;
                         case "alt-tab":      KeyCombo(new ushort[] { 0x12, 0x09 }); break;
-                        case "win-cmd":      KeyCombo(new ushort[] { 0x5B }); break;
-                        case "print-screen": KeyCombo(new ushort[] { 0x2C }); break;
+                        case "win-cmd":      KeyComboExt(new ushort[] { 0x5B }, new bool[] { true }, 15); break;
+                        case "print-screen": KeyComboExt(new ushort[] { 0x2C }, new bool[] { true }, 15); break;
                         case "lock-screen":  LockWorkStation(); break;
                         case "task-manager": KeyCombo(new ushort[] { 0x11, 0x10, 0x1B }); break;
+                        case "desktop-left":
+                            ReleaseAllModifiers();
+                            KeyComboExt(new ushort[] { 0x5B, 0xA2, 0x25 }, new bool[] { true, false, true }, 25);
+                            break;
+                        case "desktop-right":
+                            ReleaseAllModifiers();
+                            KeyComboExt(new ushort[] { 0x5B, 0xA2, 0x27 }, new bool[] { true, false, true }, 25);
+                            break;
+                        case "release-keys":
+                            ReleaseAllModifiers();
+                            break;
                     }
                 } else if (op == "BL" && p.Length >= 2) {
                     BlockInput(p[1] == "1");
@@ -384,6 +437,7 @@ export class Win32InputBridge {
   private pendingRes = new Map<string, (res: { ok: boolean; width?: number; height?: number; message?: string }) => void>();
   private stdoutBuf = '';
   private scriptPath: string | null = null;
+  private readonly keyTracker = new Win32KeyTracker();
 
   ensureHelperScriptPath(): string {
     if (this.scriptPath && fs.existsSync(this.scriptPath)) {
@@ -538,22 +592,41 @@ export class Win32InputBridge {
     }
   }
 
-  injectKey(ev: KeyInputEvent): void {
-    const translated = translateKeyForWindows(ev);
-    const up = ev.kind === 'up' ? '1' : '0';
-    if (translated.unicodeChar) {
-      const codeUnit = translated.unicodeChar.charCodeAt(0);
-      this.sendLine(`KU\t${codeUnit}\t${up}`);
-    } else if (translated.vk || translated.scanCode) {
-      const vk = translated.vk ?? 0;
-      const scan = translated.scanCode ?? 0;
-      const ext = translated.extended ? '1' : '0';
-      const useScan = ev.mode === 'scancode' ? '1' : '0';
-      this.sendLine(`KK\t${vk}\t${scan}\t${ext}\t${useScan}\t${up}`);
+  private emitKeyCommands(cmds: Win32KeyCommand[]): void {
+    for (const cmd of cmds) {
+      switch (cmd.kind) {
+        case 'ku':
+          this.sendLine(`KU\t${cmd.codeUnit}\t${cmd.up ? '1' : '0'}`);
+          break;
+        case 'kk':
+          this.sendLine(
+            `KK\t${cmd.vk}\t${cmd.scan}\t${cmd.ext ? '1' : '0'}\t${cmd.useScan ? '1' : '0'}\t${cmd.up ? '1' : '0'}`
+          );
+          break;
+        case 'release-all':
+          this.sendLine('RK');
+          break;
+        default: {
+          const _exhaustive: never = cmd;
+          throw new Error(`Unhandled key command: ${String(_exhaustive)}`);
+        }
+      }
     }
   }
 
+  injectKey(ev: KeyInputEvent): void {
+    this.emitKeyCommands(this.keyTracker.process(ev));
+  }
+
   injectSpecialKey(action: SpecialKeyAction): void {
+    if (action === 'release-keys') {
+      this.emitKeyCommands(this.keyTracker.releaseAll());
+      return;
+    }
+    if (action === 'desktop-left' || action === 'desktop-right') {
+      // Clear any held modifiers in tracker before C# runs atomic ReleaseAllModifiers + Win+Ctrl+Arrow
+      this.emitKeyCommands(this.keyTracker.releaseAll());
+    }
     this.sendLine(`SP\t${action}`);
   }
 
@@ -638,6 +711,9 @@ export class Win32InputBridge {
   }
 
   stop(): void {
+    if (this.proc && this.ready) {
+      this.emitKeyCommands(this.keyTracker.releaseAll());
+    }
     if (this.inputLocked) {
       this.setInputLock(false);
     }

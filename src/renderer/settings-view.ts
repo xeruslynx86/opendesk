@@ -161,7 +161,7 @@ export function renderSettingsView(
           <label class="checkbox-row"><input type="checkbox" id="set-rec-in" ${settings.autoRecordIncoming ? 'checked' : ''}/> Auto-Record Incoming Sessions</label>
           <label class="checkbox-row"><input type="checkbox" id="set-rec-out" ${settings.autoRecordOutgoing ? 'checked' : ''}/> Auto-Record Outgoing Sessions</label>
           <label class="checkbox-row"><input type="checkbox" id="set-audio" ${settings.audioCaptureEnabled ? 'checked' : ''}/> Enable System Audio Loopback (Opus)</label>
-          <label class="checkbox-row"><input type="checkbox" id="set-swap-cmd" ${settings.swapCmdCtrl ? 'checked' : ''}/> Swap Cmd ↔ Ctrl (macOS ↔ Windows Shortcuts)</label>
+          <label class="checkbox-row"><input type="checkbox" id="set-swap-cmd" ${settings.swapCmdCtrlAuto !== false ? 'checked' : ''}/> Auto-Map Cmd ↔ Ctrl (Mac ↔ Windows Shortcuts)</label>
           <label class="checkbox-row"><input type="checkbox" id="set-auto-res" ${settings.autoAdaptResolution ? 'checked' : ''}/> Auto-Adapt Remote Resolution to Viewport</label>
         </div>
 
@@ -256,7 +256,7 @@ export function renderSettingsView(
         targetFps: (Number(val('set-fps')) || 30) as 15 | 24 | 30 | 60,
         codecMode: val('set-codec') as CodecMode,
         keyboardMode: val('set-kb') as 'translate' | 'scancode',
-        swapCmdCtrl: chk('set-swap-cmd'),
+        swapCmdCtrlAuto: chk('set-swap-cmd'),
         autoAdaptResolution: chk('set-auto-res'),
         fileManagerAllowedDirs: fmAllowed,
         remotePrintPolicy: val('set-print') as 'auto' | 'prompt' | 'save-pdf' | 'dismiss',

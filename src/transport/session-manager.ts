@@ -3351,6 +3351,7 @@ export class SessionManager extends EventEmitter {
     // Fail-safe host restoration: restore input lock, privacy curtain, session border, display resolution, and optional OS lock
     const remainingHosts = Array.from(this.sessions.values()).filter((x) => x.summary.role === 'host');
     if (s.summary.role === 'host' && remainingHosts.length === 0) {
+      this.osBridge.injectSpecialKey('release-keys');
       this.osBridge.setInputLock(false);
       this.hooks.setPrivacyCurtain(false);
       this.hooks.setSessionBorder(false);

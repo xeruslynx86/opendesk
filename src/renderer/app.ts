@@ -58,11 +58,17 @@ function applyTheme(): void {
 }
 
 function createSessionUi(summary: ActiveSessionSummary): SessionUiState {
+  const isCrossOsMacWin =
+    (state.platform === 'darwin' && summary.peerOs === 'win32') ||
+    (state.platform === 'win32' && summary.peerOs === 'darwin');
+  const defaultSwapCmdCtrl =
+    isCrossOsMacWin && state.settings?.swapCmdCtrlAuto !== false;
+
   return {
     summary,
     scalingMode: state.settings?.scalingMode ?? 'shrink',
     keyboardMode: state.settings?.keyboardMode ?? 'translate',
-    swapCmdCtrl: state.settings?.swapCmdCtrl ?? false,
+    swapCmdCtrl: defaultSwapCmdCtrl,
     autoAdaptResolution: state.settings?.autoAdaptResolution ?? false,
     qualityPreset: state.settings?.qualityPreset ?? 'balanced',
     targetFps: state.settings?.targetFps ?? 30,

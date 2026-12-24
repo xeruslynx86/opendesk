@@ -996,9 +996,9 @@ button:disabled {
 .sess-hud {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 12px;
-  min-height: 40px;
+  gap: 5px;
+  padding: 3px 10px;
+  min-height: 34px;
   background: var(--surface);
   border-bottom: 1px solid var(--line);
   transition:
@@ -1006,7 +1006,7 @@ button:disabled {
     padding 0.28s cubic-bezier(0.22, 1, 0.36, 1),
     opacity 0.22s ease,
     border-color 0.22s ease;
-  max-height: 58px;
+  max-height: 50px;
 }
 
 .sess-hud.is-collapsed {
@@ -1044,21 +1044,23 @@ button:disabled {
   z-index: 35;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  height: 24px;
-  padding: 0 12px;
-  border-radius: 0 0 8px 8px;
+  gap: 6px;
+  height: 16px;
+  padding: 0 9px;
+  border-radius: 0 0 6px 6px;
   border: 1px solid var(--pop-border);
   border-top: none;
-  background: rgba(14, 18, 24, 0.88);
+  background: rgba(14, 18, 24, 0.72);
   backdrop-filter: blur(8px);
   color: var(--muted);
-  font-size: 11.5px;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
-  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+  font-size: 10px;
+  opacity: 0.45;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease, opacity 0.18s ease;
 }
 
 .sess-hud-pill:hover {
+  opacity: 1;
   color: var(--text);
   border-color: var(--accent-bright);
   background: var(--pop-bg);

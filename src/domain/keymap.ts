@@ -298,3 +298,215 @@ export function normalizePlatform(platform: string): PlatformOS {
   if (platform === 'linux') return 'linux';
   return 'unknown';
 }
+
+export type Win32KeyCommand =
+  | { kind: 'ku'; codeUnit: number; up: boolean }
+  | { kind: 'kk'; vk: number; scan: number; ext: boolean; useScan: boolean; up: boolean }
+  | { kind: 'release-all' };
+
+type ModifierFamily = 'ctrl' | 'alt' | 'shift' | 'meta';
+
+const MODIFIER_INFO: Record<string, { family: ModifierFamily; vk: number; scan: number; ext: boolean }> = {
+  ControlLeft: { family: 'ctrl', vk: 0xa2, scan: 0x1d, ext: false },
+  ControlRight: { family: 'ctrl', vk: 0xa3, scan: 0x1d, ext: true },
+  ShiftLeft: { family: 'shift', vk: 0xa0, scan: 0x2a, ext: false },
+  ShiftRight: { family: 'shift', vk: 0xa1, scan: 0x36, ext: false },
+  AltLeft: { family: 'alt', vk: 0xa4, scan: 0x38, ext: false },
+  AltRight: { family: 'alt', vk: 0xa5, scan: 0x38, ext: true },
+  MetaLeft: { family: 'meta', vk: 0x5b, scan: 0x5b, ext: true },
+  MetaRight: { family: 'meta', vk: 0x5c, scan: 0x5c, ext: true },
+};
+
+const DEFAULT_MODIFIER_CODE: Record<ModifierFamily, string> = {
+  ctrl: 'ControlLeft',
+  alt: 'AltLeft',
+  shift: 'ShiftLeft',
+  meta: 'MetaLeft',
+};
+
+type ActiveKeyRecord =
+  | { kind: 'ku'; codeUnit: number }
+  | { kind: 'kk'; vk: number; scan: number; ext: boolean; useScan: boolean };
+
+/**
+ * Stateful, self-healing Win32 keyboard translator.
+ * - Reconciles live modifier flags on every keystroke so missed keyups (e.g. macOS Meta/Space switches)
+ *   can never leave Win/Ctrl/Alt/Shift stuck down on Windows.
+ * - Remembers whether each physical key went down as Unicode (KU) or VK/Scancode (KK) so releasing
+ *   a modifier before a letter key never mismatches keyup and leaves the VK stuck down.
+ * - Releases any non-modifier keys still active when Meta releases (macOS suppresses keyup during Cmd).
+ */
+export class Win32KeyTracker {
+  private readonly heldMods = new Set<string>();
+  private readonly pressedKeys = new Map<string, ActiveKeyRecord>();
+
+  process(rawEv: KeyInputEvent): Win32KeyCommand[] {
+    const cmds: Win32KeyCommand[] = [];
+    const ev = applyCmdCtrlSwap(rawEv);
+    const modInfo = MODIFIER_INFO[ev.code];
+
+    if (modInfo) {
+      if (ev.kind === 'down') {
+        this.heldMods.add(ev.code);
+        cmds.push({
+          kind: 'kk',
+          vk: modInfo.vk,
+          scan: modInfo.scan,
+          ext: modInfo.ext,
+          useScan: ev.mode === 'scancode',
+          up: false,
+        });
+      } else {
+        // When Meta releases, macOS often never fires keyup for non-modifier keys pressed while Meta was held
+        if (modInfo.family === 'meta' && this.pressedKeys.size > 0) {
+          for (const rec of this.pressedKeys.values()) {
+            cmds.push(this.recordToUpCommand(rec));
+          }
+          this.pressedKeys.clear();
+        }
+        this.heldMods.delete(ev.code);
+        cmds.push({
+          kind: 'kk',
+          vk: modInfo.vk,
+          scan: modInfo.scan,
+          ext: modInfo.ext,
+          useScan: ev.mode === 'scancode',
+          up: true,
+        });
+      }
+      return cmds;
+    }
+
+    if (ev.kind === 'down') {
+      this.reconcileModifiers(ev, cmds);
+      const translated = translateKeyForWindows(rawEv);
+      if (translated.unicodeChar) {
+        const codeUnit = translated.unicodeChar.charCodeAt(0);
+        this.pressedKeys.set(ev.code, { kind: 'ku', codeUnit });
+        cmds.push({ kind: 'ku', codeUnit, up: false });
+      } else if (translated.vk || translated.scanCode) {
+        const rec: ActiveKeyRecord = {
+          kind: 'kk',
+          vk: translated.vk ?? 0,
+          scan: translated.scanCode ?? 0,
+          ext: Boolean(translated.extended),
+          useScan: ev.mode === 'scancode',
+        };
+        this.pressedKeys.set(ev.code, rec);
+        cmds.push({ ...rec, up: false });
+      }
+      return cmds;
+    }
+
+    // keyup for non-modifier: always release using the exact mechanism used on keydown
+    const active = this.pressedKeys.get(ev.code);
+    if (active) {
+      this.pressedKeys.delete(ev.code);
+      cmds.push(this.recordToUpCommand(active));
+    } else {
+      const translated = translateKeyForWindows(rawEv);
+      if (translated.unicodeChar) {
+        cmds.push({ kind: 'ku', codeUnit: translated.unicodeChar.charCodeAt(0), up: true });
+      } else if (translated.vk || translated.scanCode) {
+        cmds.push({
+          kind: 'kk',
+          vk: translated.vk ?? 0,
+          scan: translated.scanCode ?? 0,
+          ext: Boolean(translated.extended),
+          useScan: ev.mode === 'scancode',
+          up: true,
+        });
+      }
+    }
+
+    // Opportunistic stuck-modifier cleanup on keyup when no modifiers are currently held
+    if (!ev.meta && !ev.ctrl && !ev.alt && !ev.shift && this.heldMods.size > 0) {
+      this.releaseStaleModifiers(ev, cmds);
+    }
+
+    return cmds;
+  }
+
+  releaseAll(): Win32KeyCommand[] {
+    const cmds: Win32KeyCommand[] = [];
+    for (const rec of this.pressedKeys.values()) {
+      cmds.push(this.recordToUpCommand(rec));
+    }
+    this.pressedKeys.clear();
+
+    for (const code of this.heldMods) {
+      const info = MODIFIER_INFO[code];
+      if (info) {
+        cmds.push({
+          kind: 'kk',
+          vk: info.vk,
+          scan: info.scan,
+          ext: info.ext,
+          useScan: false,
+          up: true,
+        });
+      }
+    }
+    this.heldMods.clear();
+    cmds.push({ kind: 'release-all' });
+    return cmds;
+  }
+
+  private reconcileModifiers(ev: KeyInputEvent, cmds: Win32KeyCommand[]): void {
+    const families: ModifierFamily[] = ['meta', 'ctrl', 'alt', 'shift'];
+    for (const fam of families) {
+      const want = ev[fam];
+      const heldForFamily = Array.from(this.heldMods).filter((c) => MODIFIER_INFO[c]?.family === fam);
+      if (!want && heldForFamily.length > 0) {
+        for (const code of heldForFamily) {
+          const info = MODIFIER_INFO[code];
+          this.heldMods.delete(code);
+          cmds.push({
+            kind: 'kk',
+            vk: info.vk,
+            scan: info.scan,
+            ext: info.ext,
+            useScan: false,
+            up: true,
+          });
+        }
+      } else if (want && heldForFamily.length === 0) {
+        const defCode = DEFAULT_MODIFIER_CODE[fam];
+        const info = MODIFIER_INFO[defCode];
+        this.heldMods.add(defCode);
+        cmds.push({
+          kind: 'kk',
+          vk: info.vk,
+          scan: info.scan,
+          ext: info.ext,
+          useScan: false,
+          up: false,
+        });
+      }
+    }
+  }
+
+  private releaseStaleModifiers(ev: KeyInputEvent, cmds: Win32KeyCommand[]): void {
+    for (const code of Array.from(this.heldMods)) {
+      const info = MODIFIER_INFO[code];
+      if (info && !ev[info.family]) {
+        this.heldMods.delete(code);
+        cmds.push({
+          kind: 'kk',
+          vk: info.vk,
+          scan: info.scan,
+          ext: info.ext,
+          useScan: false,
+          up: true,
+        });
+      }
+    }
+  }
+
+  private recordToUpCommand(rec: ActiveKeyRecord): Win32KeyCommand {
+    if (rec.kind === 'ku') {
+      return { kind: 'ku', codeUnit: rec.codeUnit, up: true };
+    }
+    return { ...rec, up: true };
+  }
+}

@@ -265,6 +265,25 @@ function installGlobalSessionListeners(): void {
     ev.preventDefault();
     ev.stopPropagation();
 
+    // Atomic virtual desktop switching (Win+Ctrl+Arrow / Cmd+Ctrl+Arrow):
+    // Executed atomically on the host with clean modifier release so rapid desktop switching
+    // works reliably and can never leave Win/Ctrl stuck held down.
+    if (
+      ev.ctrlKey &&
+      ev.metaKey &&
+      !ev.altKey &&
+      !ev.shiftKey &&
+      (ev.code === 'ArrowLeft' || ev.code === 'ArrowRight')
+    ) {
+      if (kind === 'down' && !ev.repeat) {
+        void window.opendesk.sendSpecialKey(
+          ctx.session.summary.sessionId,
+          ev.code === 'ArrowLeft' ? 'desktop-left' : 'desktop-right'
+        );
+      }
+      return;
+    }
+
     window.opendesk.sendKey(ctx.session.summary.sessionId, {
       kind,
       mode: ctx.session.keyboardMode,
@@ -279,8 +298,19 @@ function installGlobalSessionListeners(): void {
     });
   };
 
+  const releaseRemoteKeys = () => {
+    const ctx = activeControllerCtx;
+    if (!ctx || !ctx.canvas.isConnected) return;
+    if (ctx.session.summary.role !== 'controller' || ctx.session.summary.mode !== 'desktop') return;
+    void window.opendesk.sendSpecialKey(ctx.session.summary.sessionId, 'release-keys');
+  };
+
   window.addEventListener('keydown', handleGlobalKey('down'), true);
   window.addEventListener('keyup', handleGlobalKey('up'), true);
+  window.addEventListener('blur', releaseRemoteKeys);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) releaseRemoteKeys();
+  });
 }
 
 function base64ToUint8(b64: string): Uint8Array {
@@ -1297,7 +1327,7 @@ export function renderSessionView(
 
           <!-- Input & System Actions Popover -->
           <div class="pop-anchor">
-            <button id="pop-btn-actions-${sid}" class="btn-sm ${session.openPopover === 'actions' || session.swapCmdCtrl || s.remoteInputLocked || s.privacyMode ? 'btn-active' : ''}" title="Keyboard, Security & System Actions">
+            <button id="pop-btn-actions-${sid}" class="btn-sm ${session.openPopover === 'actions' || s.remoteInputLocked || s.privacyMode ? 'btn-active' : ''}" title="Keyboard, Security & System Actions">
               ${icon('bolt', 13)}
               <span>Actions</span>
               ${icon('chevron-down', 12)}
@@ -1323,6 +1353,9 @@ export function renderSessionView(
                         <button id="btn-sync-clip-${sid}" class="popcard__action" ${!s.capabilities.accessClipboard ? 'disabled' : ''}>${icon('copy', 13)} ${s.capabilities.accessClipboard ? 'Sync Clipboard (2-Way)' : 'Clipboard Disabled'}</button>
                         <button class="popcard__action sys-act" data-act="ctrl-alt-del">Ctrl + Alt + Del</button>
                         <button class="popcard__action sys-act" data-act="task-manager">Task Manager</button>
+                        <button class="popcard__action sys-act" data-act="desktop-left">Desktop ← (Win+Ctrl+←)</button>
+                        <button class="popcard__action sys-act" data-act="desktop-right">Desktop → (Win+Ctrl+→)</button>
+                        <button class="popcard__action sys-act" data-act="release-keys">Release Stuck Keys</button>
                         <button class="popcard__action sys-act" data-act="alt-tab">Alt + Tab</button>
                         <button class="popcard__action sys-act" data-act="win-cmd">Win / Cmd Key</button>
                         <button class="popcard__action sys-act" data-act="lock-screen">Lock Screen</button>
