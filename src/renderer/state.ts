@@ -15,6 +15,7 @@ import {
   PlatformOS,
   RecentConnectionEntry,
   RecordingMetadata,
+  RemoteCursorShape,
   ScalingMode,
   SessionDiagEntry,
   SystemInfoSnapshot,
@@ -46,6 +47,7 @@ export interface SessionUiState {
   autoBitrate: boolean;
   codecMode: CodecMode;
   activeCodecLabel: string;
+  remoteCursorShape: RemoteCursorShape;
   grayscale: boolean;
   audioMuted: boolean;
   whiteboardEnabled: boolean;

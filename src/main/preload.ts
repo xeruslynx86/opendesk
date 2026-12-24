@@ -97,6 +97,8 @@ const api = {
     ipcRenderer.invoke('opendesk:select-display', sessionId, displayIndex),
   openMonitorPopout: (sessionId: string, displayIndex: number) =>
     ipcRenderer.invoke('opendesk:open-monitor-popout', sessionId, displayIndex),
+  setPopoutDisplay: (sessionId: string, prevDisplayIndex: number, nextDisplayIndex: number) =>
+    ipcRenderer.invoke('opendesk:set-popout-display', sessionId, prevDisplayIndex, nextDisplayIndex),
   setQuality: (
     sessionId: string,
     qualityPreset: QualityPreset,
@@ -210,8 +212,16 @@ const api = {
   openLogsDir: () => ipcRenderer.invoke('opendesk:open-logs-dir') as Promise<{ ok: boolean; logsDir: string; logPath: string }>,
   readDiagLog: (maxLines = 250) =>
     ipcRenderer.invoke('opendesk:read-diag-log', maxLines) as Promise<{ logPath: string; logsDir: string; tail: string }>,
+  collectEndToEndLogs: (sessionId: string, localUiReport = '') =>
+    ipcRenderer.invoke('opendesk:collect-e2e-logs', sessionId, localUiReport) as Promise<{
+      ok: boolean;
+      bundle: string;
+      remoteIncluded: boolean;
+    }>,
 
   // Capture Worker Channels
+  setPendingDisplayMediaSource: (sourceId: string) =>
+    ipcRenderer.invoke('opendesk:set-pending-display-source', sourceId),
   getCaptureSources: (withThumbnails = false) => ipcRenderer.invoke('opendesk:capture-sources', withThumbnails),
   pushCapturedFrame: (header: unknown, bytes: Uint8Array) =>
     ipcRenderer.send('opendesk:captured-frame', header, bytes),

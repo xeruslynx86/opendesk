@@ -1,7 +1,7 @@
 {
   "name": "opendesk",
   "productName": "OpenDesk",
-  "version": "1.2.10",
+  "version": "1.2.11",
   "description": "Open-source, zero-vendor-server, low-latency remote desktop, remote support, and remote system administration platform for Windows and macOS.",
   "license": "MIT",
   "main": "dist/main/main.js",

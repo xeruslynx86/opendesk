@@ -21,6 +21,7 @@ import {
   MouseInputEvent,
   PlatformOS,
   QualityPreset,
+  RemoteCursorShape,
   SessionDiagEntry,
   SessionMode,
   SessionStatsUpdate,
@@ -98,6 +99,7 @@ interface ActiveSessionInternal {
   >;
   pendingResumeQueries: Map<string, (offset: number) => void>;
   pendingTreeRequests: Map<string, (entries: FileTreeEntry[], error?: string) => void>;
+  pendingDiagLogRequests: Map<string, (res: { peerMeta?: Record<string, unknown>; peerLogs?: string; error?: string }) => void>;
   activeOutgoingTransfers: Map<string, { cancel: () => void }>;
   subscribedDisplays: Set<number>;
   popoutDisplays: Set<number>;
@@ -137,6 +139,8 @@ export interface SessionManagerHooks {
     category: SessionDiagEntry['category'],
     message: string
   ) => void;
+  getLocalDiagLogTail?: (maxLines?: number) => string;
+  getLocalDiagMeta?: () => Record<string, unknown>;
 }
 
 export class SessionManager extends EventEmitter {
@@ -170,6 +174,20 @@ export class SessionManager extends EventEmitter {
         }
       }
     });
+    this.osBridge.setCursorShapeHandler?.((shape: RemoteCursorShape) => {
+      for (const s of this.sessions.values()) {
+        if (s.summary.role === 'host' && s.summary.mode === 'desktop' && !s.socket.destroyed) {
+          s.writer.enqueue(MessageType.CursorShape, { shape });
+        }
+      }
+    });
+  }
+
+  private syncCursorWatch(): void {
+    const hasHostDesktop = Array.from(this.sessions.values()).some(
+      (s) => s.summary.role === 'host' && s.summary.mode === 'desktop'
+    );
+    this.osBridge.setCursorWatchEnabled?.(hasHostDesktop);
   }
 
   async startServer(): Promise<number> {
@@ -1140,6 +1158,7 @@ export class SessionManager extends EventEmitter {
       pendingFileDownloads: new Map(),
       pendingResumeQueries: new Map(),
       pendingTreeRequests: new Map(),
+      pendingDiagLogRequests: new Map(),
       activeOutgoingTransfers: new Map(),
       subscribedDisplays: new Set([summary.activeDisplayIndex]),
       popoutDisplays: new Set(),
@@ -1197,6 +1216,7 @@ export class SessionManager extends EventEmitter {
       this.pushCurrentClipboardToSession(session);
     }
 
+    this.syncCursorWatch();
     this.emit('session-started', { ...summary });
     return session;
   }
@@ -1501,6 +1521,61 @@ export class SessionManager extends EventEmitter {
         break;
       }
 
+      case MessageType.CursorShape: {
+        const shape = String(frame.meta.shape || 'default') as RemoteCursorShape;
+        this.emit('cursor-shape', { sessionId: sid, shape });
+        break;
+      }
+
+      case MessageType.DiagLogsRequest: {
+        const requestId = String(frame.meta.requestId || '');
+        const maxLines = Math.max(50, Math.min(500, Number(frame.meta.maxLines) || 220));
+        if (requestId && !session.socket.destroyed) {
+          const peerMeta: Record<string, unknown> = {
+            ...(this.hooks.getLocalDiagMeta?.() ?? {}),
+            role: session.summary.role,
+            mode: session.summary.mode,
+            transportMode: session.udpChannel?.isConnected() ? 'udp-p2p' : 'tcp',
+            rttMs: Math.round(session.rttMs),
+            qualityPreset: session.qualityPreset,
+            targetFps: session.targetFps,
+            effectiveFps: session.networkAdapt.effectiveFps,
+            codecMode: session.codecMode,
+            effectiveCodec: session.networkAdapt.effectiveCodec,
+            autoBitrate: session.autoBitrate,
+            networkTier: session.networkAdapt.tier,
+            adaptiveBitrateFactor: session.adaptiveBitrateFactor,
+            activeDisplayIndex: session.summary.activeDisplayIndex,
+            displays: this.hooks.getDisplays().map((d) => ({
+              index: d.index,
+              width: d.width,
+              height: d.height,
+              scaleFactor: d.scaleFactor,
+            })),
+          };
+          const peerLogs = this.hooks.getLocalDiagLogTail?.(maxLines) ?? '';
+          session.writer.enqueue(MessageType.DiagLogsResponse, {
+            requestId,
+            peerMeta,
+            peerLogs,
+          });
+        }
+        break;
+      }
+
+      case MessageType.DiagLogsResponse: {
+        const requestId = String(frame.meta.requestId || '');
+        const cb = session.pendingDiagLogRequests.get(requestId);
+        if (cb) {
+          session.pendingDiagLogRequests.delete(requestId);
+          cb({
+            peerMeta: (frame.meta.peerMeta as Record<string, unknown> | undefined) ?? undefined,
+            peerLogs: typeof frame.meta.peerLogs === 'string' ? frame.meta.peerLogs : '',
+          });
+        }
+        break;
+      }
+
       case MessageType.ScreenFrame: {
         const header = frame.meta as unknown as FrameHeader;
         if (session.recorder) {
@@ -1778,6 +1853,7 @@ export class SessionManager extends EventEmitter {
         session.summary.activeDisplayIndex = 0;
         session.subscribedDisplays = new Set([0]);
         session.popoutDisplays.clear();
+        this.syncCursorWatch();
         if (prevRole === 'host') {
           session.summary.privacyMode = false;
           session.summary.remoteInputLocked = false;
@@ -2378,6 +2454,91 @@ export class SessionManager extends EventEmitter {
     }
   }
 
+  switchPopoutDisplay(sessionId: string, prevDisplayIndex: number, nextDisplayIndex: number): void {
+    const s = this.sessions.get(sessionId);
+    if (!s) return;
+    if (prevDisplayIndex !== nextDisplayIndex) {
+      s.popoutDisplays.delete(prevDisplayIndex);
+    }
+    s.popoutDisplays.add(nextDisplayIndex);
+    const displayIndices = Array.from(new Set([s.summary.activeDisplayIndex, ...s.popoutDisplays]));
+    if (!s.socket.destroyed) {
+      s.writer.enqueue(MessageType.SelectDisplay, {
+        displayIndex: s.summary.activeDisplayIndex,
+        displayIndices,
+      });
+      s.writer.enqueue(MessageType.KeyframeRequest, { displayIndex: nextDisplayIndex });
+    }
+  }
+
+  async collectEndToEndLogs(
+    sessionId: string,
+    localUiReport = ''
+  ): Promise<{ bundle: string; remoteIncluded: boolean }> {
+    const s = this.sessions.get(sessionId);
+    const localMeta = this.hooks.getLocalDiagMeta?.() ?? {};
+    const localLogs = this.hooks.getLocalDiagLogTail?.(220) ?? '';
+
+    let peerMeta: Record<string, unknown> | undefined;
+    let peerLogs = '';
+    let remoteIncluded = false;
+    let remoteNote = '';
+
+    if (s && !s.socket.destroyed) {
+      const requestId = crypto.randomBytes(8).toString('hex');
+      const res = await new Promise<{ peerMeta?: Record<string, unknown>; peerLogs?: string; error?: string }>(
+        (resolve) => {
+          const timer = setTimeout(() => {
+            s.pendingDiagLogRequests.delete(requestId);
+            resolve({ error: 'Timed out waiting for remote peer logs (peer may be on an older OpenDesk version)' });
+          }, 2500);
+          timer.unref?.();
+          s.pendingDiagLogRequests.set(requestId, (reply) => {
+            clearTimeout(timer);
+            resolve(reply);
+          });
+          s.writer.enqueue(MessageType.DiagLogsRequest, { requestId, maxLines: 220 });
+        }
+      );
+      if (!res.error) {
+        peerMeta = res.peerMeta;
+        peerLogs = res.peerLogs ?? '';
+        remoteIncluded = true;
+      } else {
+        remoteNote = res.error;
+      }
+    } else {
+      remoteNote = 'Session is not connected.';
+    }
+
+    const lines: string[] = [
+      '========================================================================',
+      `OpenDesk End-to-End Diagnostic Bundle — ${new Date().toISOString()}`,
+      '========================================================================',
+      `Session: ${s ? `${s.summary.sessionId} | Local Role: ${s.summary.role} | Mode: ${s.summary.mode} | Peer: ${s.summary.peerAlias} (${s.summary.peerId}) @ ${s.summary.peerAddress}` : sessionId}`,
+      `Local Device: ${JSON.stringify(localMeta)}`,
+      peerMeta ? `Remote Device: ${JSON.stringify(peerMeta)}` : `Remote Device: (unavailable — ${remoteNote})`,
+    ];
+
+    if (localUiReport.trim()) {
+      lines.push('', '--- LIVE SESSION TELEMETRY & TIMELINE ---', localUiReport.trim());
+    }
+
+    lines.push(
+      '',
+      `--- LOCAL DEVICE DIAGNOSTIC LOG (${String(localMeta.platform ?? process.platform)} · role=${s?.summary.role ?? 'unknown'}) ---`,
+      localLogs.trim() || '(no local diagnostic log entries yet)',
+      '',
+      `--- REMOTE DEVICE DIAGNOSTIC LOG (${String(peerMeta?.platform ?? s?.summary.peerOs ?? 'unknown')} · role=${String(peerMeta?.role ?? (s?.summary.role === 'controller' ? 'host' : 'controller'))}) ---`,
+      remoteIncluded ? peerLogs.trim() || '(remote log file empty)' : `(not available: ${remoteNote})`
+    );
+
+    return {
+      bundle: lines.join('\n'),
+      remoteIncluded,
+    };
+  }
+
   sendQualityConfig(
     sessionId: string,
     qualityPreset: QualityPreset,
@@ -2459,6 +2620,7 @@ export class SessionManager extends EventEmitter {
     session.summary.activeDisplayIndex = 0;
     session.subscribedDisplays = new Set([0]);
     session.popoutDisplays.clear();
+    this.syncCursorWatch();
     if (prevRole === 'host' && session.summary.role === 'controller') {
       session.summary.privacyMode = false;
       session.summary.remoteInputLocked = false;
@@ -3432,6 +3594,9 @@ export class SessionManager extends EventEmitter {
     s.pendingResumeQueries.clear();
     for (const cb of s.pendingTreeRequests.values()) cb([], 'Session ended');
     s.pendingTreeRequests.clear();
+    for (const cb of s.pendingDiagLogRequests.values()) cb({ error: 'Session ended' });
+    s.pendingDiagLogRequests.clear();
+    this.syncCursorWatch();
     for (const out of s.activeOutgoingTransfers.values()) {
       out.cancel();
     }

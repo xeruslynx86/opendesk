@@ -12,7 +12,7 @@ import { Win32InputBridge } from '../src/platform/win32-bridge';
 import { computeTotpCode, generateSelfSignedTlsCert, hashPassword } from '../src/domain/crypto';
 import { encodeFrame, MessageType } from '../src/domain/protocol';
 import { screenSharingCapabilities } from '../src/domain/security';
-import { SwitchSidesConsentRequest } from '../src/domain/types';
+import { RemoteCursorShape, SwitchSidesConsentRequest } from '../src/domain/types';
 import { listRecordings, loadRecording } from '../src/transport/recording';
 import { OpenDeskRelayServer } from '../relay/server';
 
@@ -1019,6 +1019,130 @@ test('Bidirectional live clipboard sync: initial sync, 2-way text/image, repeat-
     );
 
     clientMgr.disconnectSession(session.sessionId);
+  } finally {
+    await clientMgr.stopAll();
+    await hostMgr.stopAll();
+    fs.rmSync(hostDir, { recursive: true, force: true });
+    fs.rmSync(clientDir, { recursive: true, force: true });
+  }
+});
+
+test('E2E: remote cursor shape sync, autonomous End-to-End logs, and independent popout display switching', async () => {
+  const hostDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opendesk-e2e-cur-host-'));
+  const clientDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opendesk-e2e-cur-client-'));
+  const hostStore = new OpenDeskStore(hostDir, 'e2e-cur-host', true);
+  const clientStore = new OpenDeskStore(clientDir, 'e2e-cur-client', true);
+
+  hostStore.updateSettings({
+    listenPort: 0,
+    bindAddress: '127.0.0.1',
+    lanDiscoveryEnabled: false,
+    showSessionBorder: false,
+  });
+  const unatt = hostStore.getProfile('unattended')!;
+  unatt.allowUnattended = true;
+  unatt.requireTotp = false;
+  unatt.passwordHash = hashPassword('cur-pass');
+  hostStore.upsertProfile(unatt);
+  clientStore.updateSettings({ listenPort: 0, bindAddress: '127.0.0.1', lanDiscoveryEnabled: false });
+
+  const waitUntil = (pred: () => boolean, label: string, timeoutMs = 2500) =>
+    new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + timeoutMs;
+      const poll = setInterval(() => {
+        if (pred()) {
+          clearInterval(poll);
+          resolve();
+        } else if (Date.now() > deadline) {
+          clearInterval(poll);
+          reject(new Error(`Timed out waiting for: ${label}`));
+        }
+      }, 25);
+    });
+
+  // Mock host bridge that can emit cursor shape changes and tracks cursorWatch state
+  let cursorHandler: ((shape: RemoteCursorShape) => void) | null = null;
+  let cursorWatchOn = false;
+  const mockHostBridge = createOsInputBridge(true);
+  mockHostBridge.setCursorShapeHandler = (h: ((shape: RemoteCursorShape) => void) | null) => {
+    cursorHandler = h;
+  };
+  mockHostBridge.setCursorWatchEnabled = (en: boolean) => {
+    cursorWatchOn = en;
+  };
+
+  const hostDisplays = [
+    { id: 'd0', index: 0, name: 'Display 1', width: 1920, height: 1080, scaleFactor: 1, x: 0, y: 0, isPrimary: true },
+    { id: 'd1', index: 1, name: 'Display 2', width: 1920, height: 1080, scaleFactor: 1, x: 1920, y: 0, isPrimary: false },
+  ];
+
+  const hostMgr = new SessionManager(hostStore, mockHostBridge, {
+    ...makeStubHooks({ text: '' }),
+    getDisplays: () => hostDisplays,
+    getLocalDiagLogTail: () => '[HOST-LOG] Win32 helper READY\n[HOST-LOG] Display 1 cursor=never',
+    getLocalDiagMeta: () => ({ version: '1.2.11', platform: 'win32', role: 'host' }),
+  });
+  const clientMgr = new SessionManager(clientStore, createOsInputBridge(true), {
+    ...makeStubHooks({ text: '' }),
+    getLocalDiagLogTail: () => '[CLIENT-LOG] macOS controller connected',
+    getLocalDiagMeta: () => ({ version: '1.2.11', platform: 'darwin', role: 'controller' }),
+  });
+
+  const receivedShapes: string[] = [];
+  clientMgr.on('cursor-shape', (p: { sessionId: string; shape: string }) => {
+    receivedShapes.push(p.shape);
+  });
+
+  const hostPort = await hostMgr.startServer();
+
+  try {
+    const session = await clientMgr.connectOutgoing({
+      host: '127.0.0.1',
+      port: hostPort,
+      mode: 'desktop',
+      unattendedPassword: 'cur-pass',
+    });
+
+    await waitUntil(() => cursorWatchOn === true, 'host cursor watch enabled on connect');
+
+    // 1. Live cursor shape sync from remote host to controller
+    cursorHandler?.('text');
+    cursorHandler?.('pointer');
+    cursorHandler?.('wait');
+    await waitUntil(
+      () => receivedShapes.includes('text') && receivedShapes.includes('pointer') && receivedShapes.includes('wait'),
+      'controller receives synced remote cursor shapes'
+    );
+
+    // 2. Autonomous End-to-End logs pull from controller fetches BOTH local + remote logs
+    const e2e = await clientMgr.collectEndToEndLogs(session.sessionId, 'UI Report Sample');
+    assert.equal(e2e.remoteIncluded, true);
+    assert.ok(e2e.bundle.includes('[CLIENT-LOG] macOS controller connected'));
+    assert.ok(e2e.bundle.includes('[HOST-LOG] Win32 helper READY'));
+    assert.ok(e2e.bundle.includes('UI Report Sample'));
+
+    // 3. Independent popout monitor switching leaves main window activeDisplayIndex untouched
+    clientMgr.selectDisplay(session.sessionId, 0);
+    clientMgr.registerPopoutDisplay(session.sessionId, 1);
+    await waitUntil(() => {
+      const demand = hostMgr.getHostCaptureDemand();
+      return demand.displayIndices.includes(0) && demand.displayIndices.includes(1);
+    }, 'both monitors captured simultaneously when popout is open');
+
+    // Switch popout window from display 1 -> display 0 without changing main window's activeDisplayIndex
+    clientMgr.switchPopoutDisplay(session.sessionId, 1, 0);
+    const activeAfter = clientMgr.getActiveSessions().find((s) => s.sessionId === session.sessionId);
+    assert.equal(activeAfter?.activeDisplayIndex, 0, 'main window display stays unchanged');
+
+    // Switch popout window back to display 1 while main window stays on 0
+    clientMgr.switchPopoutDisplay(session.sessionId, 0, 1);
+    await waitUntil(() => {
+      const demand = hostMgr.getHostCaptureDemand();
+      return demand.displayIndices.includes(0) && demand.displayIndices.includes(1);
+    }, 'popout independently switches back to monitor 2 while main stays on monitor 1');
+
+    clientMgr.disconnectSession(session.sessionId);
+    await waitUntil(() => cursorWatchOn === false, 'host cursor watch disabled on disconnect');
   } finally {
     await clientMgr.stopAll();
     await hostMgr.stopAll();

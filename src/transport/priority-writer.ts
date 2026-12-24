@@ -47,6 +47,7 @@ export function classifyMessagePriority(type: MessageType): FramePriority {
     case MessageType.SessionReady:
     case MessageType.CapabilitiesUpdate:
     case MessageType.OperatorCursor:
+    case MessageType.CursorShape:
       return FramePriority.InputCritical;
 
     case MessageType.AudioChunk:
@@ -90,6 +91,8 @@ export function classifyMessagePriority(type: MessageType): FramePriority {
     case MessageType.SysInfoRequest:
     case MessageType.SysInfoResponse:
     case MessageType.DiagTelemetry:
+    case MessageType.DiagLogsRequest:
+    case MessageType.DiagLogsResponse:
     case MessageType.PowerAction:
     case MessageType.ElevationRequest:
     case MessageType.WolRelayRequest:

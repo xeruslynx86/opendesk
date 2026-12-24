@@ -14,6 +14,24 @@ export type KeyboardMode = 'translate' | 'scancode';
 
 export type ColorDepth = 32 | 16 | 8;
 
+export type RemoteCursorShape =
+  | 'default'
+  | 'text'
+  | 'pointer'
+  | 'wait'
+  | 'progress'
+  | 'crosshair'
+  | 'move'
+  | 'not-allowed'
+  | 'ns-resize'
+  | 'ew-resize'
+  | 'nesw-resize'
+  | 'nwse-resize'
+  | 'help'
+  | 'grab'
+  | 'grabbing'
+  | 'none';
+
 export type RemotePrintPolicy = 'auto' | 'prompt' | 'save-pdf' | 'dismiss';
 
 export interface CapabilityFlags {

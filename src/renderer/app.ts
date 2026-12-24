@@ -15,6 +15,7 @@ import {
   PermissionProfile,
   RecentConnectionEntry,
   RecordingMetadata,
+  RemoteCursorShape,
   SessionDiagEntry,
   SessionMode,
   SessionStatsUpdate,
@@ -73,6 +74,7 @@ function createSessionUi(summary: ActiveSessionSummary): SessionUiState {
     autoBitrate: state.settings?.autoBitrate !== false,
     codecMode: state.settings?.codecMode ?? 'auto',
     activeCodecLabel: '',
+    remoteCursorShape: 'default',
     grayscale: state.settings?.grayscale ?? false,
     audioMuted: false,
     whiteboardEnabled: false,
@@ -222,11 +224,16 @@ function renderShellChrome(): void {
 
   shellEl.classList.remove('shell--popout');
   const inSession = state.activeTab.startsWith('session:');
-  shellEl.classList.toggle('shell--session', inSession);
-  if (!inSession) {
+  const activeSessionId = inSession ? state.activeTab.slice('session:'.length) : null;
+  const activeSess = activeSessionId ? state.sessions.get(activeSessionId) : undefined;
+  const inControllerDesktop = Boolean(
+    activeSess && activeSess.summary.role === 'controller' && activeSess.summary.mode === 'desktop'
+  );
+  shellEl.classList.toggle('shell--session', inControllerDesktop);
+  if (!inControllerDesktop) {
     railEl.classList.remove('is-revealed');
   }
-  topBar.classList.toggle('top--session', inSession);
+  topBar.classList.toggle('top--session', inControllerDesktop);
 
   // Left Hover-Expanding Rail (auto-hides smoothly during connected remote sessions)
   const navItems: Array<{ id: string; label: string; iconName: Parameters<typeof icon>[0] }> = [
@@ -1845,6 +1852,17 @@ function subscribeIpcEvents(): void {
     const ui = state.sessions.get(p.sessionId);
     if (ui) {
       playAudioChunk(ui, p.header, p.bytes);
+    }
+  });
+
+  window.opendesk.on('opendesk:cursor-shape', (payload: unknown) => {
+    const p = payload as { sessionId: string; shape: RemoteCursorShape };
+    const ui = state.sessions.get(p.sessionId);
+    if (!ui) return;
+    ui.remoteCursorShape = p.shape || 'default';
+    const canvas = document.getElementById(`canvas-${p.sessionId}`) as HTMLCanvasElement | null;
+    if (canvas) {
+      canvas.style.cursor = ui.whiteboardEnabled ? 'crosshair' : ui.remoteCursorShape;
     }
   });
 

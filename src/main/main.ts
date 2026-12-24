@@ -195,6 +195,7 @@ let tray: Tray | null = null;
 let privacyWindows: BrowserWindow[] = [];
 let borderWindow: BrowserWindow | null = null;
 const popoutWindows = new Map<string, BrowserWindow>();
+let pendingDisplayMediaSourceId: string | null = null;
 
 const osBridge = createOsInputBridge(false);
 let lanDiscovery: LanDiscoveryService | null = null;
@@ -375,6 +376,15 @@ const sessionManager = new SessionManager(store, osBridge, {
   onDiagLog: (side, level, category, message) => {
     diagLogger.write(side, level, category, message);
   },
+  getLocalDiagLogTail: (maxLines = 220) => diagLogger.readTail(maxLines),
+  getLocalDiagMeta: () => ({
+    version: app.getVersion(),
+    platform: process.platform,
+    arch: process.arch,
+    osRelease: os.release(),
+    hostname: os.hostname(),
+    electron: process.versions.electron,
+  }),
   onRemotePrintJob: async ({ fileName, pdfBytes }) => {
     const policy = store.getSettings().remotePrintPolicy;
     if (policy === 'dismiss') return;
@@ -492,6 +502,23 @@ function createCaptureWorkerWindow(): void {
       nodeIntegration: false,
       backgroundThrottling: false,
     },
+  });
+  captureWindow.webContents.session.setDisplayMediaRequestHandler(async (_request, callback) => {
+    try {
+      const sources = await desktopCapturer.getSources({
+        types: ['screen'],
+        thumbnailSize: { width: 1, height: 1 },
+      });
+      const wantedId = pendingDisplayMediaSourceId;
+      const chosen = (wantedId ? sources.find((s) => s.id === wantedId) : undefined) ?? sources[0];
+      if (chosen) {
+        callback({ video: chosen });
+      } else {
+        callback({});
+      }
+    } catch {
+      callback({});
+    }
   });
   void captureWindow.loadFile(path.join(__dirname, '..', 'renderer', 'capture.html'));
 }
@@ -630,6 +657,10 @@ function wireSessionManagerEvents(): void {
 
   sessionManager.on('diag-telemetry', (payload) => {
     broadcastToUi('opendesk:diag-telemetry', payload);
+  });
+
+  sessionManager.on('cursor-shape', (payload) => {
+    broadcastToUi('opendesk:cursor-shape', payload);
   });
 
   sessionManager.on('history-updated', (recentList) => {
@@ -854,6 +885,8 @@ function registerIpcHandlers(): void {
       existing.focus();
       return true;
     }
+    let currentKey = key;
+    let currentDisplayIdx = displayIndex;
     const win = new BrowserWindow({
       width: 1100,
       height: 700,
@@ -870,13 +903,31 @@ function registerIpcHandlers(): void {
       query: { popoutSessionId: sessionId, displayIndex: String(displayIndex) },
     });
     sessionManager.registerPopoutDisplay(sessionId, displayIndex);
+    (win as unknown as { __updatePopoutTrack?: (nextIdx: number) => void }).__updatePopoutTrack = (nextIdx: number) => {
+      popoutWindows.delete(currentKey);
+      currentDisplayIdx = nextIdx;
+      currentKey = `${sessionId}:${nextIdx}`;
+      popoutWindows.set(currentKey, win);
+      win.setTitle(`OpenDesk — Monitor ${nextIdx + 1}`);
+    };
     win.on('closed', () => {
-      popoutWindows.delete(key);
-      sessionManager.unregisterPopoutDisplay(sessionId, displayIndex);
+      popoutWindows.delete(currentKey);
+      sessionManager.unregisterPopoutDisplay(sessionId, currentDisplayIdx);
     });
-    popoutWindows.set(key, win);
+    popoutWindows.set(currentKey, win);
     return true;
   });
+  ipcMain.handle(
+    'opendesk:set-popout-display',
+    (ev, sessionId: string, prevDisplayIndex: number, nextDisplayIndex: number) => {
+      const senderWin = BrowserWindow.fromWebContents(ev.sender);
+      const updaterFn = (senderWin as unknown as { __updatePopoutTrack?: (nextIdx: number) => void } | null)
+        ?.__updatePopoutTrack;
+      updaterFn?.(nextDisplayIndex);
+      sessionManager.switchPopoutDisplay(sessionId, prevDisplayIndex, nextDisplayIndex);
+      return true;
+    }
+  );
   ipcMain.handle(
     'opendesk:set-quality',
     (
@@ -1110,6 +1161,11 @@ function registerIpcHandlers(): void {
   });
 
   // Capture Worker IPC
+  ipcMain.handle('opendesk:set-pending-display-source', (_ev, sourceId: string) => {
+    pendingDisplayMediaSourceId = sourceId;
+    return true;
+  });
+
   ipcMain.handle('opendesk:capture-sources', async (_ev, withThumbnails = false) => {
     const displays = refreshDisplaysCache();
     const sources = await desktopCapturer.getSources({
@@ -1184,6 +1240,16 @@ function registerIpcHandlers(): void {
       logsDir: diagLogger.logsDir,
       tail: diagLogger.readTail(maxLines),
     };
+  });
+
+  ipcMain.handle('opendesk:collect-e2e-logs', async (_ev, sessionId: string, localUiReport = '') => {
+    const res = await sessionManager.collectEndToEndLogs(sessionId, localUiReport);
+    try {
+      clipboard.writeText(res.bundle);
+    } catch {
+      // Renderer also attempts navigator.clipboard.writeText
+    }
+    return { ok: true, bundle: res.bundle, remoteIncluded: res.remoteIncluded };
   });
 }
 

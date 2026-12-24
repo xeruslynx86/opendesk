@@ -3,9 +3,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DisplayInfo, KeyInputEvent, MouseInputEvent, SpecialKeyAction } from '../domain/types';
+import { DisplayInfo, KeyInputEvent, MouseInputEvent, RemoteCursorShape, SpecialKeyAction } from '../domain/types';
 import { translateKeyForMac } from '../domain/keymap';
-import type { BridgeDiagHandler } from './os-bridge';
+import type { BridgeDiagHandler, CursorShapeHandler } from './os-bridge';
 
 let cachedAppleSilicon: boolean | null = null;
 
@@ -50,10 +50,23 @@ export class MacOsInputBridge {
   private stdoutBuf = '';
   private stderrBuf = '';
   private diagHandler: BridgeDiagHandler | null = null;
+  private cursorShapeHandler: CursorShapeHandler | null = null;
+  private cursorWatchEnabled = false;
   private pendingRes = new Map<string, (res: { ok: boolean; width?: number; height?: number; message?: string }) => void>();
 
   setDiagHandler(handler: BridgeDiagHandler | null): void {
     this.diagHandler = handler;
+  }
+
+  setCursorShapeHandler(handler: CursorShapeHandler | null): void {
+    this.cursorShapeHandler = handler;
+  }
+
+  setCursorWatchEnabled(enabled: boolean): void {
+    if (this.cursorWatchEnabled === enabled) return;
+    this.cursorWatchEnabled = enabled;
+    if (!enabled && !this.proc) return;
+    this.send({ op: 'cursorWatch', enabled });
   }
 
   private emitDiag(level: 'info' | 'warn' | 'error', message: string): void {
@@ -181,12 +194,18 @@ export class MacOsInputBridge {
         this.stdoutBuf = this.stdoutBuf.slice(idx + 1);
         if (line === 'READY') {
           this.ready = true;
+          if (this.cursorWatchEnabled) {
+            this.proc?.stdin.write(JSON.stringify({ op: 'cursorWatch', enabled: true }) + '\n');
+          }
           const queuedCount = this.queue.length;
           for (const queued of this.queue) {
             this.proc?.stdin.write(queued);
           }
           this.queue = [];
           this.emitDiag('info', `[MacBridge] READY (flushed ${queuedCount} queued cmds)`);
+        } else if (line.startsWith('CUR:')) {
+          const shape = line.slice(4).trim() as RemoteCursorShape;
+          if (shape) this.cursorShapeHandler?.(shape);
         } else if (line.startsWith('INFO:') || line.startsWith('LOG:')) {
           this.emitDiag('info', `[MacBridge] ${line.slice(line.indexOf(':') + 1)}`);
         } else if (line.startsWith('ERR:')) {

@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import CoreGraphics
 import ApplicationServices
 import Darwin
@@ -25,6 +26,7 @@ struct InputCommand: Decodable {
     let shift: Bool?
     let action: String?
     let locked: Bool?
+    let enabled: Bool?
     let reqId: String?
     let displayIndex: Int?
     let width: Int?
@@ -92,6 +94,85 @@ final class DisplayModeManager {
         }
         savedDisplayId = nil
         savedMode = nil
+    }
+}
+
+final class CursorWatcher {
+    static let shared = CursorWatcher()
+    private let lock = NSLock()
+    private var enabled = false
+    private var forceEmit = false
+    private var started = false
+    private var knownMap: [(Data, String)] = []
+
+    private func ensureKnownCursors() {
+        if !knownMap.isEmpty { return }
+        let pairs: [(NSCursor, String)] = [
+            (NSCursor.arrow, "default"),
+            (NSCursor.iBeam, "text"),
+            (NSCursor.pointingHand, "pointer"),
+            (NSCursor.crosshair, "crosshair"),
+            (NSCursor.resizeLeftRight, "ew-resize"),
+            (NSCursor.resizeUpDown, "ns-resize"),
+            (NSCursor.openHand, "grab"),
+            (NSCursor.closedHand, "grabbing"),
+            (NSCursor.operationNotAllowed, "not-allowed"),
+        ]
+        for (cur, name) in pairs {
+            if let data = cur.image.tiffRepresentation {
+                knownMap.append((data, name))
+            }
+        }
+    }
+
+    private func detectShape() -> String {
+        ensureKnownCursors()
+        guard let cur = NSCursor.currentSystem, let data = cur.image.tiffRepresentation else {
+            return "default"
+        }
+        for (refData, name) in knownMap {
+            if refData == data {
+                return name
+            }
+        }
+        return "default"
+    }
+
+    func setEnabled(_ value: Bool) {
+        lock.lock()
+        enabled = value
+        if value { forceEmit = true }
+        let needStart = !started
+        started = true
+        lock.unlock()
+
+        if needStart {
+            let t = Thread {
+                var lastShape = ""
+                while true {
+                    self.lock.lock()
+                    let isOn = self.enabled
+                    let shouldForce = self.forceEmit
+                    self.lock.unlock()
+
+                    if !isOn {
+                        Thread.sleep(forTimeInterval: 0.15)
+                        continue
+                    }
+                    let shape = self.detectShape()
+                    if shouldForce || shape != lastShape {
+                        self.lock.lock()
+                        self.forceEmit = false
+                        self.lock.unlock()
+                        lastShape = shape
+                        print("CUR:\(shape)")
+                        fflush(stdout)
+                    }
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+            }
+            t.start()
+        }
     }
 }
 
@@ -319,6 +400,8 @@ func handleCommand(_ cmd: InputCommand) {
         }
     case "blockInput":
         InputBlocker.shared.setBlocked(cmd.locked ?? false)
+    case "cursorWatch":
+        CursorWatcher.shared.setEnabled(cmd.enabled ?? false)
     case "setResolution":
         let reqId = cmd.reqId ?? "0"
         let res = DisplayModeManager.shared.setBestResolution(

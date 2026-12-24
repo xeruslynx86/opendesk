@@ -150,6 +150,50 @@ export function classifyStreamHealth(session: SessionUiState): {
   };
 }
 
+function buildLocalSessionDiagReport(session: SessionUiState): string {
+  const health = classifyStreamHealth(session);
+  const host = session.hostDiag;
+  return [
+    `Peer: ${session.summary.peerAlias} (${session.summary.peerId}) · Role: ${session.summary.role} · PeerOS: ${session.summary.peerOs} · LocalOS: ${activeControllerCtx?.state.platform ?? 'unknown'}`,
+    `Input Settings: swapCmdCtrl=${session.swapCmdCtrl} mode=${session.keyboardMode} controlInput=${session.summary.capabilities.controlInput} cursorShape=${session.remoteCursorShape}`,
+    `Status: ${health.label} — ${health.detail}`,
+    `Local: ${session.fps}/${formatTargetFpsLabel(session)} FPS, RTT ${session.rttMs} ms, Link ${session.transportMode}, Quality ${session.qualityPreset}, AutoBitrate=${session.autoBitrate}, Codec ${session.activeCodecLabel || session.codecMode}, MaxGap ${Math.round(session.maxFrameGapMs)} ms, DecQueue ${session.decodeQueueSize}`,
+    host
+      ? `Host: ${host.captureFps}/${host.targetFps} FPS, ${host.width}x${host.height} ${host.codec}, Bitrate ${host.bitrateKbps} kbps (${Math.round(host.adaptiveFactor * 100)}%), Tier ${host.networkTier ?? 'unknown'}, EncQueue ${host.encodeQueueSize} (${host.encoderDroppedFrames} skip), SocketQueue ${Math.round(host.socketQueueBytes / 1024)} KB, NetDrops ${host.droppedVideoFrames}`
+      : 'Host: telemetry not received yet',
+    '--- Live Dual-End Session Events ---',
+    ...session.diagLogs.map(
+      (e) => `[${formatDiagTime(e.ts)}] [${e.side.toUpperCase()}] [${e.level.toUpperCase()}][${e.category}] ${e.message}`
+    ),
+  ].join('\n');
+}
+
+async function copyEndToEndSessionLogs(session: SessionUiState): Promise<void> {
+  const sid = session.summary.sessionId;
+  const uiReport = buildLocalSessionDiagReport(session);
+  try {
+    const res = await window.opendesk.collectEndToEndLogs(sid, uiReport);
+    try {
+      await navigator.clipboard.writeText(res.bundle);
+    } catch {
+      // Main process already wrote to OS clipboard
+    }
+    showToast(
+      res.remoteIncluded
+        ? 'Copied End-to-End logs (Controller + Remote) to clipboard'
+        : 'Copied local logs (remote peer did not respond with E2E logs)',
+      res.remoteIncluded ? 'success' : 'info'
+    );
+  } catch {
+    try {
+      await navigator.clipboard.writeText(uiReport);
+      showToast('Copied local session logs to clipboard', 'info');
+    } catch {
+      showToast('Failed to copy End-to-End logs', 'error');
+    }
+  }
+}
+
 export function appendSessionDiag(
   session: SessionUiState,
   entry: Omit<SessionDiagEntry, 'ts'> & { ts?: number }
@@ -1064,7 +1108,7 @@ function renderDrawerContent(session: SessionUiState, state: AppState, rerender:
           <span>${icon('activity', 14)} Live Dual-End Diagnostics</span>
           <div style="display:flex;gap:4px;align-items:center;">
             <button tabindex="-1" id="diag-open-logs-${sid}" class="btn-sm" title="Open opendesk-diag.log folder">Log File</button>
-            <button tabindex="-1" id="diag-copy-${sid}" class="btn-sm" title="Copy diagnostic report + file log tail to clipboard">${icon('copy', 12)} Copy</button>
+            <button tabindex="-1" id="diag-copy-${sid}" class="btn-sm btn-primary" title="Autonomously pull &amp; copy logs from both controller and remote device">${icon('copy', 12)} Copy E2E Logs</button>
             <button tabindex="-1" id="diag-clear-${sid}" class="btn-sm" title="Clear log">Clear</button>
             <button tabindex="-1" class="iconbtn drawer-close" title="Close">${icon('close', 14)}</button>
           </div>
@@ -1320,6 +1364,7 @@ export function renderSessionView(
 
   // Host View (incoming session being served from this machine)
   if (!isController) {
+    const hostStats = session.hostDiag;
     container.innerHTML = `
       <div class="session-view">
         <div class="sess-hud">
@@ -1327,6 +1372,7 @@ export function renderSessionView(
           <strong>${escapeHtml(s.peerAlias)} (${escapeHtml(s.peerId)})</strong>
           <span class="muted mono" style="font-size:12px;">${escapeHtml(s.peerAddress)}</span>
           <div style="flex:1;"></div>
+          <button id="host-copy-e2e-${sid}" class="btn-sm" title="Autonomously pull &amp; copy logs from both devices">${icon('copy', 13)} Copy E2E Logs</button>
           <button id="sess-diag-${sid}" class="btn-sm ${session.drawer === 'diag' ? 'btn-active' : ''}">${icon('activity', 13)} Logs</button>
           <button id="sess-switch-${sid}" class="btn-sm">${icon('swap', 13)} Switch Sides</button>
           <button id="sess-chat-${sid}" class="btn-sm ${session.drawer === 'chat' ? 'btn-active' : ''}">${icon('chat', 13)} Chat</button>
@@ -1334,18 +1380,54 @@ export function renderSessionView(
           <button id="sess-disconnect-${sid}" class="btn-sm btn-danger">Terminate</button>
         </div>
         <div class="session-body">
-          <div class="dashboard" style="flex:1;">
-            <div class="card" style="max-width:720px;">
-              <h3 class="card-title" style="margin-bottom:8px;">Active Incoming Session Controls</h3>
-              <p class="muted" style="margin-top:0;">Operator <strong>${escapeHtml(s.peerAlias)}</strong> is connected over TLS 1.3. Toggle permissions live below.</p>
-              <div class="kv-list">
-                <div class="kv-row"><span>Peer Ed25519 Fingerprint</span><span class="mono">${escapeHtml(s.peerFingerprint)}</span></div>
-                <div class="kv-row"><span>Privacy Curtain</span><span>${s.privacyMode ? 'ACTIVE' : 'Off'}</span></div>
-                <div class="kv-row"><span>Local Input Lock</span><span>${s.remoteInputLocked ? 'LOCKED' : 'Unlocked'}</span></div>
+          <div class="host-view-wrap">
+            <div class="host-grid">
+              <div class="card">
+                <h3 class="card-title" style="margin-bottom:6px;">Active Incoming Session</h3>
+                <p class="muted" style="margin-top:0;font-size:12.5px;">Operator <strong>${escapeHtml(s.peerAlias)}</strong> is connected over TLS 1.3 (${escapeHtml(s.transportMode === 'udp-p2p' ? 'UDP P2P' : 'TCP')}).</p>
+
+                <div style="margin-top:12px;">
+                  <span class="eyebrow">Peer Ed25519 Fingerprint</span>
+                  <div class="host-fp-box">
+                    <span class="host-fp-box__val">${escapeHtml(s.peerFingerprint)}</span>
+                    <button id="host-copy-fp-${sid}" class="iconbtn" title="Copy fingerprint" style="flex-shrink:0;">${icon('copy', 13)}</button>
+                  </div>
+                </div>
+
+                <div class="host-stat-strip">
+                  <div class="host-stat-tile">
+                    <span class="host-stat-tile__lbl">Transport / RTT</span>
+                    <span class="host-stat-tile__val">${s.transportMode === 'udp-p2p' ? 'UDP P2P' : 'TLS TCP'} · ${session.rttMs || '—'} ms</span>
+                  </div>
+                  <div class="host-stat-tile">
+                    <span class="host-stat-tile__lbl">Stream / Codec</span>
+                    <span class="host-stat-tile__val">${hostStats ? `${hostStats.captureFps}/${hostStats.targetFps} FPS · ${escapeHtml(hostStats.codec)}` : 'Active'}</span>
+                  </div>
+                  <div class="host-stat-tile">
+                    <span class="host-stat-tile__lbl">Bitrate / Link</span>
+                    <span class="host-stat-tile__val">${hostStats ? `${hostStats.bitrateKbps} kbps${hostStats.networkTier ? ` · ${hostStats.networkTier}` : ''}` : 'Adaptive'}</span>
+                  </div>
+                </div>
+
+                <div class="kv-list" style="margin-top:14px;">
+                  <div class="kv-row"><span>Operator Address</span><span class="mono">${escapeHtml(s.peerAddress)}</span></div>
+                  <div class="kv-row"><span>Privacy Curtain</span><span>${s.privacyMode ? 'ACTIVE' : 'Off'}</span></div>
+                  <div class="kv-row"><span>Local Input Lock</span><span>${s.remoteInputLocked ? 'LOCKED' : 'Unlocked'}</span></div>
+                </div>
               </div>
-              <div style="margin-top:16px;">
-                <span class="eyebrow">Live Session Capabilities</span>
-                <div class="cap-grid" style="margin-top:8px;">
+
+              <div class="card">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;">
+                  <div>
+                    <h3 class="card-title" style="margin:0;">Live Session Capabilities</h3>
+                    <p class="muted" style="margin:4px 0 0;font-size:12px;">Changes take effect immediately without disconnecting.</p>
+                  </div>
+                  <div style="display:flex;gap:6px;flex-shrink:0;">
+                    <button id="host-caps-all-${sid}" class="btn-sm">Allow All</button>
+                    <button id="host-caps-view-${sid}" class="btn-sm">View Only</button>
+                  </div>
+                </div>
+                <div class="cap-grid" style="margin-top:12px;">
                   ${ALL_CAPABILITY_KEYS.map(
                     (key) => `
                     <label class="checkbox-row">
@@ -1362,6 +1444,12 @@ export function renderSessionView(
         </div>
       </div>
     `;
+    const applyCaps = (nextCaps: CapabilityFlags) => {
+      s.capabilities = nextCaps;
+      void window.opendesk.updateSessionCapabilities(sid, nextCaps);
+      showToast('Updated live session permissions', 'info');
+      rerender();
+    };
     container.querySelectorAll<HTMLInputElement>('.host-live-cap').forEach((cb) => {
       cb.addEventListener('change', () => {
         const nextCaps: CapabilityFlags = { ...s.capabilities };
@@ -1372,6 +1460,25 @@ export function renderSessionView(
         void window.opendesk.updateSessionCapabilities(sid, nextCaps);
         showToast('Updated live session permissions', 'info');
       });
+    });
+    container.querySelector(`#host-caps-all-${sid}`)?.addEventListener('click', () => {
+      const nextCaps: CapabilityFlags = { ...s.capabilities };
+      for (const k of ALL_CAPABILITY_KEYS) nextCaps[k] = true;
+      applyCaps(nextCaps);
+    });
+    container.querySelector(`#host-caps-view-${sid}`)?.addEventListener('click', () => {
+      const nextCaps: CapabilityFlags = { ...s.capabilities };
+      for (const k of ALL_CAPABILITY_KEYS) nextCaps[k] = false;
+      applyCaps(nextCaps);
+    });
+    container.querySelector(`#host-copy-fp-${sid}`)?.addEventListener('click', () => {
+      void navigator.clipboard.writeText(s.peerFingerprint).then(
+        () => showToast('Copied peer Ed25519 fingerprint', 'success'),
+        () => showToast('Failed to copy fingerprint', 'error')
+      );
+    });
+    container.querySelector(`#host-copy-e2e-${sid}`)?.addEventListener('click', () => {
+      void copyEndToEndSessionLogs(session);
     });
     container.querySelector(`#sess-switch-${sid}`)?.addEventListener('click', () => {
       if (onRequestSwitchSides) {
@@ -1406,6 +1513,9 @@ export function renderSessionView(
   const scaleShort = session.scalingMode === 'shrink' ? 'Fit' : session.scalingMode === 'original' ? '1:1' : 'Stretch';
   const codecShort = formatCodecModeShort(session.codecMode);
   const isPinnedNow = isEffectiveToolbarPinned(session);
+  const currentDisplayIdx = state.popoutSessionId ? state.popoutDisplayIndex : s.activeDisplayIndex;
+  const nextPopoutDisplayIdx =
+    displays.find((d) => d.index !== currentDisplayIdx)?.index ?? currentDisplayIdx;
 
   container.innerHTML = `
     <div class="session-view" id="session-root-${sid}">
@@ -1438,9 +1548,14 @@ export function renderSessionView(
                   ${displays
                     .map(
                       (d) =>
-                        `<button tabindex="-1" class="iconbtn mon-btn ${s.activeDisplayIndex === d.index ? 'is-on' : ''}" data-idx="${d.index}" title="Monitor ${d.index + 1}: ${escapeHtml(d.name)} (${d.width}×${d.height})">${monitorIcon(d.index + 1, 17)}</button>`
+                        `<button tabindex="-1" class="iconbtn mon-btn ${currentDisplayIdx === d.index ? 'is-on' : ''}" data-idx="${d.index}" title="Monitor ${d.index + 1}: ${escapeHtml(d.name)} (${d.width}×${d.height})">${monitorIcon(d.index + 1, 17)}</button>`
                     )
                     .join('')}
+                  ${
+                    !state.popoutSessionId
+                      ? `<button tabindex="-1" id="btn-popout-hud-${sid}" class="iconbtn" title="Pop out Monitor ${nextPopoutDisplayIdx + 1} in a separate window (view both monitors simultaneously)">${icon('external', 14)}</button>`
+                      : ''
+                  }
                 </div>
                 <span class="toolbar-sep"></span>`
               : ''
@@ -1462,10 +1577,14 @@ export function renderSessionView(
                               ${displays
                                 .map(
                                   (d) =>
-                                    `<button tabindex="-1" class="chip mon-btn ${s.activeDisplayIndex === d.index ? 'is-on' : ''}" data-idx="${d.index}">${monitorIcon(d.index + 1, 14)} Display ${d.index + 1} (${d.width}×${d.height})</button>`
+                                    `<button tabindex="-1" class="chip mon-btn ${currentDisplayIdx === d.index ? 'is-on' : ''}" data-idx="${d.index}">${monitorIcon(d.index + 1, 14)} Display ${d.index + 1} (${d.width}×${d.height})</button>`
                                 )
                                 .join('')}
-                              <button tabindex="-1" id="btn-popout-${sid}" class="chip">${icon('external', 12)} Popout</button>
+                              ${
+                                !state.popoutSessionId
+                                  ? `<button tabindex="-1" id="btn-popout-${sid}" class="chip">${icon('external', 12)} Popout Monitor ${nextPopoutDisplayIdx + 1}</button>`
+                                  : ''
+                              }
                             </div>
                           </div>`
                         : ''
@@ -1542,6 +1661,7 @@ export function renderSessionView(
                       <span class="popcard__lbl">System & Privileged Keys</span>
                       <div class="popcard__menu-grid">
                         <button id="btn-sync-clip-${sid}" class="popcard__action" ${!s.capabilities.accessClipboard ? 'disabled' : ''}>${icon('copy', 13)} ${s.capabilities.accessClipboard ? 'Sync Clipboard (2-Way)' : 'Clipboard Disabled'}</button>
+                        <button id="btn-copy-e2e-${sid}" class="popcard__action">${icon('activity', 13)} Copy End-to-End Logs</button>
                         <button class="popcard__action sys-act" data-act="ctrl-alt-del">Ctrl + Alt + Del</button>
                         <button class="popcard__action sys-act" data-act="task-manager">Task Manager</button>
                         <button class="popcard__action sys-act" data-act="desktop-left">Desktop ← (Win+Ctrl+←)</button>
@@ -1617,7 +1737,7 @@ export function renderSessionView(
       <div class="session-body">
         <div class="viewport-wrap" id="vp-${sid}">
           <div class="canvas-stage">
-            <canvas id="canvas-${sid}" class="remote-canvas" tabindex="0" width="${session.canvasWidth || 1280}" height="${session.canvasHeight || 720}"></canvas>
+            <canvas id="canvas-${sid}" class="remote-canvas" tabindex="0" width="${session.canvasWidth || 1280}" height="${session.canvasHeight || 720}" style="cursor:${session.whiteboardEnabled ? 'crosshair' : session.remoteCursorShape};"></canvas>
             <canvas id="wb-${sid}" class="whiteboard-canvas ${session.whiteboardEnabled ? 'drawing' : ''}" width="${session.canvasWidth || 1280}" height="${session.canvasHeight || 720}"></canvas>
           </div>
           ${
@@ -1677,7 +1797,7 @@ export function renderSessionView(
 
   wireRemoteInputHandlers(newCanvas, session, state, rerender);
   wireWhiteboardDrawing(wbCanvas, session, state);
-  wireToolbarHandlers(container, newCanvas, session, rerender, onRequestSwitchSides);
+  wireToolbarHandlers(container, newCanvas, session, state, rerender, onRequestSwitchSides);
   wireDrawerEvents(container, session, rerender);
 }
 
@@ -1855,6 +1975,7 @@ function wireToolbarHandlers(
   container: HTMLElement,
   canvas: HTMLCanvasElement,
   session: SessionUiState,
+  state: AppState,
   rerender: () => void,
   onRequestSwitchSides?: (session: SessionUiState) => void
 ): void {
@@ -1965,8 +2086,26 @@ function wireToolbarHandlers(
   container.querySelectorAll<HTMLButtonElement>('.mon-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const idx = Number(btn.dataset.idx);
-      const prevIdx = session.summary.activeDisplayIndex;
       session.openPopover = 'none';
+      if (state.popoutSessionId) {
+        // Independent monitor switch ONLY for this popout window — leaves main window untouched!
+        const prevIdx = state.popoutDisplayIndex;
+        if (idx !== prevIdx) {
+          state.popoutDisplayIndex = idx;
+          closeSessionDecoder(sid);
+          appendSessionDiag(session, {
+            side: 'local',
+            level: 'info',
+            category: 'display',
+            message: `Popout window switched display independently: M${prevIdx + 1} → M${idx + 1}`,
+          });
+          void window.opendesk.setPopoutDisplay(sid, prevIdx, idx);
+          rerender();
+        }
+        focusCanvas();
+        return;
+      }
+      const prevIdx = session.summary.activeDisplayIndex;
       if (idx !== prevIdx) {
         appendSessionDiag(session, {
           side: 'local',
@@ -1980,9 +2119,20 @@ function wireToolbarHandlers(
     });
   });
 
-  container.querySelector(`#btn-popout-${sid}`)?.addEventListener('click', () => {
+  const openSmartPopout = () => {
     session.openPopover = 'none';
-    void window.opendesk.openMonitorPopout(sid, session.summary.activeDisplayIndex);
+    const currentIdx = state.popoutSessionId ? state.popoutDisplayIndex : session.summary.activeDisplayIndex;
+    const otherDisplay = session.summary.displays.find((d) => d.index !== currentIdx);
+    const targetIdx = otherDisplay ? otherDisplay.index : currentIdx;
+    void window.opendesk.openMonitorPopout(sid, targetIdx);
+    rerender();
+    focusCanvas();
+  };
+  container.querySelector(`#btn-popout-${sid}`)?.addEventListener('click', openSmartPopout);
+  container.querySelector(`#btn-popout-hud-${sid}`)?.addEventListener('click', openSmartPopout);
+  container.querySelector(`#btn-copy-e2e-${sid}`)?.addEventListener('click', () => {
+    session.openPopover = 'none';
+    void copyEndToEndSessionLogs(session);
     rerender();
     focusCanvas();
   });
@@ -2311,31 +2461,8 @@ function wireDrawerEvents(container: HTMLElement, session: SessionUiState, reren
     updateDiagDrawerDom(session);
   });
 
-  container.querySelector(`#diag-copy-${sid}`)?.addEventListener('click', async () => {
-    const health = classifyStreamHealth(session);
-    const host = session.hostDiag;
-    const fileLog = await window.opendesk.readDiagLog(250).catch(() => ({ logPath: '', logsDir: '', tail: '' }));
-    const header = [
-      `OpenDesk Dual-End Diagnostics Report (${new Date().toISOString()})`,
-      `Peer: ${session.summary.peerAlias} (${session.summary.peerId}) · Role: ${session.summary.role} · PeerOS: ${session.summary.peerOs} · LocalOS: ${activeControllerCtx?.state.platform ?? 'unknown'}`,
-      `Input Settings: swapCmdCtrl=${session.swapCmdCtrl} mode=${session.keyboardMode} controlInput=${session.summary.capabilities.controlInput}`,
-      `Status: ${health.label} — ${health.detail}`,
-      `Local: ${session.fps}/${session.targetFps} FPS, RTT ${session.rttMs} ms, Link ${session.transportMode}, Quality ${session.qualityPreset}, Codec ${session.activeCodecLabel || session.codecMode}, MaxGap ${Math.round(session.maxFrameGapMs)} ms, DecQueue ${session.decodeQueueSize}`,
-      host
-        ? `Host: ${host.captureFps}/${host.targetFps} FPS, ${host.width}x${host.height} ${host.codec}, Bitrate ${host.bitrateKbps} kbps (${Math.round(host.adaptiveFactor * 100)}%), EncQueue ${host.encodeQueueSize} (${host.encoderDroppedFrames} skip), SocketQueue ${Math.round(host.socketQueueBytes / 1024)} KB, NetDrops ${host.droppedVideoFrames}`
-        : 'Host: telemetry not received yet',
-      '--- Live Dual-End Events ---',
-      ...session.diagLogs.map(
-        (e) => `[${formatDiagTime(e.ts)}] [${e.side.toUpperCase()}] [${e.level.toUpperCase()}][${e.category}] ${e.message}`
-      ),
-      ...(fileLog.tail ? [`--- Local File Log (${fileLog.logPath}) ---`, fileLog.tail] : []),
-    ].join('\n');
-    try {
-      await navigator.clipboard.writeText(header);
-      showToast('Copied dual-end diagnostics report to clipboard', 'success');
-    } catch {
-      showToast('Failed to copy diagnostics report', 'error');
-    }
+  container.querySelector(`#diag-copy-${sid}`)?.addEventListener('click', () => {
+    void copyEndToEndSessionLogs(session);
   });
 
   const measureTermSize = (): { cols: number; rows: number } => {

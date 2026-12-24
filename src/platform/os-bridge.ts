@@ -1,4 +1,4 @@
-import { DisplayInfo, KeyInputEvent, MouseInputEvent, SpecialKeyAction } from '../domain/types';
+import { DisplayInfo, KeyInputEvent, MouseInputEvent, RemoteCursorShape, SpecialKeyAction } from '../domain/types';
 import { Win32InputBridge } from './win32-bridge';
 import { MacOsInputBridge } from './macos-bridge';
 
@@ -10,10 +10,13 @@ export interface DisplayResolutionResult {
 }
 
 export type BridgeDiagHandler = (level: 'info' | 'warn' | 'error', message: string) => void;
+export type CursorShapeHandler = (shape: RemoteCursorShape) => void;
 
 export interface OsInputBridge {
   start(): void;
   setDiagHandler?(handler: BridgeDiagHandler | null): void;
+  setCursorShapeHandler?(handler: CursorShapeHandler | null): void;
+  setCursorWatchEnabled?(enabled: boolean): void;
   injectMouse(ev: MouseInputEvent, displays: DisplayInfo[]): void;
   injectKey(ev: KeyInputEvent): void;
   injectSpecialKey(action: SpecialKeyAction): void;

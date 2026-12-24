@@ -3,9 +3,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DisplayInfo, KeyInputEvent, MouseInputEvent, SpecialKeyAction } from '../domain/types';
+import { DisplayInfo, KeyInputEvent, MouseInputEvent, RemoteCursorShape, SpecialKeyAction } from '../domain/types';
 import { Win32KeyCommand, Win32KeyTracker } from '../domain/keymap';
-import type { BridgeDiagHandler } from './os-bridge';
+import type { BridgeDiagHandler, CursorShapeHandler } from './os-bridge';
 
 const WIN32_HELPER_PS1 = `
 $ErrorActionPreference = 'SilentlyContinue'
@@ -82,6 +82,96 @@ public static class OpenDeskWin32 {
 
     [DllImport("sas.dll")]
     public static extern void SendSAS(bool asUser);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT {
+        public int x;
+        public int y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct CURSORINFO {
+        public int cbSize;
+        public int flags;
+        public IntPtr hCursor;
+        public POINT ptScreenPos;
+    }
+
+    [DllImport("user32.dll")]
+    public static extern bool GetCursorInfo(ref CURSORINFO pci);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr LoadCursor(IntPtr hInstance, IntPtr lpCursorName);
+
+    private static readonly object StdoutLock = new object();
+    private static volatile bool CursorWatchEnabled = false;
+    private static volatile bool CursorForceEmit = false;
+
+    private static void WriteOut(string msg) {
+        lock (StdoutLock) {
+            Console.Out.WriteLine(msg);
+            Console.Out.Flush();
+        }
+    }
+
+    private static readonly Dictionary<IntPtr, string> StockCursors = new Dictionary<IntPtr, string>();
+
+    private static void InitStockCursors() {
+        StockCursors.Clear();
+        Action<int, string> reg = (idc, name) => {
+            IntPtr h = LoadCursor(IntPtr.Zero, new IntPtr(idc));
+            if (h != IntPtr.Zero && !StockCursors.ContainsKey(h)) {
+                StockCursors[h] = name;
+            }
+        };
+        reg(32512, "default");     // IDC_ARROW
+        reg(32513, "text");        // IDC_IBEAM
+        reg(32514, "wait");        // IDC_WAIT
+        reg(32515, "crosshair");   // IDC_CROSS
+        reg(32642, "nwse-resize"); // IDC_SIZENWSE
+        reg(32643, "nesw-resize"); // IDC_SIZENESW
+        reg(32644, "ew-resize");   // IDC_SIZEWE
+        reg(32645, "ns-resize");   // IDC_SIZENS
+        reg(32646, "move");        // IDC_SIZEALL
+        reg(32648, "not-allowed"); // IDC_NO
+        reg(32649, "pointer");     // IDC_HAND
+        reg(32650, "progress");    // IDC_APPSTARTING
+        reg(32651, "help");        // IDC_HELP
+    }
+
+    private static string DetectCursorShape() {
+        CURSORINFO ci = new CURSORINFO();
+        ci.cbSize = Marshal.SizeOf(typeof(CURSORINFO));
+        if (!GetCursorInfo(ref ci)) return "default";
+        if ((ci.flags & 0x00000001) == 0) return "none"; // CURSOR_SHOWING not set
+        string shape;
+        if (StockCursors.TryGetValue(ci.hCursor, out shape)) return shape;
+        return "default";
+    }
+
+    private static void StartCursorWatchThread() {
+        InitStockCursors();
+        Thread t = new Thread(() => {
+            string lastShape = "";
+            while (true) {
+                if (!CursorWatchEnabled) {
+                    Thread.Sleep(150);
+                    continue;
+                }
+                try {
+                    string shape = DetectCursorShape();
+                    if (CursorForceEmit || shape != lastShape) {
+                        CursorForceEmit = false;
+                        lastShape = shape;
+                        WriteOut("CUR:" + shape);
+                    }
+                } catch {}
+                Thread.Sleep(33);
+            }
+        });
+        t.IsBackground = true;
+        t.Start();
+    }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     public struct DEVMODE {
@@ -380,9 +470,9 @@ public static class OpenDeskWin32 {
                 isElevated = new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
             }
         } catch {}
-        Console.Out.WriteLine("INFO:Win32 helper started elevated=" + isElevated + " pid=" + Process.GetCurrentProcess().Id + " initialReleasedMods=" + initialReleased + " mods=" + GetModifierSnapshot());
-        Console.Out.WriteLine("READY");
-        Console.Out.Flush();
+        StartCursorWatchThread();
+        WriteOut("INFO:Win32 helper started elevated=" + isElevated + " pid=" + Process.GetCurrentProcess().Id + " initialReleasedMods=" + initialReleased + " mods=" + GetModifierSnapshot());
+        WriteOut("READY");
 
         string line;
         while ((line = Console.In.ReadLine()) != null) {
@@ -420,8 +510,7 @@ public static class OpenDeskWin32 {
                     int err;
                     uint sent = KeyUnicode(ch, up, out err);
                     if (sent == 0 || !up) {
-                        Console.Out.WriteLine((sent == 0 ? "ERR:" : "LOG:") + "KU ch=" + ch + " up=" + (up ? 1 : 0) + " sent=" + sent + " err=" + err + " fg=" + GetForegroundProcessName() + " mods=" + GetModifierSnapshot());
-                        Console.Out.Flush();
+                        WriteOut((sent == 0 ? "ERR:" : "LOG:") + "KU ch=" + ch + " up=" + (up ? 1 : 0) + " sent=" + sent + " err=" + err + " fg=" + GetForegroundProcessName() + " mods=" + GetModifierSnapshot());
                     }
                 } else if (op == "KK" && p.Length >= 6) {
                     ushort vk = (ushort)ParseInt(p[1]);
@@ -438,12 +527,10 @@ public static class OpenDeskWin32 {
                         uint flags = (ext ? KEYEVENTF_EXTENDEDKEY : 0) | (up ? KEYEVENTF_KEYUP : 0);
                         sent = KeyEvent(vk, scan, flags, out err);
                     }
-                    Console.Out.WriteLine((sent == 0 ? "ERR:" : "LOG:") + "KK vk=0x" + vk.ToString("X2") + " scan=0x" + scan.ToString("X2") + " ext=" + (ext ? 1 : 0) + " up=" + (up ? 1 : 0) + " sent=" + sent + " err=" + err + " fg=" + GetForegroundProcessName() + " mods=" + GetModifierSnapshot());
-                    Console.Out.Flush();
+                    WriteOut((sent == 0 ? "ERR:" : "LOG:") + "KK vk=0x" + vk.ToString("X2") + " scan=0x" + scan.ToString("X2") + " ext=" + (ext ? 1 : 0) + " up=" + (up ? 1 : 0) + " sent=" + sent + " err=" + err + " fg=" + GetForegroundProcessName() + " mods=" + GetModifierSnapshot());
                 } else if (op == "RK") {
                     int rel = ReleaseAllModifiers();
-                    Console.Out.WriteLine("LOG:RK released=" + rel + " fg=" + GetForegroundProcessName() + " mods=" + GetModifierSnapshot());
-                    Console.Out.Flush();
+                    WriteOut("LOG:RK released=" + rel + " fg=" + GetForegroundProcessName() + " mods=" + GetModifierSnapshot());
                 } else if (op == "SP" && p.Length >= 2) {
                     int spErr = 0;
                     uint spSent = 0;
@@ -466,14 +553,16 @@ public static class OpenDeskWin32 {
                             ReleaseAllModifiers();
                             break;
                     }
-                    Console.Out.WriteLine((spErr != 0 ? "ERR:" : "LOG:") + "SP act=" + p[1] + " sent=" + spSent + " err=" + spErr + " fg=" + GetForegroundProcessName() + " mods=" + GetModifierSnapshot());
-                    Console.Out.Flush();
+                    WriteOut((spErr != 0 ? "ERR:" : "LOG:") + "SP act=" + p[1] + " sent=" + spSent + " err=" + spErr + " fg=" + GetForegroundProcessName() + " mods=" + GetModifierSnapshot());
                 } else if (op == "BL" && p.Length >= 2) {
                     BlockInput(p[1] == "1");
+                } else if (op == "CW" && p.Length >= 2) {
+                    bool en = p[1] == "1";
+                    CursorWatchEnabled = en;
+                    if (en) CursorForceEmit = true;
                 } else if (op == "SR" && p.Length >= 5) {
                     string r = SetBestResolution(ParseInt(p[2]), ParseInt(p[3]), ParseInt(p[4]));
-                    Console.Out.WriteLine("RES:" + p[1] + ":" + r);
-                    Console.Out.Flush();
+                    WriteOut("RES:" + p[1] + ":" + r);
                 } else if (op == "RR") {
                     RestoreResolution();
                 }
@@ -519,9 +608,22 @@ export class Win32InputBridge {
   private scriptPath: string | null = null;
   private readonly keyTracker = new Win32KeyTracker();
   private diagHandler: BridgeDiagHandler | null = null;
+  private cursorShapeHandler: CursorShapeHandler | null = null;
+  private cursorWatchEnabled = false;
 
   setDiagHandler(handler: BridgeDiagHandler | null): void {
     this.diagHandler = handler;
+  }
+
+  setCursorShapeHandler(handler: CursorShapeHandler | null): void {
+    this.cursorShapeHandler = handler;
+  }
+
+  setCursorWatchEnabled(enabled: boolean): void {
+    if (this.cursorWatchEnabled === enabled) return;
+    this.cursorWatchEnabled = enabled;
+    if (!enabled && !this.proc) return;
+    this.sendLine(`CW\t${enabled ? '1' : '0'}`);
   }
 
   private emitDiag(level: 'info' | 'warn' | 'error', message: string): void {
@@ -621,12 +723,18 @@ export class Win32InputBridge {
         this.stdoutBuf = this.stdoutBuf.slice(idx + 1);
         if (line === 'READY') {
           this.ready = true;
+          if (this.cursorWatchEnabled) {
+            this.proc?.stdin.write('CW\t1\n');
+          }
           const queuedCount = this.queue.length;
           for (const queued of this.queue) {
             this.proc?.stdin.write(queued);
           }
           this.queue = [];
           this.emitDiag('info', `[Win32Bridge] READY (flushed ${queuedCount} queued cmds)`);
+        } else if (line.startsWith('CUR:')) {
+          const shape = line.slice(4).trim() as RemoteCursorShape;
+          if (shape) this.cursorShapeHandler?.(shape);
         } else if (line.startsWith('INFO:')) {
           this.emitDiag('info', `[Win32Bridge] ${line.slice(5)}`);
         } else if (line.startsWith('LOG:')) {

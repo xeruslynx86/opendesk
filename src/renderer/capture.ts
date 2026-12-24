@@ -294,18 +294,61 @@ async function ensureStreamForPipeline(p: DisplayPipeline, cachedSources?: Captu
   p.forceNextKeyframe = true;
 
   try {
-    const constraints = {
-      audio: false,
-      video: {
-        mandatory: {
-          chromeMediaSource: 'desktop',
-          chromeMediaSourceId: matchedSource.id,
-          maxFrameRate: 60,
-        },
-      },
-    } as unknown as MediaStreamConstraints;
+    // Prefer getDisplayMedia({ cursor: 'never' }) so the remote host OS cursor is NOT baked into
+    // the video stream — the controller renders its own native zero-latency OS cursor with synced shapes!
+    let acquiredViaDisplayMedia = false;
+    if (typeof navigator.mediaDevices.getDisplayMedia === 'function') {
+      try {
+        await api.setPendingDisplayMediaSource(matchedSource.id);
+        const dmConstraints = {
+          audio: false,
+          video: {
+            cursor: 'never',
+            frameRate: { ideal: 60, max: 60 },
+          },
+        } as unknown as MediaStreamConstraints;
+        p.videoStream = await navigator.mediaDevices.getDisplayMedia(dmConstraints);
+        acquiredViaDisplayMedia = true;
+        const vTrack = p.videoStream.getVideoTracks()[0];
+        const tSettings = vTrack?.getSettings?.() as Record<string, unknown> | undefined;
+        maybeEmitCaptureDiag(
+          p.displayIndex,
+          {
+            level: 'info',
+            category: 'display',
+            message: `Display ${p.displayIndex + 1} stream via getDisplayMedia (cursor=${String(tSettings?.cursor ?? 'never')})`,
+          },
+          true
+        );
+      } catch {
+        p.videoStream = null;
+      }
+    }
 
-    p.videoStream = await navigator.mediaDevices.getUserMedia(constraints);
+    if (!p.videoStream) {
+      const constraints = {
+        audio: false,
+        video: {
+          mandatory: {
+            chromeMediaSource: 'desktop',
+            chromeMediaSourceId: matchedSource.id,
+            maxFrameRate: 60,
+          },
+        },
+      } as unknown as MediaStreamConstraints;
+      p.videoStream = await navigator.mediaDevices.getUserMedia(constraints);
+      if (!acquiredViaDisplayMedia) {
+        maybeEmitCaptureDiag(
+          p.displayIndex,
+          {
+            level: 'info',
+            category: 'display',
+            message: `Display ${p.displayIndex + 1} stream via legacy desktop getUserMedia fallback`,
+          },
+          true
+        );
+      }
+    }
     p.videoEl = document.createElement('video');
     p.videoEl.srcObject = p.videoStream;
     p.videoEl.muted = true;

@@ -48,6 +48,7 @@ export enum MessageType {
   SwitchSidesRequest = 0x25,
   SwitchSidesAccept = 0x26,
   OperatorCursor = 0x27,
+  CursorShape = 0x28,
 
   // Clipboard & Files
   ClipboardText = 0x30,
@@ -77,6 +78,8 @@ export enum MessageType {
   ElevationRequest = 0x47,
   WolRelayRequest = 0x48,
   DiagTelemetry = 0x49,
+  DiagLogsRequest = 0x4a,
+  DiagLogsResponse = 0x4b,
 
   // Remote Print (PDF Spool Redirection)
   RemotePrintJob = 0x50,
