@@ -10,7 +10,7 @@ import {
   TargetFps,
   WhiteboardStroke,
 } from '../domain/types';
-import { icon } from './icons';
+import { icon, monitorIcon } from './icons';
 import { AppState, CAPABILITY_LABELS, SessionUiState } from './state';
 import { encodeTerminalKeyEvent, renderAnsiToHtml } from './terminal-renderer';
 import { escapeHtml, formatBytes, formatDuration, showToast } from './utils';
@@ -36,6 +36,7 @@ const liveWbCanvases = new Map<string, HTMLCanvasElement>();
 const liveViewportObservers = new Map<string, ResizeObserver>();
 const liveDecoders = new Map<string, SessionVideoDecoder>();
 const liveAudioDecoders = new Map<string, SessionAudioDecoder>();
+const hudHideTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let playbackAudioCtx: AudioContext | null = null;
 let nextAudioTime = 0;
 
@@ -59,6 +60,26 @@ function isLocalEditableTarget(target: EventTarget | null): boolean {
 
 function isEffectiveToolbarPinned(session: SessionUiState): boolean {
   return session.isFullscreen ? session.toolbarPinnedFullscreen : session.toolbarPinned;
+}
+
+/** Toggle HUD bar visibility in-place without rerender() so CSS slide transitions run smoothly. */
+function setHudCollapsedDom(container: HTMLElement | Document, session: SessionUiState, collapsed: boolean): void {
+  const sid = session.summary.sessionId;
+  session.toolbarCollapsed = collapsed;
+  const bar = container.querySelector<HTMLElement>(`#hud-bar-${sid}`);
+  const pill = container.querySelector<HTMLElement>(`#hud-expand-pill-${sid}`);
+  const zone = container.querySelector<HTMLElement>(`#hud-hover-zone-${sid}`);
+  bar?.classList.toggle('is-collapsed', collapsed);
+  pill?.classList.toggle('is-visible', collapsed);
+  zone?.classList.toggle('is-inactive', !collapsed);
+}
+
+function clearHudHideTimer(sid: string): void {
+  const t = hudHideTimers.get(sid);
+  if (t) {
+    clearTimeout(t);
+    hudHideTimers.delete(sid);
+  }
 }
 
 function formatDiagTime(ts: number): string {
@@ -1303,18 +1324,25 @@ export function renderSessionView(
 
   container.innerHTML = `
     <div class="session-view" id="session-root-${sid}">
-      <div class="sess-hud-wrap" id="hud-wrap-${sid}">
-        <!-- Collapsed Top-Center Handle Pill -->
+      <div class="sess-hud-wrap ${!isPinnedNow ? 'is-autohide' : ''}" id="hud-wrap-${sid}">
+        <!-- Full-width top-edge hover reveal trigger when collapsed in Auto-Hide mode -->
+        <div
+          id="hud-hover-zone-${sid}"
+          class="sess-hud-hover-zone ${session.toolbarCollapsed ? '' : 'is-inactive'}"
+          aria-hidden="true"
+        ></div>
+
+        <!-- Collapsed Top-Center Indicator Pill -->
         <button
           id="hud-expand-pill-${sid}"
           tabindex="-1"
-          class="sess-hud-pill ${session.toolbarCollapsed ? '' : 'hidden'}"
-          title="Expand Session Controls"
+          class="sess-hud-pill ${session.toolbarCollapsed ? 'is-visible' : ''}"
+          title="Hover anywhere along the top edge or click to expand session controls"
         >
           <span class="tab-dot"></span>
           <strong>${escapeHtml(s.peerAlias || s.peerId)}</strong>
           <span id="fps-pill-${sid}" class="mono">${session.fps} FPS${session.rttMs > 0 ? ` · ${session.rttMs} ms` : ''}</span>
-          ${icon('chevron-down', 13)}
+          ${icon('chevron-down', 12)}
         </button>
 
         <!-- Clean Single-Row Collapsible HUD Bar -->
@@ -1325,7 +1353,7 @@ export function renderSessionView(
                   ${displays
                     .map(
                       (d) =>
-                        `<button tabindex="-1" class="chip mon-btn ${s.activeDisplayIndex === d.index ? 'is-on' : ''}" data-idx="${d.index}" title="${escapeHtml(d.name)} (${d.width}×${d.height})">M${d.index + 1}</button>`
+                        `<button tabindex="-1" class="iconbtn mon-btn ${s.activeDisplayIndex === d.index ? 'is-on' : ''}" data-idx="${d.index}" title="Monitor ${d.index + 1}: ${escapeHtml(d.name)} (${d.width}×${d.height})">${monitorIcon(d.index + 1, 17)}</button>`
                     )
                     .join('')}
                 </div>
@@ -1333,12 +1361,10 @@ export function renderSessionView(
               : ''
           }
 
-          <!-- Display & Stream Popover -->
+          <!-- Display & Stream Popover (Icon-Only in same spot) -->
           <div class="pop-anchor">
-            <button tabindex="-1" id="pop-btn-display-${sid}" class="btn-sm ${session.openPopover === 'display' ? 'btn-active' : ''}" title="Display, Image Quality, Target FPS & Codec">
-              ${icon('sliders', 13)}
-              <span>${scaleShort} · ${session.targetFps} FPS · ${codecShort}</span>
-              ${icon('chevron-down', 12)}
+            <button tabindex="-1" id="pop-btn-display-${sid}" class="iconbtn ${session.openPopover === 'display' ? 'is-on' : ''}" title="Display & Stream (${scaleShort} · ${session.targetFps} FPS · ${codecShort})">
+              ${icon('sliders', 14)}
             </button>
             ${
               session.openPopover === 'display'
@@ -1351,7 +1377,7 @@ export function renderSessionView(
                               ${displays
                                 .map(
                                   (d) =>
-                                    `<button tabindex="-1" class="chip mon-btn ${s.activeDisplayIndex === d.index ? 'is-on' : ''}" data-idx="${d.index}">Display ${d.index + 1} (${d.width}×${d.height})</button>`
+                                    `<button tabindex="-1" class="chip mon-btn ${s.activeDisplayIndex === d.index ? 'is-on' : ''}" data-idx="${d.index}">${monitorIcon(d.index + 1, 14)} Display ${d.index + 1} (${d.width}×${d.height})</button>`
                                 )
                                 .join('')}
                               <button tabindex="-1" id="btn-popout-${sid}" class="chip">${icon('external', 12)} Popout</button>
@@ -1401,12 +1427,11 @@ export function renderSessionView(
             }
           </div>
 
-          <!-- Input & System Actions Popover -->
+          <!-- Input & System Actions Popover (Icon-only, slides right on hover) -->
           <div class="pop-anchor">
-            <button id="pop-btn-actions-${sid}" class="btn-sm ${session.openPopover === 'actions' || s.remoteInputLocked || s.privacyMode ? 'btn-active' : ''}" title="Keyboard, Security & System Actions">
-              ${icon('bolt', 13)}
-              <span>Actions</span>
-              ${icon('chevron-down', 12)}
+            <button tabindex="-1" id="pop-btn-actions-${sid}" class="hud-reveal-btn ${session.openPopover === 'actions' || s.remoteInputLocked || s.privacyMode ? 'is-on' : ''}" title="Keyboard, Security & System Actions">
+              <span class="hud-reveal-btn__ico">${icon('bolt', 14)}</span>
+              <span class="hud-reveal-btn__lbl">Actions</span>
             </button>
             ${
               session.openPopover === 'actions'
@@ -1418,7 +1443,7 @@ export function renderSessionView(
                         <button class="chip kb-chip ${session.keyboardMode === 'scancode' ? 'is-on' : ''}" data-kb="scancode">1:1 Scancode</button>
                       </div>
                       <div style="margin-top:4px;display:flex;flex-direction:column;gap:8px;">
-                        ${renderSwitch(`sw-swapcmd-${sid}`, 'Swap Cmd ↔ Ctrl (Mac/Win)', session.swapCmdCtrl)}
+                        ${renderSwitch(`sw-swapcmd-${sid}`, 'Swap Cmd ↔ Ctrl (off: Cmd=Win, Ctrl=Ctrl)', session.swapCmdCtrl)}
                         ${renderSwitch(`sw-lockinput-${sid}`, 'Lock Remote Mouse & Keyboard', s.remoteInputLocked, !s.capabilities.lockRemoteInput)}
                         ${renderSwitch(`sw-privacy-${sid}`, 'Privacy Curtain (Black Remote Screen)', s.privacyMode, !s.capabilities.enablePrivacyMode)}
                       </div>
@@ -1461,22 +1486,40 @@ export function renderSessionView(
 
           <span class="toolbar-sep"></span>
 
-          <!-- Workspace Drawers -->
+          <!-- Workspace Drawers (Icon-only by default, smooth slide-right name reveal on hover) -->
           <div class="sess-hud__group">
-            <button tabindex="-1" id="btn-files-${sid}" class="chip ${session.drawer === 'files' ? 'is-on' : ''}" ${!s.capabilities.useFileManager ? 'disabled' : ''}>${icon('folder', 13)} Files</button>
-            <button tabindex="-1" id="btn-term-${sid}" class="chip ${session.drawer === 'terminal' ? 'is-on' : ''}">${icon('terminal', 13)} Shell</button>
-            <button tabindex="-1" id="btn-tunnels-${sid}" class="chip ${session.drawer === 'tunnels' ? 'is-on' : ''}" ${!s.capabilities.createTcpTunnels ? 'disabled' : ''}>${icon('tunnels', 13)} Tunnels</button>
-            <button tabindex="-1" id="btn-chat-${sid}" class="chip ${session.drawer === 'chat' ? 'is-on' : ''}">${icon('chat', 13)} Chat</button>
-            <button tabindex="-1" id="btn-sysinfo-${sid}" class="chip ${session.drawer === 'sysinfo' ? 'is-on' : ''}" ${!s.capabilities.querySysInfo ? 'disabled' : ''}>${icon('sysinfo', 13)} Info</button>
-            <button tabindex="-1" id="btn-diag-${sid}" class="chip ${session.drawer === 'diag' ? 'is-on' : ''}" title="Open Live Dual-End Performance & Network Diagnostics Log">${icon('activity', 13)} Logs</button>
+            <button tabindex="-1" id="btn-files-${sid}" class="hud-reveal-btn ${session.drawer === 'files' ? 'is-on' : ''}" ${!s.capabilities.useFileManager ? 'disabled' : ''} title="Files">
+              <span class="hud-reveal-btn__ico">${icon('folder', 14)}</span>
+              <span class="hud-reveal-btn__lbl">Files</span>
+            </button>
+            <button tabindex="-1" id="btn-term-${sid}" class="hud-reveal-btn ${session.drawer === 'terminal' ? 'is-on' : ''}" title="Shell">
+              <span class="hud-reveal-btn__ico">${icon('terminal', 14)}</span>
+              <span class="hud-reveal-btn__lbl">Shell</span>
+            </button>
+            <button tabindex="-1" id="btn-tunnels-${sid}" class="hud-reveal-btn ${session.drawer === 'tunnels' ? 'is-on' : ''}" ${!s.capabilities.createTcpTunnels ? 'disabled' : ''} title="Tunnels">
+              <span class="hud-reveal-btn__ico">${icon('tunnels', 14)}</span>
+              <span class="hud-reveal-btn__lbl">Tunnels</span>
+            </button>
+            <button tabindex="-1" id="btn-chat-${sid}" class="hud-reveal-btn ${session.drawer === 'chat' ? 'is-on' : ''}" title="Chat">
+              <span class="hud-reveal-btn__ico">${icon('chat', 14)}</span>
+              <span class="hud-reveal-btn__lbl">Chat</span>
+            </button>
+            <button tabindex="-1" id="btn-sysinfo-${sid}" class="hud-reveal-btn ${session.drawer === 'sysinfo' ? 'is-on' : ''}" ${!s.capabilities.querySysInfo ? 'disabled' : ''} title="System Info">
+              <span class="hud-reveal-btn__ico">${icon('sysinfo', 14)}</span>
+              <span class="hud-reveal-btn__lbl">Info</span>
+            </button>
+            <button tabindex="-1" id="btn-diag-${sid}" class="hud-reveal-btn ${session.drawer === 'diag' ? 'is-on' : ''}" title="Live Dual-End Performance & Network Diagnostics Log">
+              <span class="hud-reveal-btn__ico">${icon('activity', 14)}</span>
+              <span class="hud-reveal-btn__lbl">Logs</span>
+            </button>
           </div>
 
           <div style="flex:1;"></div>
 
-          <!-- Telemetry + Pin/Auto-Hide + Collapse + Disconnect -->
+          <!-- Telemetry + Pin (Icon-Only) + Collapse + Disconnect -->
           <button tabindex="-1" id="fps-${sid}" class="fps-diag-btn ${session.drawer === 'diag' ? 'is-on' : ''}" title="Click to inspect live dual-end FPS & network diagnostics">${escapeHtml(formatTelemetryLabel(session))}</button>
-          <button tabindex="-1" id="hud-pin-${sid}" class="chip hud-pin-btn ${isPinnedNow ? 'is-on' : ''}" title="${isPinnedNow ? 'Top bar pinned open (click to switch to Auto-Hide)' : 'Top bar Auto-Hide enabled (click to pin bar open)'}">${icon('pin', 12)} <span>${isPinnedNow ? 'Pinned' : 'Auto-Hide'}</span></button>
-          <button tabindex="-1" id="hud-collapse-${sid}" class="iconbtn" title="Collapse Top Controls">${icon('chevron-up', 15)}</button>
+          <button tabindex="-1" id="hud-pin-${sid}" class="iconbtn hud-pin-btn ${isPinnedNow ? 'is-on' : ''}" title="${isPinnedNow ? 'Top bar pinned (click for Auto-Hide)' : 'Top bar Auto-Hide active (click to pin)'}">${icon('pin', 14)}</button>
+          <button tabindex="-1" id="hud-collapse-${sid}" class="iconbtn" title="Hide Top Controls">${icon('chevron-up', 15)}</button>
           <button tabindex="-1" id="sess-disconnect-${sid}" class="btn-sm btn-danger">Disconnect</button>
         </div>
       </div>
@@ -1577,19 +1620,16 @@ function wireRemoteInputHandlers(
 
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
-  canvas.addEventListener('mouseenter', () => {
-    if (!isEffectiveToolbarPinned(session) && !session.toolbarCollapsed && session.openPopover === 'none') {
-      session.toolbarCollapsed = true;
-      rerender();
-    }
-  });
-
   canvas.addEventListener('mousemove', (ev) => {
-    // In fullscreen auto-hide mode, pushing pointer to very top edge (y <= 4px) reveals the top bar
-    if (session.isFullscreen && !isEffectiveToolbarPinned(session) && session.toolbarCollapsed && ev.clientY <= 4) {
-      session.toolbarCollapsed = false;
-      rerender();
-      return;
+    // In Auto-Hide mode, pushing pointer anywhere near the top edge smoothly slides the top bar down
+    if (!isEffectiveToolbarPinned(session) && session.toolbarCollapsed) {
+      const rootEl = canvas.closest('.session-view');
+      const topOffset = rootEl ? ev.clientY - rootEl.getBoundingClientRect().top : ev.clientY;
+      if (topOffset <= 12) {
+        clearHudHideTimer(sid);
+        setHudCollapsedDom(document, session, false);
+        return;
+      }
     }
     const now = performance.now();
     if (now - lastMoveSent < 16) return;
@@ -1601,6 +1641,9 @@ function wireRemoteInputHandlers(
   canvas.addEventListener('mousedown', (ev) => {
     if (session.openPopover !== 'none') {
       session.openPopover = 'none';
+      if (!isEffectiveToolbarPinned(session)) {
+        session.toolbarCollapsed = true;
+      }
       rerender();
       return;
     }
@@ -1734,29 +1777,68 @@ function wireToolbarHandlers(
     canvas.focus({ preventScroll: true });
   };
 
-  // Collapse / Expand / Pin-or-Auto-Hide HUD
+  // Smooth Collapse / Expand / Full-Width Top-Edge Auto-Hide HUD (DOM class toggles — no rerender jump!)
+  const hudWrap = container.querySelector<HTMLElement>(`#hud-wrap-${sid}`);
+  const hudBar = container.querySelector<HTMLElement>(`#hud-bar-${sid}`);
+  const hoverZone = container.querySelector<HTMLElement>(`#hud-hover-zone-${sid}`);
   const expandPill = container.querySelector<HTMLElement>(`#hud-expand-pill-${sid}`);
+
+  const revealHudSmooth = () => {
+    clearHudHideTimer(sid);
+    if (session.toolbarCollapsed) {
+      setHudCollapsedDom(container, session, false);
+    }
+  };
+
+  const scheduleHideHudSmooth = () => {
+    if (isEffectiveToolbarPinned(session) || session.openPopover !== 'none') return;
+    clearHudHideTimer(sid);
+    const t = setTimeout(() => {
+      hudHideTimers.delete(sid);
+      if (!isEffectiveToolbarPinned(session) && session.openPopover === 'none') {
+        setHudCollapsedDom(container, session, true);
+      }
+    }, 220);
+    hudHideTimers.set(sid, t);
+  };
+
+  hoverZone?.addEventListener('mouseenter', () => {
+    if (!isEffectiveToolbarPinned(session) && session.toolbarCollapsed) {
+      revealHudSmooth();
+    }
+  });
   expandPill?.addEventListener('click', () => {
-    session.toolbarCollapsed = false;
-    rerender();
+    revealHudSmooth();
   });
   expandPill?.addEventListener('mouseenter', () => {
     if (!isEffectiveToolbarPinned(session) && session.toolbarCollapsed) {
-      session.toolbarCollapsed = false;
-      rerender();
+      revealHudSmooth();
     }
+  });
+  hudBar?.addEventListener('mouseenter', () => {
+    clearHudHideTimer(sid);
+  });
+  hudWrap?.addEventListener('mouseleave', () => {
+    scheduleHideHudSmooth();
   });
 
   container.querySelector(`#hud-collapse-${sid}`)?.addEventListener('click', () => {
-    session.openPopover = 'none';
-    session.toolbarCollapsed = true;
-    rerender();
+    clearHudHideTimer(sid);
+    if (session.openPopover !== 'none') {
+      session.openPopover = 'none';
+      session.toolbarCollapsed = true;
+      rerender();
+    } else {
+      setHudCollapsedDom(container, session, true);
+    }
     focusCanvas();
   });
 
   container.querySelector(`#hud-pin-${sid}`)?.addEventListener('click', () => {
+    clearHudHideTimer(sid);
     if (session.isFullscreen) {
       session.toolbarPinnedFullscreen = !session.toolbarPinnedFullscreen;
+      if (session.toolbarPinnedFullscreen) session.toolbarCollapsed = false;
       showToast(
         session.toolbarPinnedFullscreen
           ? 'Fullscreen top bar pinned open'
@@ -1765,10 +1847,11 @@ function wireToolbarHandlers(
       );
     } else {
       session.toolbarPinned = !session.toolbarPinned;
+      if (session.toolbarPinned) session.toolbarCollapsed = false;
       showToast(
         session.toolbarPinned
           ? 'Top controls pinned open'
-          : 'Top controls set to Auto-Hide on cursor move',
+          : 'Top controls set to Auto-Hide — hover anywhere along the top edge to reveal',
         'info'
       );
     }
@@ -2399,6 +2482,7 @@ function wireFileManagerEvents(container: HTMLElement, session: SessionUiState, 
 }
 
 export function disposeSessionCanvases(sessionId: string): void {
+  clearHudHideTimer(sessionId);
   closeSessionDecoder(sessionId);
   closeSessionAudioDecoder(sessionId);
   liveViewportObservers.get(sessionId)?.disconnect();

@@ -211,6 +211,7 @@ export class OpenDeskStore {
       scalingMode: 'shrink',
       keyboardMode: 'translate',
       swapCmdCtrl: false,
+      swapCmdCtrlAuto: false,
       autoAdaptResolution: false,
       colorDepth: 32,
       grayscale: false,
@@ -261,6 +262,7 @@ export class OpenDeskStore {
             parsed.settings.codecMode = 'auto';
           }
           parsed.settings.swapCmdCtrl = parsed.settings.swapCmdCtrl ?? false;
+          parsed.settings.swapCmdCtrlAuto = parsed.settings.swapCmdCtrlAuto ?? false;
           parsed.settings.autoAdaptResolution = parsed.settings.autoAdaptResolution ?? false;
           parsed.settings.fileManagerAllowedDirs = parsed.settings.fileManagerAllowedDirs ?? [];
           if (parsed.settings.relay) {

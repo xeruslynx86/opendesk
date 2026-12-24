@@ -99,3 +99,25 @@ const PATHS: Record<IconName, string> = {
 export function icon(name: IconName, size = 15): string {
   return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PATHS[name] || ''}</svg>`;
 }
+
+/** Monitor icon with display number (1, 2, 3...) inside the screen */
+export function monitorIcon(num: number, size = 17): string {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/><text x="12" y="13.2" text-anchor="middle" font-size="9.5" font-weight="700" font-family="ui-sans-serif, system-ui, sans-serif" fill="currentColor" stroke="none">${num}</text></svg>`;
+}
+
+/** App-matched OpenDesk brand mark SVG (matches generated desktop app icon) */
+export function brandIcon(size = 32): string {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <defs>
+      <linearGradient id="od-brand-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#3e556f"/>
+        <stop offset="100%" stop-color="#6889ad"/>
+      </linearGradient>
+    </defs>
+    <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#od-brand-bg)" stroke="#9bb6d0" stroke-opacity="0.45" stroke-width="1.5"/>
+    <rect x="13.5" y="15" width="29" height="21.5" rx="2.5" stroke="#a8c5e3" stroke-width="3.6"/>
+    <rect x="21" y="25.5" width="29.5" height="21.5" rx="2.5" fill="#3e556f" fill-opacity="0.45" stroke="#f0f5fa" stroke-width="3.6"/>
+    <rect x="31.5" y="47" width="8.5" height="4.2" rx="1.2" fill="#f0f5fa"/>
+    <circle cx="42.2" cy="36.3" r="3.6" fill="#8fe0b8"/>
+  </svg>`;
+}

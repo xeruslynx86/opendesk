@@ -50,35 +50,42 @@ function renderOpenDeskPng(size) {
 
       const alpha = dist > -0.75 ? Math.round((0.75 - dist) / 1.5 * 255) : 255;
 
-      // Deep slate background with subtle diagonal cyan gradient
+      // App-matched steel-blue gradient (#3e556f -> #6889ad)
       const t = (x + y) / (2 * size);
-      let r = Math.round(11 + t * 14);
-      let g = Math.round(18 + t * 34);
-      let b = Math.round(34 + t * 52);
+      let r = Math.round(62 + t * 42);
+      let g = Math.round(85 + t * 52);
+      let b = Math.round(111 + t * 62);
+
+      // Subtle light steel inner rim so the icon reads crisply on dark taskbars & docks
+      if (dist > -size * 0.032) {
+        r = Math.min(255, r + 28);
+        g = Math.min(255, g + 30);
+        b = Math.min(255, b + 34);
+      }
 
       // Stylized overlapping remote monitor frames (geometric "OpenDesk" mark)
       const nx = x / size;
       const ny = y / size;
 
       const inBackFrame =
-        nx >= 0.22 && nx <= 0.68 && ny >= 0.24 && ny <= 0.58 &&
-        !(nx >= 0.27 && nx <= 0.63 && ny >= 0.29 && ny <= 0.53);
+        nx >= 0.21 && nx <= 0.67 && ny >= 0.23 && ny <= 0.57 &&
+        !(nx >= 0.265 && nx <= 0.615 && ny >= 0.285 && ny <= 0.515);
 
       const inFrontFrame =
-        nx >= 0.32 && nx <= 0.78 && ny >= 0.40 && ny <= 0.74 &&
-        !(nx >= 0.37 && nx <= 0.73 && ny >= 0.45 && ny <= 0.69);
+        nx >= 0.33 && nx <= 0.79 && ny >= 0.40 && ny <= 0.74 &&
+        !(nx >= 0.385 && nx <= 0.735 && ny >= 0.455 && ny <= 0.685);
 
-      const inStand = nx >= 0.49 && nx <= 0.61 && ny >= 0.74 && ny <= 0.80;
-      const inSignalDot = Math.hypot(nx - 0.66, ny - 0.57) <= 0.055;
+      const inStand = nx >= 0.49 && nx <= 0.63 && ny >= 0.74 && ny <= 0.805;
+      const inSignalDot = Math.hypot(nx - 0.66, ny - 0.57) <= 0.056;
 
       if (inBackFrame) {
-        r = 56; g = 189; b = 248; // electric cyan
+        r = 168; g = 197; b = 227; // harmonious bright steel-sky blue
       }
       if (inFrontFrame || inStand) {
-        r = 230; g = 244; b = 255; // crisp white-ice
+        r = 240; g = 245; b = 250; // crisp ice-white
       }
       if (inSignalDot) {
-        r = 34; g = 197; b = 94; // live status green dot
+        r = 143; g = 224; b = 184; // app mint-green live status dot
       }
 
       raw[idx] = r;

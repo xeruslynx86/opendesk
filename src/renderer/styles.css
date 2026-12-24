@@ -224,16 +224,28 @@ button:disabled {
 }
 
 .btn-ok {
-  background: #1b5a3c;
-  border-color: #8fe0b8;
-  color: #e9fff4;
+  background: transparent;
+  border-color: var(--line);
+  color: var(--ok);
   font-weight: 600;
 }
 
 .btn-ok:hover:not(:disabled) {
-  background: #22704b;
-  border-color: #a7f3d0;
-  color: #ffffff;
+  background: rgba(143, 224, 184, 0.08);
+  border-color: rgba(143, 224, 184, 0.55);
+  color: var(--ok);
+}
+
+[data-theme='light'] .btn-ok {
+  background: transparent;
+  border-color: var(--line);
+  color: var(--ok);
+}
+
+[data-theme='light'] .btn-ok:hover:not(:disabled) {
+  background: rgba(22, 163, 74, 0.06);
+  border-color: rgba(22, 163, 74, 0.45);
+  color: var(--ok);
 }
 
 .btn-active {
@@ -420,13 +432,27 @@ button:disabled {
   to { transform: rotate(360deg); }
 }
 
-/* MB TOOL JUSTINE App Shell + Hover-Expanding Left Rail */
+/* App Shell + Smooth Hover-Expanding Left Rail (Auto-Hides When Connected to a PC) */
 .shell {
   display: flex;
   height: 100vh;
   width: 100vw;
   position: relative;
   overflow: hidden;
+}
+
+.rail-hover-zone {
+  position: fixed;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 14px;
+  z-index: 54;
+  pointer-events: none;
+}
+
+.shell--session .rail-hover-zone {
+  pointer-events: auto;
 }
 
 .rail {
@@ -438,70 +464,96 @@ button:disabled {
   width: 58px;
   border-right: 1px solid var(--line);
   padding: 12px 0 18px;
-  background: rgba(20, 24, 30, 0.86);
-  backdrop-filter: blur(10px);
-  transition: width 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
+  background: rgba(20, 24, 30, 0.88);
+  backdrop-filter: blur(12px);
+  transition:
+    width 0.26s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.3s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.24s ease,
+    box-shadow 0.26s ease,
+    background 0.22s ease;
   overflow-x: hidden;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
+  will-change: transform, width;
 }
 
 [data-theme='light'] .rail {
   background: rgba(255, 255, 255, 0.92);
 }
 
-.rail:hover {
+.rail:hover,
+.rail.is-revealed {
   width: 212px;
-  z-index: 55;
+  z-index: 56;
   background: var(--bg);
-  box-shadow: 8px 0 28px rgba(0, 0, 0, 0.44);
+  box-shadow: 10px 0 32px rgba(0, 0, 0, 0.46);
+}
+
+/* Auto-hide sidebar off-screen when actively connected to a remote PC */
+.shell--session .rail {
+  width: 212px;
+  transform: translateX(-100%);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.shell--session .rail-hover-zone:hover + .rail,
+.shell--session .rail:hover,
+.shell--session .rail.is-revealed {
+  transform: translateX(0);
+  opacity: 1;
+  pointer-events: auto;
+  z-index: 56;
+  background: var(--bg);
+  box-shadow: 10px 0 34px rgba(0, 0, 0, 0.52);
 }
 
 .rail__top {
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
   gap: 10px;
-  padding: 0 0 12px;
+  padding: 0 13px 12px;
   margin-bottom: 6px;
   border-bottom: 1px solid var(--line);
-  min-height: 40px;
-}
-
-.rail:hover .rail__top {
-  justify-content: flex-start;
-  padding: 0 14px 12px;
+  min-height: 44px;
 }
 
 .mark {
   width: 32px;
   height: 32px;
   flex-shrink: 0;
-  background: var(--accent-deep);
-  color: var(--text);
+  background: transparent;
+  border-radius: 7px;
+  overflow: hidden;
   display: grid;
   place-items: center;
-  font-family: var(--display);
-  font-weight: 800;
-  font-size: 11px;
-  letter-spacing: 0.03em;
 }
 
-[data-theme='light'] .mark {
-  color: #ffffff;
+.mark svg {
+  display: block;
+  width: 32px;
+  height: 32px;
 }
 
 .rail__brand {
-  display: none;
+  display: flex;
   flex-direction: column;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
+  opacity: 0;
+  transform: translateX(-6px);
+  transition: opacity 0.2s ease, transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.rail:hover .rail__brand {
-  display: flex;
+.rail:hover .rail__brand,
+.rail.is-revealed .rail__brand,
+.shell--session .rail .rail__brand {
+  opacity: 1;
+  transform: translateX(0);
 }
 
 .rail__brand-title {
@@ -530,10 +582,10 @@ button:disabled {
 .rail__btn {
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 0;
+  justify-content: flex-start;
+  gap: 12px;
   width: 100%;
-  padding: 10px 0;
+  padding: 10px 18px;
   border: none;
   border-left: 2px solid transparent;
   border-radius: 0;
@@ -541,30 +593,19 @@ button:disabled {
   color: var(--muted);
   text-align: left;
   font-weight: 500;
-  transition: color 0.14s ease, background 0.14s ease, border-color 0.14s ease;
-}
-
-.rail:hover .rail__btn {
-  justify-content: flex-start;
-  gap: 12px;
-  padding: 10px 16px;
+  transition: color 0.16s ease, background 0.16s ease, border-color 0.16s ease;
 }
 
 .rail__btn:hover:not(:disabled) {
   color: var(--text);
-  background: rgba(127, 160, 196, 0.06);
+  background: rgba(127, 160, 196, 0.08);
   border-color: transparent;
 }
 
 .rail__btn.is-on {
   color: var(--text);
   background: rgba(127, 160, 196, 0.12);
-  border-left-color: transparent;
-}
-
-.rail:hover .rail__btn.is-on {
   border-left-color: var(--accent-bright);
-  background: rgba(127, 160, 196, 0.08);
 }
 
 .rail__icon {
@@ -575,33 +616,44 @@ button:disabled {
 }
 
 .rail__label {
-  display: none;
+  display: inline-block;
   font-size: 13px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   flex: 1;
+  opacity: 0;
+  transform: translateX(-6px);
+  transition: opacity 0.2s ease, transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.rail:hover .rail__label {
-  display: inline;
+.rail:hover .rail__label,
+.rail.is-revealed .rail__label,
+.shell--session .rail .rail__label {
+  opacity: 1;
+  transform: translateX(0);
 }
 
 .rail__section {
-  display: none;
-  padding: 12px 16px 4px;
+  padding: 12px 18px 4px;
   font-size: 10px;
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--muted);
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 0.2s ease;
 }
 
-.rail:hover .rail__section {
-  display: block;
+.rail:hover .rail__section,
+.rail.is-revealed .rail__section,
+.shell--session .rail .rail__section {
+  opacity: 1;
 }
 
-.shell--popout .rail {
+.shell--popout .rail,
+.shell--popout .rail-hover-zone {
   display: none;
 }
 
@@ -614,9 +666,11 @@ button:disabled {
   min-height: 0;
   height: 100%;
   overflow: hidden;
+  transition: margin-left 0.3s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.shell--popout .main {
+.shell--popout .main,
+.shell--session .main {
   margin-left: 0;
 }
 
@@ -730,15 +784,15 @@ button:disabled {
 }
 
 .status-ok {
-  color: #e9fff4;
-  background: #1b5a3c;
-  border-color: #8fe0b8;
+  color: var(--ok);
+  background: transparent;
+  border-color: rgba(143, 224, 184, 0.34);
 }
 
 [data-theme='light'] .status-ok {
-  color: #14532d;
-  background: rgba(22, 163, 74, 0.14);
-  border-color: rgba(22, 163, 74, 0.45);
+  color: var(--ok);
+  background: transparent;
+  border-color: rgba(22, 163, 74, 0.36);
 }
 
 .status-warn {
@@ -976,7 +1030,7 @@ button:disabled {
 }
 
 /* ==========================================================================
-   Clean, Collapsible Session HUD Top Controls
+   Clean, Collapsible Session HUD Top Controls (Smooth Slide + Hover Reveal)
    ========================================================================== */
 .session-view {
   flex: 1;
@@ -988,8 +1042,38 @@ button:disabled {
 
 .sess-hud-wrap {
   position: relative;
-  z-index: 32;
+  z-index: 38;
   flex-shrink: 0;
+}
+
+/* In Auto-Hide mode, float HUD cleanly over the top edge so sliding never jumps the remote canvas */
+.sess-hud-wrap.is-autohide {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  pointer-events: none;
+}
+
+.sess-hud-wrap.is-autohide .sess-hud,
+.sess-hud-wrap.is-autohide .sess-hud-pill,
+.sess-hud-wrap.is-autohide .sess-hud-hover-zone {
+  pointer-events: auto;
+}
+
+/* Full-width invisible top-edge hover reveal strip in Auto-Hide mode */
+.sess-hud-hover-zone {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 14px;
+  z-index: 40;
+  pointer-events: auto;
+}
+
+.sess-hud-hover-zone.is-inactive {
+  pointer-events: none;
 }
 
 /* Expanded single-row control bar */
@@ -997,19 +1081,33 @@ button:disabled {
   display: flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 10px;
-  min-height: 34px;
-  background: var(--surface);
+  padding: 4px 10px;
+  min-height: 36px;
+  background: rgba(24, 30, 38, 0.94);
+  backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--line);
+  transform: translateY(0);
+  opacity: 1;
+  max-height: 52px;
   transition:
-    max-height 0.28s cubic-bezier(0.22, 1, 0.36, 1),
-    padding 0.28s cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 0.22s ease,
-    border-color 0.22s ease;
-  max-height: 50px;
+    transform 0.3s cubic-bezier(0.22, 1, 0.36, 1),
+    max-height 0.3s cubic-bezier(0.22, 1, 0.36, 1),
+    padding 0.3s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.24s ease,
+    border-color 0.24s ease;
+  will-change: transform, opacity;
+}
+
+[data-theme='light'] .sess-hud {
+  background: rgba(255, 255, 255, 0.94);
+}
+
+.sess-hud-wrap.is-autohide .sess-hud {
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.38);
 }
 
 .sess-hud.is-collapsed {
+  transform: translateY(-105%);
   max-height: 0;
   min-height: 0;
   padding-top: 0;
@@ -1017,7 +1115,14 @@ button:disabled {
   opacity: 0;
   border-bottom-color: transparent;
   overflow: hidden;
-  pointer-events: none;
+  pointer-events: none !important;
+  box-shadow: none;
+}
+
+.sess-hud-wrap.is-autohide .sess-hud.is-collapsed {
+  max-height: 52px;
+  min-height: 36px;
+  padding: 4px 10px;
 }
 
 .sess-hud__group {
@@ -1035,31 +1140,116 @@ button:disabled {
   flex-shrink: 0;
 }
 
-/* Floating top-center pill handle shown when HUD is collapsed */
+/* Icon-only by default, smoothly slides right on hover to reveal the hovered button's label */
+.hud-reveal-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0;
+  height: 28px;
+  min-width: 28px;
+  padding: 0 7px;
+  border-radius: var(--btn-radius-sm);
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  overflow: hidden;
+  flex-shrink: 0;
+  transition:
+    padding 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.18s ease,
+    background 0.18s ease,
+    color 0.18s ease;
+}
+
+.hud-reveal-btn__ico {
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.hud-reveal-btn__lbl {
+  display: inline-block;
+  max-width: 0;
+  opacity: 0;
+  margin-left: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  transform: translateX(-6px);
+  transition:
+    max-width 0.3s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.22s ease,
+    margin-left 0.3s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.hud-reveal-btn:hover:not(:disabled) {
+  padding: 0 10px 0 8px;
+  color: var(--text);
+  border-color: var(--accent-bright);
+  background: rgba(127, 160, 196, 0.1);
+}
+
+.hud-reveal-btn:hover:not(:disabled) .hud-reveal-btn__lbl {
+  max-width: 82px;
+  opacity: 1;
+  margin-left: 6px;
+  transform: translateX(0);
+}
+
+.hud-reveal-btn.is-on {
+  color: var(--text);
+  border-color: var(--accent-bright);
+  background: rgba(127, 160, 196, 0.16);
+}
+
+/* Numbered monitor icon buttons */
+.mon-btn.iconbtn {
+  width: 30px;
+  height: 28px;
+}
+
+/* Floating top-center indicator pill shown smoothly when HUD is collapsed */
 .sess-hud-pill {
   position: absolute;
   top: 0;
   left: 50%;
-  transform: translateX(-50%);
-  z-index: 35;
+  transform: translate(-50%, -120%);
+  z-index: 39;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 16px;
-  padding: 0 9px;
-  border-radius: 0 0 6px 6px;
+  height: 18px;
+  padding: 0 10px;
+  border-radius: 0 0 7px 7px;
   border: 1px solid var(--pop-border);
   border-top: none;
-  background: rgba(14, 18, 24, 0.72);
+  background: rgba(14, 18, 24, 0.74);
   backdrop-filter: blur(8px);
   color: var(--muted);
   font-size: 10px;
-  opacity: 0.45;
+  opacity: 0;
+  pointer-events: none;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
-  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease, opacity 0.18s ease;
+  transition:
+    transform 0.3s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.24s ease,
+    color 0.15s ease,
+    border-color 0.15s ease,
+    background 0.15s ease;
 }
 
-.sess-hud-pill:hover {
+.sess-hud-pill.is-visible {
+  transform: translate(-50%, 0);
+  opacity: 0.55;
+  pointer-events: auto;
+}
+
+.sess-hud-pill.is-visible:hover {
   opacity: 1;
   color: var(--text);
   border-color: var(--accent-bright);
@@ -1067,9 +1257,14 @@ button:disabled {
 }
 
 /* Fullscreen session layout: hide app chrome & float HUD cleanly over top edge */
-body.in-session-fullscreen .sidebar,
-body.in-session-fullscreen .topbar {
+body.in-session-fullscreen .rail,
+body.in-session-fullscreen .rail-hover-zone,
+body.in-session-fullscreen .top {
   display: none !important;
+}
+
+body.in-session-fullscreen .main {
+  margin-left: 0 !important;
 }
 
 body.in-session-fullscreen .sess-hud-wrap {
@@ -1082,13 +1277,14 @@ body.in-session-fullscreen .sess-hud-wrap {
 }
 
 body.in-session-fullscreen .sess-hud,
-body.in-session-fullscreen .sess-hud-pill {
+body.in-session-fullscreen .sess-hud-pill,
+body.in-session-fullscreen .sess-hud-hover-zone {
   pointer-events: auto;
 }
 
 body.in-session-fullscreen .sess-hud {
   background: rgba(14, 18, 24, 0.92);
-  backdrop-filter: blur(10px);
+  backdrop-filter: blur(12px);
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
 }
 
@@ -1226,13 +1422,13 @@ body.in-session-fullscreen .sess-hud {
   background: var(--surface-2);
 }
 
-.hud-pin-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 26px;
-  padding: 0 8px;
-  font-size: 11.5px;
+.hud-pin-btn svg {
+  transform: rotate(45deg);
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.hud-pin-btn.is-on svg {
+  transform: rotate(0deg);
 }
 
 /* MB TOOL JUSTINE .popcard dropdown menus */
@@ -1251,7 +1447,7 @@ body.in-session-fullscreen .sess-hud {
   background: var(--pop-bg);
   border: 1px solid var(--pop-border);
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.52);
-  animation: popin 0.18s ease;
+  animation: popin 0.24s cubic-bezier(0.22, 1, 0.36, 1);
   display: flex;
   flex-direction: column;
   gap: 12px;

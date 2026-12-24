@@ -26,7 +26,7 @@ import {
   UpdateStatus,
   WhiteboardStroke,
 } from '../domain/types';
-import { icon } from './icons';
+import { brandIcon, icon } from './icons';
 import { AppState, CAPABILITY_LABELS, createInitialState, SessionUiState } from './state';
 import {
   appendSessionDiag,
@@ -58,11 +58,9 @@ function applyTheme(): void {
 }
 
 function createSessionUi(summary: ActiveSessionSummary): SessionUiState {
-  const isCrossOsMacWin =
-    (state.platform === 'darwin' && summary.peerOs === 'win32') ||
-    (state.platform === 'win32' && summary.peerOs === 'darwin');
-  const defaultSwapCmdCtrl =
-    isCrossOsMacWin && state.settings?.swapCmdCtrlAuto !== false;
+  // Default to AnyDesk-style 1:1 modifier mapping (Cmd = Win, Control = Ctrl).
+  // Users can still opt in to Cmd <-> Ctrl swapping via Settings or the session Actions popover.
+  const defaultSwapCmdCtrl = state.settings?.swapCmdCtrlAuto === true;
 
   return {
     summary,
@@ -167,15 +165,54 @@ async function connectWithAutoLoginPrompt(req: ConnectRequest, peerDisplayName?:
   }
 }
 
+let railHideTimer: ReturnType<typeof setTimeout> | null = null;
+let railHoverBound = false;
+
+function ensureRailHoverBehavior(): void {
+  if (railHoverBound) return;
+  railHoverBound = true;
+  const zone = document.getElementById('rail-hover-zone');
+  const rail = document.getElementById('app-rail');
+  if (!zone || !rail) return;
+
+  const showRail = () => {
+    if (railHideTimer) {
+      clearTimeout(railHideTimer);
+      railHideTimer = null;
+    }
+    rail.classList.add('is-revealed');
+  };
+
+  const scheduleHideRail = () => {
+    if (railHideTimer) clearTimeout(railHideTimer);
+    railHideTimer = setTimeout(() => {
+      railHideTimer = null;
+      rail.classList.remove('is-revealed');
+      const active = document.activeElement as HTMLElement | null;
+      if (active && rail.contains(active)) active.blur();
+    }, 180);
+  };
+
+  zone.addEventListener('mouseenter', showRail);
+  rail.addEventListener('mouseenter', showRail);
+  rail.addEventListener('mouseleave', scheduleHideRail);
+  zone.addEventListener('mouseleave', (ev) => {
+    if (ev.relatedTarget instanceof Node && rail.contains(ev.relatedTarget)) return;
+    scheduleHideRail();
+  });
+}
+
 function renderShellChrome(): void {
   const shellEl = document.getElementById('app-shell')!;
   const railEl = document.getElementById('app-rail')!;
   const topBar = document.getElementById('app-topbar')!;
   const topLeft = document.getElementById('topbar-left')!;
   const topRight = document.getElementById('topbar-right')!;
+  ensureRailHoverBehavior();
 
   if (state.popoutSessionId) {
     shellEl.classList.add('shell--popout');
+    shellEl.classList.remove('shell--session');
     topBar.classList.add('top--session');
     topLeft.innerHTML = `<span class="top__title">Monitor ${state.popoutDisplayIndex + 1} Popout</span>`;
     topRight.innerHTML = '';
@@ -184,9 +221,13 @@ function renderShellChrome(): void {
 
   shellEl.classList.remove('shell--popout');
   const inSession = state.activeTab.startsWith('session:');
+  shellEl.classList.toggle('shell--session', inSession);
+  if (!inSession) {
+    railEl.classList.remove('is-revealed');
+  }
   topBar.classList.toggle('top--session', inSession);
 
-  // Left Hover-Expanding Rail (MB TOOL JUSTINE AppShell pattern)
+  // Left Hover-Expanding Rail (auto-hides smoothly during connected remote sessions)
   const navItems: Array<{ id: string; label: string; iconName: Parameters<typeof icon>[0] }> = [
     { id: 'dashboard', label: 'Overview', iconName: 'overview' },
     { id: 'history', label: 'History & Logins', iconName: 'history' },
@@ -198,7 +239,7 @@ function renderShellChrome(): void {
 
   railEl.innerHTML = `
     <div class="rail__top">
-      <div class="mark">OD</div>
+      <div class="mark">${brandIcon(32)}</div>
       <div class="rail__brand">
         <span class="rail__brand-title">OpenDesk</span>
         <span class="rail__brand-sub">v${escapeHtml(state.version)}</span>
@@ -240,15 +281,11 @@ function renderShellChrome(): void {
     </nav>
   `;
 
-  railEl.onmouseleave = () => {
-    const active = document.activeElement as HTMLElement | null;
-    if (active && railEl.contains(active)) active.blur();
-  };
-
   railEl.querySelectorAll<HTMLButtonElement>('[data-nav]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const target = btn.dataset.nav!;
       state.activeTab = target;
+      railEl.classList.remove('is-revealed');
       if (target === 'recordings') {
         state.recordings = (await window.opendesk.listRecordings()) as RecordingMetadata[];
       } else if (target === 'history') {

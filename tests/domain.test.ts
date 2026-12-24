@@ -790,6 +790,47 @@ test('session-view modal guard ignores permanently mounted .modal-backdrop.hidde
   assert.ok(!src.includes("querySelector('.modal-backdrop')"));
 });
 
+test('AnyDesk-style 1:1 key equivalence maps Cmd->Win and Control->Ctrl when swapCmdCtrl is false', () => {
+  const cmdEv = translateKeyForWindows({
+    kind: 'down',
+    mode: 'translate',
+    key: 'Meta',
+    code: 'MetaLeft',
+    ctrl: false,
+    alt: false,
+    shift: false,
+    meta: true,
+    swapCmdCtrl: false,
+  });
+  assert.equal(cmdEv.vk, 0x5b); // VK_LWIN
+
+  const ctrlEv = translateKeyForWindows({
+    kind: 'down',
+    mode: 'translate',
+    key: 'Control',
+    code: 'ControlLeft',
+    ctrl: true,
+    alt: false,
+    shift: false,
+    meta: false,
+    swapCmdCtrl: false,
+  });
+  assert.equal(ctrlEv.vk, 0xa2); // VK_LCONTROL
+
+  const macCmdEv = translateKeyForMac({
+    kind: 'down',
+    mode: 'translate',
+    key: 'Meta',
+    code: 'MetaLeft',
+    ctrl: false,
+    alt: false,
+    shift: false,
+    meta: true,
+    swapCmdCtrl: false,
+  });
+  assert.equal(macCmdEv.macKeyCode, 0x37); // kVK_Command
+});
+
 
 
 

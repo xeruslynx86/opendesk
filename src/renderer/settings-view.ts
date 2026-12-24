@@ -161,7 +161,7 @@ export function renderSettingsView(
           <label class="checkbox-row"><input type="checkbox" id="set-rec-in" ${settings.autoRecordIncoming ? 'checked' : ''}/> Auto-Record Incoming Sessions</label>
           <label class="checkbox-row"><input type="checkbox" id="set-rec-out" ${settings.autoRecordOutgoing ? 'checked' : ''}/> Auto-Record Outgoing Sessions</label>
           <label class="checkbox-row"><input type="checkbox" id="set-audio" ${settings.audioCaptureEnabled ? 'checked' : ''}/> Enable System Audio Loopback (Opus)</label>
-          <label class="checkbox-row"><input type="checkbox" id="set-swap-cmd" ${settings.swapCmdCtrlAuto !== false ? 'checked' : ''}/> Auto-Map Cmd ↔ Ctrl (Mac ↔ Windows Shortcuts)</label>
+          <label class="checkbox-row"><input type="checkbox" id="set-swap-cmd" ${settings.swapCmdCtrlAuto === true ? 'checked' : ''}/> Swap Cmd ↔ Ctrl (off = AnyDesk 1:1: Cmd = Win, Control = Ctrl)</label>
           <label class="checkbox-row"><input type="checkbox" id="set-auto-res" ${settings.autoAdaptResolution ? 'checked' : ''}/> Auto-Adapt Remote Resolution to Viewport</label>
         </div>
 
