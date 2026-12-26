@@ -43,7 +43,6 @@ Pre-built installers and in-app OTA bundles are available on the [Releases page]
 ## Documentation
 
 - **[DOCUMENTATION.md](DOCUMENTATION.md)** — Full technical reference covering architecture, ports & wire protocol, Windows ↔ macOS compatibility matrix, networking modes, security model, adaptive media & audio pipelines, data paths, CLI/URI flags, fleet deployment (GPO / MDM / `systemd`), building from source, and troubleshooting.
-- **[SOLVED_ISSUES.md](SOLVED_ISSUES.md)** — Engineering log of root causes and fixes across Windows, macOS, networking, video/audio streaming, and packaging (`v1.0.0`–`v1.2.14`).
 
 ---
 
