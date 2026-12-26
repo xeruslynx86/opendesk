@@ -31,7 +31,12 @@ import {
   stepNetworkAdaptation,
 } from '../src/domain/network-adapt';
 import { AudioJitterBuffer, AudioSilenceGate, buildAudioPlaybackWorkletSource } from '../src/domain/audio-jitter';
-import { extractZipBufferToDir, resolveActiveLiveBundle } from '../src/integrations/updater';
+import {
+  extractZipBufferToDir,
+  resolveActiveLiveBundle,
+  stageDirectoryAtomically,
+  writeFileAtomically,
+} from '../src/integrations/updater';
 import { OpenDeskStore, SecretCipher } from '../src/persistence/store';
 import { DiagFileLogger } from '../src/persistence/diag-logger';
 import { computeWin32PhysicalPoint, Win32InputBridge } from '../src/platform/win32-bridge';
@@ -1176,6 +1181,78 @@ test('AudioSilenceGate preserves soft endings via hangover tail before gating tr
 
   // 4th consecutive silent chunk closes gate cleanly
   assert.equal(gate.shouldTransmit(silent, silent), false);
+});
+
+test('OTA staging survives Windows Defender EPERM rename locks via retry and copy fallback', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'opendesk-ota-stage-test-'));
+  try {
+    // 1) Transient EPERM (2 failed renames, 3rd succeeds)
+    const stage1 = path.join(base, '1.2.16.tmp-1');
+    const final1 = path.join(base, '1.2.16-retry');
+    fs.mkdirSync(path.join(stage1, 'dist', 'main'), { recursive: true });
+    fs.writeFileSync(path.join(stage1, 'dist', 'main', 'main.js'), 'ok-retry');
+
+    let attempts1 = 0;
+    await stageDirectoryAtomically(stage1, final1, {
+      maxRetries: 5,
+      sleepMsFn: async () => {},
+      renameFn: (src, dst) => {
+        attempts1++;
+        if (attempts1 <= 2) {
+          const err = new Error(`EPERM: operation not permitted, rename '${src}' -> '${dst}'`) as NodeJS.ErrnoException;
+          err.code = 'EPERM';
+          throw err;
+        }
+        fs.renameSync(src, dst);
+      },
+    });
+    assert.equal(attempts1, 3);
+    assert.equal(fs.readFileSync(path.join(final1, 'dist', 'main', 'main.js'), 'utf8'), 'ok-retry');
+    assert.equal(fs.existsSync(stage1), false);
+
+    // 2) Persistent EPERM on rename -> falls back to recursive copy and succeeds even if cleanup throws EPERM
+    const stage2 = path.join(base, '1.2.16.tmp-2');
+    const final2 = path.join(base, '1.2.16-copy');
+    fs.mkdirSync(path.join(stage2, 'dist', 'main'), { recursive: true });
+    fs.writeFileSync(path.join(stage2, 'dist', 'main', 'main.js'), 'ok-copy');
+
+    let attempts2 = 0;
+    await stageDirectoryAtomically(stage2, final2, {
+      maxRetries: 3,
+      sleepMsFn: async () => {},
+      renameFn: (src, dst) => {
+        attempts2++;
+        const err = new Error(`EPERM: operation not permitted, rename '${src}' -> '${dst}'`) as NodeJS.ErrnoException;
+        err.code = 'EPERM';
+        throw err;
+      },
+      rmFn: (target) => {
+        if (target === stage2) {
+          const err = new Error(`EPERM: locked cleanup ${target}`) as NodeJS.ErrnoException;
+          err.code = 'EPERM';
+          throw err;
+        }
+        fs.rmSync(target, { recursive: true, force: true });
+      },
+    });
+    assert.equal(attempts2, 4); // initial + 3 retries
+    assert.equal(fs.readFileSync(path.join(final2, 'dist', 'main', 'main.js'), 'utf8'), 'ok-copy');
+
+    // 3) writeFileAtomically survives persistent EPERM on rename by falling back to direct write
+    const pointerPath = path.join(base, 'active.json');
+    await writeFileAtomically(pointerPath, '{"version":"1.2.16"}', {
+      maxRetries: 2,
+      sleepMsFn: async () => {},
+      renameFn: (src, dst) => {
+        const err = new Error(`EPERM: rename '${src}' -> '${dst}'`) as NodeJS.ErrnoException;
+        err.code = 'EPERM';
+        throw err;
+      },
+    });
+    assert.equal(fs.readFileSync(pointerPath, 'utf8'), '{"version":"1.2.16"}');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
 });
 
 

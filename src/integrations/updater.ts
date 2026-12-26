@@ -131,6 +131,151 @@ export function extractZipBufferToDir(zipBuf: Buffer, destDir: string): void {
   }
 }
 
+const RETRYABLE_WIN_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+function isRetryableFsLockError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return Boolean(code && RETRYABLE_WIN_FS_CODES.has(code));
+}
+
+function defaultSleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export interface AtomicFsOptions {
+  maxRetries?: number;
+  renameFn?: (src: string, dst: string) => void;
+  copyFn?: (src: string, dst: string) => void;
+  rmFn?: (target: string) => void;
+  sleepMsFn?: (ms: number) => Promise<void>;
+}
+
+/**
+ * Moves a staged directory into its final version path safely on Windows/macOS.
+ * Windows Defender / Search Indexer routinely holds brief FILE_SHARE_READ scan handles
+ * on freshly extracted `.js` files, causing `MoveFileExW` (`fs.renameSync`) on the parent
+ * directory to fail with `EPERM`/`EBUSY`. Retries with backoff, then falls back to a
+ * recursive copy (which succeeds even while Defender holds shared read handles) plus
+ * best-effort cleanup of the temp staging directory.
+ */
+export async function stageDirectoryAtomically(
+  stageDir: string,
+  finalDir: string,
+  opts: AtomicFsOptions = {}
+): Promise<void> {
+  const maxRetries = opts.maxRetries ?? 12;
+  const renameFn = opts.renameFn ?? ((src, dst) => fs.renameSync(src, dst));
+  const copyFn = opts.copyFn ?? ((src, dst) => fs.cpSync(src, dst, { recursive: true, force: true }));
+  const rmFn =
+    opts.rmFn ??
+    ((target) => fs.rmSync(target, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 }));
+  const sleepMs = opts.sleepMsFn ?? defaultSleepMs;
+
+  if (fs.existsSync(finalDir)) {
+    rmFn(finalDir);
+  }
+
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      renameFn(stageDir, finalDir);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableFsLockError(err)) {
+        throw err;
+      }
+      if (attempt < maxRetries) {
+        await sleepMs(100 + attempt * 50);
+      }
+    }
+  }
+
+  // Fallback when an AV scanner keeps a shared-read handle open on stageDir past retry budget:
+  // copying does not require an exclusive directory move lock on stageDir.
+  try {
+    if (fs.existsSync(finalDir)) {
+      rmFn(finalDir);
+    }
+    copyFn(stageDir, finalDir);
+  } catch (copyErr) {
+    throw lastErr instanceof Error ? lastErr : copyErr;
+  }
+
+  try {
+    rmFn(stageDir);
+  } catch {
+    // Best-effort cleanup; stale *.tmp-* folders are pruned on subsequent updates.
+  }
+}
+
+/**
+ * Atomically writes a small JSON/config file with Windows Defender `EPERM`/`EBUSY` retry
+ * and direct-write fallback so active.json activation never fails transiently.
+ */
+export async function writeFileAtomically(
+  filePath: string,
+  content: string,
+  opts: AtomicFsOptions = {}
+): Promise<void> {
+  const maxRetries = opts.maxRetries ?? 8;
+  const renameFn = opts.renameFn ?? ((src, dst) => fs.renameSync(src, dst));
+  const sleepMs = opts.sleepMsFn ?? defaultSleepMs;
+
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  fs.writeFileSync(tmpPath, content, 'utf8');
+
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      renameFn(tmpPath, filePath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableFsLockError(err)) {
+        try {
+          fs.rmSync(tmpPath, { force: true });
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+      if (attempt < maxRetries) {
+        await sleepMs(80 + attempt * 40);
+      }
+    }
+  }
+
+  // Fallback: direct overwrite of target pointer file + best-effort temp removal
+  try {
+    fs.writeFileSync(filePath, content, 'utf8');
+  } catch (writeErr) {
+    throw lastErr instanceof Error ? lastErr : writeErr;
+  }
+  try {
+    fs.rmSync(tmpPath, { force: true });
+  } catch {
+    // ignore
+  }
+}
+
+function pruneStaleTempStageDirs(versionsDir: string): void {
+  try {
+    if (!fs.existsSync(versionsDir)) return;
+    for (const entry of fs.readdirSync(versionsDir)) {
+      if (!entry.includes('.tmp-')) continue;
+      try {
+        fs.rmSync(path.join(versionsDir, entry), { recursive: true, force: true });
+      } catch {
+        // ignore still-locked temp folders
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
 /**
  * Checks whether a validated OTA live bundle newer than `bundledVersion` is staged in `<dataDir>/live-update`.
  * If the bundled binary is already >= the staged OTA version, cleans up the obsolete live-update pointer.
@@ -513,12 +658,12 @@ export class OpenDeskUpdater extends EventEmitter {
         }
 
         const versionsDir = path.join(this.hooks.dataDir, 'live-update', 'versions');
+        pruneStaleTempStageDirs(versionsDir);
         const stageDir = path.join(versionsDir, `${manifest.version}.tmp-${Date.now()}`);
         const finalDir = path.join(versionsDir, manifest.version);
 
         extractZipBufferToDir(zipBuf, stageDir);
-        fs.rmSync(finalDir, { recursive: true, force: true });
-        fs.renameSync(stageDir, finalDir);
+        await stageDirectoryAtomically(stageDir, finalDir);
 
         const pointer: ActiveLivePointer = {
           version: manifest.version,
@@ -527,8 +672,7 @@ export class OpenDeskUpdater extends EventEmitter {
           activatedAt: new Date().toISOString(),
         };
         const pointerPath = path.join(this.hooks.dataDir, 'live-update', 'active.json');
-        fs.writeFileSync(`${pointerPath}.tmp`, JSON.stringify(pointer, null, 2), 'utf8');
-        fs.renameSync(`${pointerPath}.tmp`, pointerPath);
+        await writeFileAtomically(pointerPath, JSON.stringify(pointer, null, 2));
 
         this.setStatus({
           stage: 'ready-to-restart',
