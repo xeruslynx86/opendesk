@@ -132,6 +132,8 @@ export class PrioritySocketWriter {
   private videoQueuedBytes = 0;
   private bulkQueuedBytes = 0;
   private droppedVideoFrames = 0;
+  private videoPaused = false;
+  private awaitingKeyframeByDisplay = new Set<number>();
   private closed = false;
   private bulkDrainListeners: Array<() => void> = [];
 
@@ -146,10 +148,32 @@ export class PrioritySocketWriter {
   ) {
     this.socket = socket;
     this.maxQueuedVideoFrames = options.maxQueuedVideoFrames ?? 3;
-    this.maxQueuedVideoBytes = options.maxQueuedVideoBytes ?? 450 * 1024;
-    this.maxSocketVideoBytes = options.maxSocketVideoBytes ?? 320 * 1024;
+    this.maxQueuedVideoBytes = options.maxQueuedVideoBytes ?? 384 * 1024;
+    this.maxSocketVideoBytes = options.maxSocketVideoBytes ?? 192 * 1024;
     this.bulkHighWaterBytes = options.bulkHighWaterBytes ?? 512 * 1024;
     this.onVideoFrameDropped = options.onVideoFrameDropped;
+  }
+
+  /**
+   * Pauses or resumes TCP video injection during acute RTT / unacked-ping stalls so
+   * control traffic (Ping/Pong/Input) drains the kernel TCP send buffer cleanly.
+   */
+  setVideoPaused(paused: boolean): void {
+    if (this.videoPaused === paused) return;
+    this.videoPaused = paused;
+    if (paused) {
+      const videoLane = this.lanes[FramePriority.Video];
+      for (const pkt of videoLane) {
+        this.awaitingKeyframeByDisplay.add(pkt.displayIndex ?? 0);
+        this.droppedVideoFrames++;
+      }
+      videoLane.length = 0;
+      this.videoQueuedBytes = 0;
+    }
+  }
+
+  isVideoPaused(): boolean {
+    return this.videoPaused;
   }
 
   enqueue(type: MessageType, meta: object = {}, binary?: Buffer): boolean {
@@ -176,6 +200,20 @@ export class PrioritySocketWriter {
       const isKeyframe = Boolean(opts?.isKeyframe);
       const videoLane = this.lanes[FramePriority.Video];
 
+      // During an active TCP stall drain, shed all video (including keyframes) so Ping/Pong/Input clear the pipe
+      if (this.videoPaused) {
+        this.awaitingKeyframeByDisplay.add(displayIndex);
+        this.droppedVideoFrames++;
+        return false;
+      }
+
+      // After any dropped frame on this display, all subsequent deltas are undecodable until a keyframe arrives:
+      // discard them immediately without wasting TCP bandwidth or spamming drop callbacks.
+      if (!isKeyframe && this.awaitingKeyframeByDisplay.has(displayIndex)) {
+        this.droppedVideoFrames++;
+        return false;
+      }
+
       // Under congestion, evict stale queued non-keyframes for the same display first
       if (
         videoLane.length >= this.maxQueuedVideoFrames ||
@@ -183,12 +221,14 @@ export class PrioritySocketWriter {
         this.socket.writableLength > this.maxSocketVideoBytes
       ) {
         if (!isKeyframe) {
+          this.awaitingKeyframeByDisplay.add(displayIndex);
           this.droppedVideoFrames++;
           this.onVideoFrameDropped?.(displayIndex);
           return false;
         }
-        // Extreme TCP socket bloat (> 768 KB already stuck in socket): avoid piling more huge keyframes
-        if (this.socket.writableLength > 768 * 1024) {
+        // Socket already backed up (> 256 KB): avoid piling huge keyframes into a stalled TCP buffer
+        if (this.socket.writableLength > 256 * 1024) {
+          this.awaitingKeyframeByDisplay.add(displayIndex);
           this.droppedVideoFrames++;
           return false;
         }
@@ -202,6 +242,10 @@ export class PrioritySocketWriter {
         }
       }
 
+      if (isKeyframe) {
+        this.awaitingKeyframeByDisplay.delete(displayIndex);
+      }
+
       videoLane.push({
         type,
         buffer: encoded,
@@ -211,6 +255,10 @@ export class PrioritySocketWriter {
       });
       this.videoQueuedBytes += encoded.length;
     } else if (prio === FramePriority.AudioControl && type === MessageType.AudioChunk) {
+      // During severe TCP stall with backed-up socket, shed stale audio rather than delaying Ping/Input recovery
+      if (this.videoPaused && this.socket.writableLength > 64 * 1024) {
+        return false;
+      }
       // Cap audio queue to ~12 chunks (~240ms) so stale audio never builds up latency
       const lane = this.lanes[FramePriority.AudioControl];
       let audioCount = 0;
@@ -265,12 +313,18 @@ export class PrioritySocketWriter {
       videoQueuedFrames: this.lanes[FramePriority.Video].length,
       bulkQueuedBytes: this.bulkQueuedBytes,
       droppedVideoFrames: this.droppedVideoFrames,
-      congested: this.waitingDrain || this.socket.writableLength > 256 * 1024 || this.videoQueuedBytes > 256 * 1024,
+      congested:
+        this.videoPaused ||
+        this.waitingDrain ||
+        this.socket.writableLength > 192 * 1024 ||
+        this.videoQueuedBytes > 192 * 1024,
     };
   }
 
   close(): void {
     this.closed = true;
+    this.videoPaused = false;
+    this.awaitingKeyframeByDisplay.clear();
     this.socket.off('drain', this.onSocketDrain);
     for (const lane of this.lanes) lane.length = 0;
     this.videoQueuedBytes = 0;

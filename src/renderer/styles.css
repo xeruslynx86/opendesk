@@ -432,27 +432,13 @@ button:disabled {
   to { transform: rotate(360deg); }
 }
 
-/* App Shell + Smooth Hover-Expanding Left Rail (Auto-Hides When Connected to a PC) */
+/* App Shell + Collapsible Left Rail (toggled via top-bar hamburger button, no hover auto-expand) */
 .shell {
   display: flex;
   height: 100vh;
   width: 100vw;
   position: relative;
   overflow: hidden;
-}
-
-.rail-hover-zone {
-  position: fixed;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  width: 14px;
-  z-index: 54;
-  pointer-events: none;
-}
-
-.shell--session .rail-hover-zone {
-  pointer-events: auto;
 }
 
 .rail {
@@ -467,11 +453,11 @@ button:disabled {
   background: rgba(20, 24, 30, 0.88);
   backdrop-filter: blur(12px);
   transition:
-    width 0.26s cubic-bezier(0.22, 1, 0.36, 1),
-    transform 0.3s cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 0.24s ease,
-    box-shadow 0.26s ease,
-    background 0.22s ease;
+    width 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.26s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.22s ease,
+    box-shadow 0.24s ease,
+    background 0.2s ease;
   overflow-x: hidden;
   overflow-y: auto;
   display: flex;
@@ -483,25 +469,22 @@ button:disabled {
   background: rgba(255, 255, 255, 0.92);
 }
 
-.rail:hover,
-.rail.is-revealed {
+.shell--rail-open:not(.shell--session) .rail {
   width: 212px;
-  z-index: 56;
   background: var(--bg);
-  box-shadow: 10px 0 32px rgba(0, 0, 0, 0.46);
 }
 
-/* Auto-hide sidebar off-screen when actively connected to a remote PC */
+/* Hide sidebar off-screen by default when actively connected to a remote PC; slide out below topbar on hamburger click */
 .shell--session .rail {
+  top: 38px;
   width: 212px;
   transform: translateX(-100%);
   opacity: 0;
   pointer-events: none;
 }
 
-.shell--session .rail-hover-zone:hover + .rail,
-.shell--session .rail:hover,
-.shell--session .rail.is-revealed {
+.shell--session.shell--rail-open .rail,
+.shell--session .rail.is-open {
   transform: translateX(0);
   opacity: 1;
   pointer-events: auto;
@@ -546,11 +529,11 @@ button:disabled {
   white-space: nowrap;
   opacity: 0;
   transform: translateX(-6px);
-  transition: opacity 0.2s ease, transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: opacity 0.2s ease, transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.rail:hover .rail__brand,
-.rail.is-revealed .rail__brand,
+.shell--rail-open .rail .rail__brand,
+.rail.is-open .rail__brand,
 .shell--session .rail .rail__brand {
   opacity: 1;
   transform: translateX(0);
@@ -624,11 +607,11 @@ button:disabled {
   flex: 1;
   opacity: 0;
   transform: translateX(-6px);
-  transition: opacity 0.2s ease, transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: opacity 0.2s ease, transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.rail:hover .rail__label,
-.rail.is-revealed .rail__label,
+.shell--rail-open .rail .rail__label,
+.rail.is-open .rail__label,
 .shell--session .rail .rail__label {
   opacity: 1;
   transform: translateX(0);
@@ -646,14 +629,13 @@ button:disabled {
   transition: opacity 0.2s ease;
 }
 
-.rail:hover .rail__section,
-.rail.is-revealed .rail__section,
+.shell--rail-open .rail .rail__section,
+.rail.is-open .rail__section,
 .shell--session .rail .rail__section {
   opacity: 1;
 }
 
-.shell--popout .rail,
-.shell--popout .rail-hover-zone {
+.shell--popout .rail {
   display: none;
 }
 
@@ -666,12 +648,22 @@ button:disabled {
   min-height: 0;
   height: 100%;
   overflow: hidden;
-  transition: margin-left 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: margin-left 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.shell--rail-open:not(.shell--session) .main {
+  margin-left: 212px;
 }
 
 .shell--popout .main,
 .shell--session .main {
   margin-left: 0;
+}
+
+.sidebar-toggle-btn {
+  width: 27px;
+  height: 27px;
+  flex-shrink: 0;
 }
 
 /* Top Header Bar */
@@ -1341,7 +1333,6 @@ button:disabled {
 
 /* Fullscreen session layout: hide app chrome & float HUD cleanly over top edge */
 body.in-session-fullscreen .rail,
-body.in-session-fullscreen .rail-hover-zone,
 body.in-session-fullscreen .top {
   display: none !important;
 }

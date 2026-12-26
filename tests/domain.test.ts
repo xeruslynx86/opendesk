@@ -943,7 +943,7 @@ test('Auto Bitrate, Auto FPS, and Auto Codec adapt cleanly to network speed and 
   }
   assert.equal(state.tier, 'good');
 
-  // Acute high-RTT / deep-queue stall drops straight to constrained -> 15 FPS, HW HEVC, 0.35 emergency floor
+  // Acute high-RTT / deep-queue stall drops straight to constrained -> 15 FPS, HW HEVC, low drain floor
   res = stepNetworkAdaptation(state, {
     nowMs: 23000,
     rttMs: 250,
@@ -959,7 +959,22 @@ test('Auto Bitrate, Auto FPS, and Auto Codec adapt cleanly to network speed and 
   assert.equal(state.tier, 'constrained');
   assert.equal(state.effectiveFps, 15);
   assert.equal(state.effectiveCodec, 'hevc');
-  assert.equal(state.bitrateFactor, 0.35);
+  assert.equal(state.bitrateFactor, 0.2);
+
+  // Severe TCP stall (RTT >= 500 ms) squeezes bitrate even further so TCP send buffers drain
+  res = stepNetworkAdaptation(state, {
+    nowMs: 25000,
+    rttMs: 850,
+    congested: true,
+    socketQueueBytes: 600 * 1024,
+    droppedFrames: true,
+    qualityPreset: 'best',
+    targetFps: 'auto',
+    codecMode: 'auto',
+    autoBitrate: true,
+  });
+  assert.equal(res.nextState.tier, 'constrained');
+  assert.equal(res.nextState.bitrateFactor, 0.14);
 
   // Explicit manual overrides (fixed 60 FPS, AV1 codec, autoBitrate off) must never be overridden
   res = stepNetworkAdaptation(state, {
@@ -976,6 +991,106 @@ test('Auto Bitrate, Auto FPS, and Auto Codec adapt cleanly to network speed and 
   assert.equal(res.nextState.effectiveFps, 60);
   assert.equal(res.nextState.effectiveCodec, 'av1');
   assert.equal(res.nextState.bitrateFactor, 1.0);
+});
+
+test('Network adaptation holds excellent tier across normal Tailscale RTT jitter (30-55 ms) without flapping', () => {
+  let state = createInitialNetworkAdaptState(30, 'hevc', 1000);
+  // Upgrade to excellent at 30 ms
+  for (const t of [4000, 6000, 9000]) {
+    state = stepNetworkAdaptation(state, {
+      nowMs: t,
+      rttMs: 30,
+      congested: false,
+      socketQueueBytes: 0,
+      droppedFrames: false,
+      qualityPreset: 'best',
+      targetFps: 30,
+      codecMode: 'hevc',
+      autoBitrate: true,
+    }).nextState;
+  }
+  assert.equal(state.tier, 'excellent');
+
+  // Normal Tailscale WAN/Wi-Fi jitter (38..58 ms) must NOT demote excellent -> good
+  for (const [t, rtt] of [
+    [14000, 42],
+    [16000, 54],
+    [18000, 58],
+    [20000, 48],
+  ]) {
+    const res = stepNetworkAdaptation(state, {
+      nowMs: t,
+      rttMs: rtt,
+      congested: false,
+      socketQueueBytes: 1024,
+      droppedFrames: false,
+      qualityPreset: 'best',
+      targetFps: 30,
+      codecMode: 'hevc',
+      autoBitrate: true,
+    });
+    state = res.nextState;
+    assert.equal(state.tier, 'excellent');
+    assert.equal(res.bitrateChanged, false);
+  }
+});
+
+test('PrioritySocketWriter suppresses undecodable post-drop deltas until keyframe and supports TCP stall pause', () => {
+  const chunks: Buffer[] = [];
+  let allowWrite = false;
+  let drainListener: (() => void) | null = null;
+  const fakeSocket = new PassThrough();
+  fakeSocket.write = ((chunk: Buffer) => {
+    chunks.push(Buffer.from(chunk));
+    return allowWrite;
+  }) as unknown as typeof fakeSocket.write;
+  fakeSocket.once = ((ev: string, fn: () => void) => {
+    if (ev === 'drain') drainListener = fn;
+    return fakeSocket;
+  }) as unknown as typeof fakeSocket.once;
+
+  let dropCallbacks = 0;
+  const writer = new PrioritySocketWriter(fakeSocket, {
+    maxQueuedVideoFrames: 1,
+    onVideoFrameDropped: () => {
+      dropCallbacks += 1;
+    },
+  });
+
+  // Trigger backpressure with first packet, queue 1 delta, then drop delta #2
+  writer.enqueue(MessageType.Ping, { ts: 1 });
+  writer.enqueue(MessageType.ScreenFrame, { displayIndex: 0, seq: 1, keyframe: false });
+  assert.equal(writer.enqueue(MessageType.ScreenFrame, { displayIndex: 0, seq: 2, keyframe: false }), false);
+  assert.equal(dropCallbacks, 1);
+
+  // Even after socket drains, subsequent delta #3 for display 0 MUST be discarded until a keyframe arrives
+  allowWrite = true;
+  if (drainListener) (drainListener as () => void)();
+  assert.equal(writer.enqueue(MessageType.ScreenFrame, { displayIndex: 0, seq: 3, keyframe: false }), false);
+  assert.equal(dropCallbacks, 1); // no redundant drop callback spam
+
+  // Keyframe #4 clears the gate, then delta #5 flows normally
+  assert.equal(writer.enqueue(MessageType.ScreenFrame, { displayIndex: 0, seq: 4, keyframe: true }), true);
+  assert.equal(writer.enqueue(MessageType.ScreenFrame, { displayIndex: 0, seq: 5, keyframe: false }), true);
+
+  // Pausing video during a TCP RTT stall rejects both deltas AND keyframes, while Ping still flows
+  writer.setVideoPaused(true);
+  assert.equal(writer.isVideoPaused(), true);
+  assert.equal(writer.enqueue(MessageType.ScreenFrame, { displayIndex: 0, seq: 6, keyframe: true }), false);
+  assert.equal(writer.enqueue(MessageType.ScreenFrame, { displayIndex: 0, seq: 7, keyframe: false }), false);
+  assert.equal(writer.enqueue(MessageType.Ping, { ts: 2 }), true);
+
+  // Resuming video requires a keyframe first (post-stall delta #8 rejected, keyframe #9 accepted)
+  writer.setVideoPaused(false);
+  assert.equal(writer.enqueue(MessageType.ScreenFrame, { displayIndex: 0, seq: 8, keyframe: false }), false);
+  assert.equal(writer.enqueue(MessageType.ScreenFrame, { displayIndex: 0, seq: 9, keyframe: true }), true);
+
+  const decoder = new FrameDecoder();
+  const frames = [];
+  for (const c of chunks) frames.push(...decoder.push(c));
+  const videoSeqs = frames.filter((f) => f.type === MessageType.ScreenFrame).map((f) => f.meta.seq);
+  assert.deepEqual(videoSeqs, [1, 4, 5, 9]);
+  assert.equal(frames.filter((f) => f.type === MessageType.Ping).length, 2);
 });
 
 test('AudioJitterBuffer absorbs bursty TCP jitter with zero underruns and click-free ramps', () => {

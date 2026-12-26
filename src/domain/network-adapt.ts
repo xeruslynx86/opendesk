@@ -80,16 +80,20 @@ export function codecForTier(tier: NetworkSpeedTier): CodecMode {
   }
 }
 
-export function bitrateFactorForTier(tier: NetworkSpeedTier, preset: QualityPreset): number {
-  const floor = preset === 'best' ? 0.35 : preset === 'balanced' ? 0.38 : 0.35;
+export function bitrateFactorForTier(tier: NetworkSpeedTier, preset: QualityPreset, rttMs = 0): number {
+  const floor = preset === 'best' ? 0.2 : preset === 'balanced' ? 0.25 : 0.3;
   switch (tier) {
     case 'excellent':
       return 1.0;
     case 'good':
       return 0.85;
     case 'moderate':
-      return Math.max(floor, 0.6);
+      return Math.max(floor, 0.55);
     case 'constrained':
+      // During severe TCP bufferbloat stalls (RTT >= 500ms), squeeze bitrate extra low so the pipe drains fast
+      if (rttMs >= 500) {
+        return preset === 'best' ? 0.14 : preset === 'balanced' ? 0.18 : 0.25;
+      }
       return floor;
     default: {
       const _exhaustive: never = tier;
@@ -104,16 +108,16 @@ export function classifyNetworkTier(
   socketQueueBytes: number,
   droppedFrames: boolean
 ): NetworkSpeedTier {
-  if (droppedFrames || congested || rttMs > 165 || socketQueueBytes >= 384 * 1024) {
+  if (droppedFrames || congested || rttMs > 180 || socketQueueBytes >= 320 * 1024) {
     return 'constrained';
   }
-  if (rttMs > 85 || socketQueueBytes >= 160 * 1024) {
+  if (rttMs > 95 || socketQueueBytes >= 140 * 1024) {
     return 'moderate';
   }
-  if (rttMs > 0 && rttMs <= 35 && socketQueueBytes < 64 * 1024) {
+  if (rttMs > 0 && rttMs <= 45 && socketQueueBytes < 64 * 1024) {
     return 'excellent';
   }
-  // rttMs === 0 (before first RTT probe completes) or 36..85ms
+  // rttMs === 0 (before first RTT probe completes) or 46..95ms
   return 'good';
 }
 
@@ -147,12 +151,34 @@ export function stepNetworkAdaptation(
   prev: NetworkAdaptState,
   input: NetworkAdaptInput
 ): NetworkAdaptResult {
-  const measuredTier = classifyNetworkTier(
+  let measuredTier = classifyNetworkTier(
     input.rttMs,
     input.congested,
     input.socketQueueBytes,
     input.droppedFrames
   );
+
+  // Schmitt-trigger RTT hysteresis: prevent normal Tailscale/WAN RTT jitter (30-60ms)
+  // from flapping excellent <-> good and forcing repeated hardware encoder reconfigurations.
+  if (
+    prev.tier === 'excellent' &&
+    measuredTier === 'good' &&
+    !input.congested &&
+    !input.droppedFrames &&
+    input.rttMs <= 62 &&
+    input.socketQueueBytes < 96 * 1024
+  ) {
+    measuredTier = 'excellent';
+  } else if (
+    prev.tier === 'good' &&
+    measuredTier === 'moderate' &&
+    !input.congested &&
+    !input.droppedFrames &&
+    input.rttMs <= 115 &&
+    input.socketQueueBytes < 160 * 1024
+  ) {
+    measuredTier = 'good';
+  }
 
   const prevRank = TIER_RANK[prev.tier];
   const measuredRank = TIER_RANK[measuredTier];
@@ -211,7 +237,7 @@ export function stepNetworkAdaptation(
   }
 
   const desiredBitrateFactor = input.autoBitrate
-    ? bitrateFactorForTier(nextTier, input.qualityPreset)
+    ? bitrateFactorForTier(nextTier, input.qualityPreset, input.rttMs)
     : 1.0;
   const desiredFps: 15 | 24 | 30 | 60 =
     input.targetFps === 'auto' ? fpsForTier(nextTier) : resolveNumericFps(input.targetFps, 30);

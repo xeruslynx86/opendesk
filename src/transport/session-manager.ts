@@ -118,6 +118,10 @@ interface ActiveSessionInternal {
   networkAdapt: NetworkAdaptState;
   lastReportedDroppedFrames: number;
   pingTimer: NodeJS.Timeout | null;
+  pendingPingTs: number[];
+  lastPongSentTs: number;
+  tcpStallPaused: boolean;
+  tcpStallStartedMs: number;
   displayModeAdapted: boolean;
 }
 
@@ -1132,6 +1136,8 @@ export class SessionManager extends EventEmitter {
         const s = this.sessions.get(summary.sessionId);
         if (s && s.summary.role === 'host') {
           this.stepAdaptiveBitrate(s, true);
+          // Do not inject recovery keyframes while TCP pipe is actively draining a stall
+          if (s.tcpStallPaused) return;
           const now = Date.now();
           const lastKf = lastDropKeyframeByDisplay.get(displayIndex) ?? 0;
           // Throttle recovery keyframes to at most once per 1200ms per display so drops don't trigger a keyframe storm!
@@ -1188,6 +1194,10 @@ export class SessionManager extends EventEmitter {
       ),
       lastReportedDroppedFrames: 0,
       pingTimer: null,
+      pendingPingTs: [],
+      lastPongSentTs: 0,
+      tcpStallPaused: false,
+      tcpStallStartedMs: 0,
       displayModeAdapted: false,
     };
 
@@ -1204,11 +1214,33 @@ export class SessionManager extends EventEmitter {
       }
     });
 
-    // Periodic RTT probe for adaptive bitrate & live transport telemetry
+    // Periodic 1s RTT probe & unacked-ping TCP stall watchdog
     session.pingTimer = setInterval(() => {
       if (session.socket.destroyed) return;
-      session.writer.enqueue(MessageType.Ping, { ts: Date.now() });
-    }, 2000);
+      const now = Date.now();
+      session.pendingPingTs.push(now);
+      if (session.pendingPingTs.length > 60) {
+        session.pendingPingTs.splice(0, session.pendingPingTs.length - 60);
+      }
+      session.writer.enqueue(MessageType.Ping, { ts: now });
+
+      // Detect TCP send-buffer stalls BEFORE any Pong returns:
+      // if the oldest unacked Ping has been waiting >= 1600ms on a host TCP session,
+      // pause video injection so the kernel TCP buffer drains and Ping/Pong/Input recover immediately.
+      const oldestUnacked = session.pendingPingTs[0] ?? now;
+      const unackedMs = Math.max(0, now - oldestUnacked);
+      if (
+        session.summary.role === 'host' &&
+        session.summary.mode === 'desktop' &&
+        !session.udpChannel?.isConnected() &&
+        unackedMs >= 1600
+      ) {
+        const effectiveRtt = Math.max(session.rttMs, unackedMs);
+        this.setTcpVideoStallPaused(session, true, `unacked ping ${Math.round(unackedMs)} ms`);
+        this.stepAdaptiveBitrate(session, true, effectiveRtt);
+        this.emitSessionStats(session, effectiveRtt);
+      }
+    }, 1000);
     session.pingTimer.unref();
 
     const onEnd = () => {
@@ -1276,13 +1308,53 @@ export class SessionManager extends EventEmitter {
     }
   }
 
-  private stepAdaptiveBitrate(session: ActiveSessionInternal, congestedOrDrop: boolean): void {
+  private syncCapturePauseState(): void {
+    const hostDesktopSessions = Array.from(this.sessions.values()).filter(
+      (s) => s.summary.role === 'host' && s.summary.mode === 'desktop'
+    );
+    const allPaused = hostDesktopSessions.length > 0 && hostDesktopSessions.every((s) => s.tcpStallPaused);
+    this.emit('capture-bitrate', { paused: allPaused });
+  }
+
+  private setTcpVideoStallPaused(session: ActiveSessionInternal, paused: boolean, reason: string): void {
+    if (session.tcpStallPaused === paused) return;
+    session.tcpStallPaused = paused;
+    session.tcpStallStartedMs = paused ? Date.now() : 0;
+    session.writer.setVideoPaused(paused);
+    this.syncCapturePauseState();
+
+    if (paused) {
+      this.emitHostDiagEvent(
+        session,
+        'warn',
+        'network',
+        `TCP stall detected (${reason}) — pausing video frames to drain socket buffer`
+      );
+    } else {
+      this.emitHostDiagEvent(
+        session,
+        'info',
+        'network',
+        `TCP video stream resumed (${reason})`
+      );
+      for (const displayIndex of session.subscribedDisplays) {
+        this.emit('force-keyframe', { displayIndex });
+      }
+    }
+  }
+
+  private stepAdaptiveBitrate(
+    session: ActiveSessionInternal,
+    congestedOrDrop: boolean,
+    rttOverrideMs?: number
+  ): void {
     const now = Date.now();
     const wStats = session.writer.getStats();
     const prevState = session.networkAdapt;
+    const effectiveRtt = typeof rttOverrideMs === 'number' ? rttOverrideMs : session.rttMs;
     const result = stepNetworkAdaptation(prevState, {
       nowMs: now,
-      rttMs: session.rttMs,
+      rttMs: effectiveRtt,
       congested: congestedOrDrop || wStats.congested,
       socketQueueBytes: wStats.queuedBytes,
       droppedFrames: congestedOrDrop,
@@ -1380,6 +1452,9 @@ export class SessionManager extends EventEmitter {
     });
     channel.on('connected', () => {
       session.summary.transportMode = 'udp-p2p';
+      if (session.tcpStallPaused) {
+        this.setTcpVideoStallPaused(session, false, 'switched to direct UDP P2P');
+      }
       this.emit('session-updated', { ...session.summary });
       this.emitSessionStats(session);
       this.emitHostDiagEvent(session, 'info', 'network', 'Switched video/audio transport to direct UDP P2P');
@@ -1392,12 +1467,13 @@ export class SessionManager extends EventEmitter {
     });
   }
 
-  private emitSessionStats(session: ActiveSessionInternal): void {
+  private emitSessionStats(session: ActiveSessionInternal, rttOverrideMs?: number): void {
     const stats = session.writer.getStats();
     const base = this.baseBitrateForPreset(session.qualityPreset);
+    const effectiveRtt = Math.round(typeof rttOverrideMs === 'number' ? rttOverrideMs : session.rttMs);
     const payload: SessionStatsUpdate = {
       sessionId: session.summary.sessionId,
-      rttMs: Math.round(session.rttMs),
+      rttMs: effectiveRtt,
       transportMode: session.udpChannel?.isConnected() ? 'udp-p2p' : 'tcp',
       adaptiveBitrateKbps: Math.round((base * session.adaptiveBitrateFactor) / 1000),
       droppedVideoFrames: stats.droppedVideoFrames,
@@ -2328,9 +2404,30 @@ export class SessionManager extends EventEmitter {
 
       case MessageType.Pong: {
         const sentTs = Number(frame.meta.ts) || 0;
-        if (sentTs > 0) {
+        if (sentTs > 0 && sentTs > session.lastPongSentTs) {
+          session.lastPongSentTs = sentTs;
+          while (session.pendingPingTs.length > 0 && session.pendingPingTs[0] <= sentTs) {
+            session.pendingPingTs.shift();
+          }
           const sample = Math.max(1, Date.now() - sentTs);
-          session.rttMs = session.rttMs === 0 ? sample : session.rttMs * 0.7 + sample * 0.3;
+          // Asymmetric EWMA: track spikes promptly and also decay quickly once the TCP buffer drains
+          if (session.rttMs === 0) {
+            session.rttMs = sample;
+          } else if (sample < session.rttMs * 0.55) {
+            session.rttMs = session.rttMs * 0.35 + sample * 0.65;
+          } else {
+            session.rttMs = session.rttMs * 0.65 + sample * 0.35;
+          }
+
+          if (session.summary.role === 'host' && session.summary.mode === 'desktop' && !session.udpChannel?.isConnected()) {
+            const wStats = session.writer.getStats();
+            if (sample >= 700 || session.rttMs >= 750) {
+              this.setTcpVideoStallPaused(session, true, `RTT ${Math.round(sample)} ms`);
+            } else if (session.tcpStallPaused && sample < 450 && wStats.queuedBytes < 128 * 1024) {
+              this.setTcpVideoStallPaused(session, false, `RTT recovered to ${Math.round(sample)} ms`);
+            }
+          }
+
           if (session.summary.role === 'host') {
             this.stepAdaptiveBitrate(session, session.writer.getStats().congested);
           }
@@ -3575,6 +3672,7 @@ export class SessionManager extends EventEmitter {
       s.udpChannel = null;
     }
     s.writer.close();
+    this.syncCapturePauseState();
     s.tunnels.closeAll();
     if (s.recorder) {
       s.recorder.stop();

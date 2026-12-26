@@ -51,6 +51,7 @@ interface DisplayPipeline {
   encoderHeight: number;
   encoderBitrate: number;
   encoderFps: number;
+  encoderCreatedAtMs: number;
   lastBitrateReconfigMs: number;
   encoderFailed: boolean;
   forceNextKeyframe: boolean;
@@ -99,6 +100,7 @@ let lastOpusDescriptionBase64: string | undefined;
 let audioChunkCounter = 0;
 const audioSilenceGate = new AudioSilenceGate(0.00015, 30); // ~600ms hangover tail
 let adaptiveBitrateFactor = 1;
+let capturePaused = false;
 let frameSeq = 0;
 
 const AUDIO_WORKLET_CODE = `
@@ -242,6 +244,7 @@ function createPipeline(displayIndex: number): DisplayPipeline {
     encoderHeight: 0,
     encoderBitrate: 0,
     encoderFps: 0,
+    encoderCreatedAtMs: 0,
     lastBitrateReconfigMs: 0,
     encoderFailed: false,
     forceNextKeyframe: true,
@@ -757,6 +760,7 @@ async function ensureVideoEncoder(
     p.encoderHeight = height;
     p.encoderBitrate = bitrate;
     p.encoderFps = fps;
+    p.encoderCreatedAtMs = Date.now();
     p.forceNextKeyframe = true;
     p.framesSinceKeyframe = 0;
 
@@ -1163,7 +1167,8 @@ async function captureDisplayWebCodecs(p: DisplayPipeline): Promise<boolean> {
   if (p.encoder.encodeQueueSize > 3) {
     diagEncoderDrops++;
     const now = Date.now();
-    if (now - diagLastDropWarnMs >= 3000) {
+    // Skip logging normal 1-frame GPU hardware pipeline warm-up during the first 600ms after encoder init
+    if (now - p.encoderCreatedAtMs >= 600 && now - diagLastDropWarnMs >= 3000) {
       diagLastDropWarnMs = now;
       maybeEmitCaptureDiag(
         p.displayIndex,
@@ -1402,7 +1407,7 @@ async function capturePipelineTick(p: DisplayPipeline, cachedSources?: CaptureSo
 }
 
 async function captureAllDisplaysTick(): Promise<void> {
-  if (!activeDemand.needed) return;
+  if (!activeDemand.needed || capturePaused) return;
   const targets = activeDemand.displayIndices.length > 0 ? activeDemand.displayIndices : [0];
 
   // Fetch lightweight capture sources (no thumbnails) once per tick if any pipeline needs initialization
@@ -1441,6 +1446,7 @@ function reconfigureLoop(): void {
     captureTimer = null;
   }
   if (!activeDemand.needed) {
+    capturePaused = false;
     for (const p of pipelines.values()) destroyPipeline(p);
     pipelines.clear();
     cachedSourcesCache = null;
@@ -1483,15 +1489,22 @@ function reconfigureLoop(): void {
 api.on('opendesk:capture-demand', (demand: unknown) => {
   activeDemand = demand as CaptureDemand;
   if (typeof activeDemand.adaptiveBitrateFactor === 'number') {
-    adaptiveBitrateFactor = Math.max(0.25, Math.min(1, activeDemand.adaptiveBitrateFactor));
+    adaptiveBitrateFactor = Math.max(0.12, Math.min(1, activeDemand.adaptiveBitrateFactor));
   }
   reconfigureLoop();
 });
 
 api.on('opendesk:capture-bitrate', (payload: unknown) => {
-  const p = payload as { factor?: number };
+  const p = payload as { factor?: number; paused?: boolean };
   if (typeof p.factor === 'number') {
-    adaptiveBitrateFactor = Math.max(0.25, Math.min(1, p.factor));
+    adaptiveBitrateFactor = Math.max(0.12, Math.min(1, p.factor));
+  }
+  if (typeof p.paused === 'boolean' && p.paused !== capturePaused) {
+    capturePaused = p.paused;
+    if (!capturePaused && activeDemand.needed) {
+      for (const pipe of pipelines.values()) pipe.forceNextKeyframe = true;
+      void captureAllDisplaysTick();
+    }
   }
 });
 

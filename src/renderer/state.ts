@@ -122,6 +122,7 @@ export interface AppState {
   probeStatus: Map<string, 'online' | 'offline' | 'checking'>;
   searchQuery: string;
   tagFilter: string;
+  sidebarOpen: boolean;
   popoutSessionId: string | null;
   popoutDisplayIndex: number;
 }
@@ -176,6 +177,7 @@ export function createInitialState(): AppState {
     probeStatus: new Map(),
     searchQuery: '',
     tagFilter: '',
+    sidebarOpen: false,
     popoutSessionId,
     popoutDisplayIndex,
   };

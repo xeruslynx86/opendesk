@@ -168,40 +168,44 @@ async function connectWithAutoLoginPrompt(req: ConnectRequest, peerDisplayName?:
   }
 }
 
-let railHideTimer: ReturnType<typeof setTimeout> | null = null;
-let railHoverBound = false;
+let sidebarDismissBound = false;
 
-function ensureRailHoverBehavior(): void {
-  if (railHoverBound) return;
-  railHoverBound = true;
-  const zone = document.getElementById('rail-hover-zone');
-  const rail = document.getElementById('app-rail');
-  if (!zone || !rail) return;
-
-  const showRail = () => {
-    if (railHideTimer) {
-      clearTimeout(railHideTimer);
-      railHideTimer = null;
-    }
-    rail.classList.add('is-revealed');
-  };
-
-  const scheduleHideRail = () => {
-    if (railHideTimer) clearTimeout(railHideTimer);
-    railHideTimer = setTimeout(() => {
-      railHideTimer = null;
-      rail.classList.remove('is-revealed');
+function syncSidebarDom(): void {
+  const shellEl = document.getElementById('app-shell');
+  const railEl = document.getElementById('app-rail');
+  const toggleBtn = document.getElementById('btn-sidebar-toggle');
+  if (shellEl) {
+    shellEl.classList.toggle('shell--rail-open', state.sidebarOpen);
+  }
+  if (railEl) {
+    railEl.classList.toggle('is-open', state.sidebarOpen);
+    if (!state.sidebarOpen) {
       const active = document.activeElement as HTMLElement | null;
-      if (active && rail.contains(active)) active.blur();
-    }, 180);
-  };
+      if (active && railEl.contains(active)) active.blur();
+    }
+  }
+  if (toggleBtn) {
+    toggleBtn.classList.toggle('is-on', state.sidebarOpen);
+    toggleBtn.setAttribute('aria-expanded', state.sidebarOpen ? 'true' : 'false');
+    toggleBtn.title = state.sidebarOpen ? 'Close sidebar' : 'Open sidebar';
+  }
+}
 
-  zone.addEventListener('mouseenter', showRail);
-  rail.addEventListener('mouseenter', showRail);
-  rail.addEventListener('mouseleave', scheduleHideRail);
-  zone.addEventListener('mouseleave', (ev) => {
-    if (ev.relatedTarget instanceof Node && rail.contains(ev.relatedTarget)) return;
-    scheduleHideRail();
+function ensureSidebarDismissBehavior(): void {
+  if (sidebarDismissBound) return;
+  sidebarDismissBound = true;
+  document.addEventListener('mousedown', (ev) => {
+    if (!state.sidebarOpen) return;
+    const shellEl = document.getElementById('app-shell');
+    if (!shellEl || !shellEl.classList.contains('shell--session')) return;
+    const target = ev.target as Node | null;
+    const railEl = document.getElementById('app-rail');
+    const toggleBtn = document.getElementById('btn-sidebar-toggle');
+    if (target && ((railEl && railEl.contains(target)) || (toggleBtn && toggleBtn.contains(target)))) {
+      return;
+    }
+    state.sidebarOpen = false;
+    syncSidebarDom();
   });
 }
 
@@ -211,11 +215,11 @@ function renderShellChrome(): void {
   const topBar = document.getElementById('app-topbar')!;
   const topLeft = document.getElementById('topbar-left')!;
   const topRight = document.getElementById('topbar-right')!;
-  ensureRailHoverBehavior();
+  ensureSidebarDismissBehavior();
 
   if (state.popoutSessionId) {
     shellEl.classList.add('shell--popout');
-    shellEl.classList.remove('shell--session');
+    shellEl.classList.remove('shell--session', 'shell--rail-open');
     topBar.classList.add('top--session');
     topLeft.innerHTML = `<span class="top__title">Monitor ${state.popoutDisplayIndex + 1} Popout</span>`;
     topRight.innerHTML = '';
@@ -230,12 +234,9 @@ function renderShellChrome(): void {
     activeSess && activeSess.summary.role === 'controller' && activeSess.summary.mode === 'desktop'
   );
   shellEl.classList.toggle('shell--session', inControllerDesktop);
-  if (!inControllerDesktop) {
-    railEl.classList.remove('is-revealed');
-  }
   topBar.classList.toggle('top--session', inControllerDesktop);
 
-  // Left Hover-Expanding Rail (auto-hides smoothly during connected remote sessions)
+  // Left Collapsible Navigation Rail (toggled via hamburger button beside session tabs)
   const navItems: Array<{ id: string; label: string; iconName: Parameters<typeof icon>[0] }> = [
     { id: 'dashboard', label: 'Overview', iconName: 'overview' },
     { id: 'history', label: 'History & Logins', iconName: 'history' },
@@ -293,7 +294,9 @@ function renderShellChrome(): void {
     btn.addEventListener('click', async () => {
       const target = btn.dataset.nav!;
       state.activeTab = target;
-      railEl.classList.remove('is-revealed');
+      if (inControllerDesktop || target.startsWith('session:')) {
+        state.sidebarOpen = false;
+      }
       if (target === 'recordings') {
         state.recordings = (await window.opendesk.listRecordings()) as RecordingMetadata[];
       } else if (target === 'history') {
@@ -304,7 +307,7 @@ function renderShellChrome(): void {
     });
   });
 
-  // Top Bar Left: Page Title + Live Session Switcher Pills
+  // Top Bar Left: Hamburger Toggle + Page Title + Live Session Switcher Pills
   const pageTitle =
     state.activeTab === 'dashboard'
       ? 'Overview'
@@ -317,6 +320,13 @@ function renderShellChrome(): void {
             : '';
 
   topLeft.innerHTML = `
+    <button
+      id="btn-sidebar-toggle"
+      class="iconbtn sidebar-toggle-btn ${state.sidebarOpen ? 'is-on' : ''}"
+      title="${state.sidebarOpen ? 'Close sidebar' : 'Open sidebar'}"
+      aria-label="Toggle sidebar"
+      aria-expanded="${state.sidebarOpen ? 'true' : 'false'}"
+    >${icon('menu', 16)}</button>
     ${pageTitle ? `<span class="top__title">${escapeHtml(pageTitle)}</span>` : ''}
     ${activeSessions
       .map((s) => {
@@ -333,9 +343,20 @@ function renderShellChrome(): void {
       .join('')}
   `;
 
+  const sidebarToggleBtn = document.getElementById('btn-sidebar-toggle');
+  if (sidebarToggleBtn) {
+    sidebarToggleBtn.addEventListener('click', () => {
+      state.sidebarOpen = !state.sidebarOpen;
+      syncSidebarDom();
+      sidebarToggleBtn.blur();
+    });
+  }
+  syncSidebarDom();
+
   topLeft.querySelectorAll<HTMLButtonElement>('[data-sesstab]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.activeTab = btn.dataset.sesstab!;
+      state.sidebarOpen = false;
       render();
     });
   });
@@ -1310,6 +1331,9 @@ function openSessionTab(summary: ActiveSessionSummary): void {
   }
   if (!state.popoutSessionId) {
     state.activeTab = `session:${summary.sessionId}`;
+    if (summary.role === 'controller' && summary.mode === 'desktop') {
+      state.sidebarOpen = false;
+    }
   }
   render();
 }

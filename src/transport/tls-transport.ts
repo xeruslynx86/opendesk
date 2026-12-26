@@ -44,6 +44,7 @@ async function openRawSocket(
       sock.once('connect', () => {
         clearTimeout(timer);
         sock.setNoDelay(true);
+        sock.setKeepAlive(true, 10_000);
         resolve(sock);
       });
       sock.once('error', (err) => {
@@ -388,6 +389,7 @@ export class OpenDeskTlsServer extends EventEmitter {
         },
         (tlsSocket) => {
           tlsSocket.setNoDelay(true);
+          tlsSocket.setKeepAlive(true, 10_000);
           this.emit('connection', tlsSocket, tlsSocket.remoteAddress || 'unknown', 'direct');
         }
       );
