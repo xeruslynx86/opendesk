@@ -15,6 +15,7 @@ import {
 import { generateIdentity, generateTotpSecret } from '../domain/crypto';
 import { createBuiltInProfiles } from '../domain/security';
 import { DEFAULT_OPENDESK_PORT } from '../domain/uri';
+import { normalizeTargetBitrateKbps, normalizeTransportPreference } from '../domain/network-adapt';
 
 const SECRET_PREFIX = 'safeStorage:v1:';
 
@@ -207,6 +208,8 @@ export class OpenDeskStore {
       theme: 'dark',
       qualityPreset: 'balanced',
       targetFps: 'auto',
+      targetBitrateKbps: 'auto',
+      transportPreference: 'auto',
       autoBitrate: true,
       codecMode: 'auto',
       scalingMode: 'shrink',
@@ -262,6 +265,8 @@ export class OpenDeskStore {
           if (!parsed.settings.codecMode) {
             parsed.settings.codecMode = 'auto';
           }
+          parsed.settings.targetBitrateKbps = normalizeTargetBitrateKbps(parsed.settings.targetBitrateKbps);
+          parsed.settings.transportPreference = normalizeTransportPreference(parsed.settings.transportPreference);
           parsed.settings.swapCmdCtrl = parsed.settings.swapCmdCtrl ?? false;
           parsed.settings.swapCmdCtrlAuto = parsed.settings.swapCmdCtrlAuto ?? false;
           parsed.settings.autoAdaptResolution = parsed.settings.autoAdaptResolution ?? false;

@@ -1,4 +1,14 @@
-import { ALL_CAPABILITY_KEYS, AuditLogEntry, CapabilityFlags, CodecMode, PermissionProfile, UpdateStatus } from '../domain/types';
+import {
+  ALL_CAPABILITY_KEYS,
+  AuditLogEntry,
+  CapabilityFlags,
+  CodecMode,
+  PermissionProfile,
+  TargetBitrateKbps,
+  TransportPreference,
+  UpdateStatus,
+} from '../domain/types';
+import { normalizeTargetBitrateKbps, normalizeTransportPreference } from '../domain/network-adapt';
 import { icon } from './icons';
 import { AppState, CAPABILITY_LABELS } from './state';
 import { escapeHtml, formatDuration, shortFingerprint, showToast } from './utils';
@@ -130,6 +140,26 @@ export function renderSettingsView(
             </select>
           </div>
           <div class="field">
+            <label>Default Target Bitrate</label>
+            <select id="set-bitrate">
+              <option value="auto" ${(settings.targetBitrateKbps ?? 'auto') === 'auto' ? 'selected' : ''}>Auto (Adapt to Internet Speed)</option>
+              <option value="1000" ${settings.targetBitrateKbps === 1000 ? 'selected' : ''}>1 Mbps (Low Bandwidth)</option>
+              <option value="2000" ${settings.targetBitrateKbps === 2000 ? 'selected' : ''}>2 Mbps (Efficient)</option>
+              <option value="3500" ${settings.targetBitrateKbps === 3500 ? 'selected' : ''}>3.5 Mbps (Balanced)</option>
+              <option value="6000" ${settings.targetBitrateKbps === 6000 ? 'selected' : ''}>6 Mbps (Sharp)</option>
+              <option value="10000" ${settings.targetBitrateKbps === 10000 ? 'selected' : ''}>10 Mbps (High Detail)</option>
+              <option value="15000" ${settings.targetBitrateKbps === 15000 ? 'selected' : ''}>15 Mbps (Ultra / LAN)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Default Connection Mode (Transport)</label>
+            <select id="set-transport">
+              <option value="auto" ${(settings.transportPreference ?? 'auto') === 'auto' ? 'selected' : ''}>Auto (UDP P2P with TCP Fallback)</option>
+              <option value="udp-p2p" ${settings.transportPreference === 'udp-p2p' ? 'selected' : ''}>UDP P2P (Low Latency / No TCP Stalls)</option>
+              <option value="tcp" ${settings.transportPreference === 'tcp' ? 'selected' : ''}>TCP (Reliable TLS Stream)</option>
+            </select>
+          </div>
+          <div class="field">
             <label>Default Video Codec</label>
             <select id="set-codec">
               <option value="auto" ${(settings.codecMode ?? 'auto') === 'auto' ? 'selected' : ''}>Auto (Adapt to Internet Speed &amp; GPU)</option>
@@ -258,11 +288,15 @@ export function renderSettingsView(
       const rawFps = val('set-fps');
       const parsedFps: 'auto' | 15 | 24 | 30 | 60 =
         rawFps === 'auto' ? 'auto' : ((Number(rawFps) || 30) as 15 | 24 | 30 | 60);
+      const parsedBitrate: TargetBitrateKbps = normalizeTargetBitrateKbps(val('set-bitrate'));
+      const parsedTransport: TransportPreference = normalizeTransportPreference(val('set-transport'));
       state.settings = (await window.opendesk.updateSettings({
         theme: val('set-theme') as 'system' | 'dark' | 'light',
         qualityPreset: val('set-quality') as 'best' | 'balanced' | 'fast',
         targetFps: parsedFps,
-        autoBitrate: chk('set-auto-bitrate'),
+        targetBitrateKbps: parsedBitrate,
+        transportPreference: parsedTransport,
+        autoBitrate: parsedBitrate === 'auto' ? chk('set-auto-bitrate') : false,
         codecMode: val('set-codec') as CodecMode,
         keyboardMode: val('set-kb') as 'translate' | 'scancode',
         swapCmdCtrlAuto: chk('set-swap-cmd'),

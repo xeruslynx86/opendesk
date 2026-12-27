@@ -34,7 +34,9 @@ import {
   QualityPreset,
   SessionDiagEntry,
   SpecialKeyAction,
+  TargetBitrateKbps,
   TargetFps,
+  TransportPreference,
   WhiteboardStroke,
 } from '../domain/types';
 import { buildTotpUri, hashPassword, verifyTotpCode } from '../domain/crypto';
@@ -941,7 +943,9 @@ function registerIpcHandlers(): void {
       grayscale: boolean,
       codecMode?: CodecMode,
       targetFps?: TargetFps,
-      autoBitrate?: boolean
+      autoBitrate?: boolean,
+      targetBitrateKbps?: TargetBitrateKbps,
+      transportPreference?: TransportPreference
     ) => {
       sessionManager.sendQualityConfig(
         sessionId,
@@ -950,7 +954,9 @@ function registerIpcHandlers(): void {
         grayscale,
         codecMode,
         targetFps,
-        autoBitrate
+        autoBitrate,
+        targetBitrateKbps,
+        transportPreference
       );
       // Persist chosen stream quality preferences across reconnects and restarts
       store.updateSettings({
@@ -960,6 +966,8 @@ function registerIpcHandlers(): void {
         ...(codecMode ? { codecMode } : {}),
         ...(targetFps !== undefined ? { targetFps } : {}),
         ...(typeof autoBitrate === 'boolean' ? { autoBitrate } : {}),
+        ...(targetBitrateKbps !== undefined ? { targetBitrateKbps } : {}),
+        ...(transportPreference !== undefined ? { transportPreference } : {}),
       });
       return true;
     }

@@ -36,6 +36,7 @@ import {
   drawIncomingScreenFrame,
   loadLocalFiles,
   playAudioChunk,
+  recordTelemetrySample,
   redrawWhiteboard,
   renderSessionView,
   updateTelemetryDom,
@@ -71,7 +72,9 @@ function createSessionUi(summary: ActiveSessionSummary): SessionUiState {
     autoAdaptResolution: state.settings?.autoAdaptResolution ?? false,
     qualityPreset: state.settings?.qualityPreset ?? 'balanced',
     targetFps: state.settings?.targetFps ?? 'auto',
-    autoBitrate: state.settings?.autoBitrate !== false,
+    targetBitrateKbps: state.settings?.targetBitrateKbps ?? 'auto',
+    transportPreference: state.settings?.transportPreference ?? 'auto',
+    autoBitrate: (state.settings?.targetBitrateKbps ?? 'auto') === 'auto' ? state.settings?.autoBitrate !== false : false,
     codecMode: state.settings?.codecMode ?? 'auto',
     activeCodecLabel: '',
     remoteCursorShape: 'default',
@@ -107,7 +110,10 @@ function createSessionUi(summary: ActiveSessionSummary): SessionUiState {
     rttMs: summary.rttMs ?? 0,
     transportMode: summary.transportMode ?? 'tcp',
     adaptiveBitrateKbps: summary.adaptiveBitrateKbps,
+    rxBytesWindow: 0,
+    rxBitrateKbps: 0,
     droppedVideoFrames: 0,
+    lastSampleDroppedFrames: 0,
     socketQueueBytes: 0,
     congested: false,
     diagLogs: [
@@ -120,10 +126,15 @@ function createSessionUi(summary: ActiveSessionSummary): SessionUiState {
       },
     ],
     diagFilter: 'all',
+    diagTab: 'graphs',
+    diagExpanded: false,
+    diagHistory: [],
     lastFpsDropLogMs: 0,
     lastRttWarnLogMs: 0,
     canvasWidth: 1280,
     canvasHeight: 720,
+    streamWidth: summary.displays[summary.activeDisplayIndex]?.width ?? 0,
+    streamHeight: summary.displays[summary.activeDisplayIndex]?.height ?? 0,
   };
 }
 
@@ -2019,6 +2030,7 @@ function subscribeIpcEvents(): void {
           message: `High network latency detected: RTT ${p.rttMs} ms (${p.transportMode.toUpperCase()})`,
         });
       }
+      recordTelemetrySample(ui);
       updateTelemetryDom(ui);
     }
   });

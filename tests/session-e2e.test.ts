@@ -1151,3 +1151,96 @@ test('E2E: remote cursor shape sync, autonomous End-to-End logs, and independent
   }
 });
 
+test('E2E: direct session negotiates UDP P2P in Auto mode, switches live to TCP and back, and enforces manual bitrate', async () => {
+  const hostDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opendesk-e2e-mode-host-'));
+  const clientDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opendesk-e2e-mode-client-'));
+  const hostStore = new OpenDeskStore(hostDir);
+  const clientStore = new OpenDeskStore(clientDir);
+
+  hostStore.updateSettings({
+    listenPort: 0,
+    bindAddress: '127.0.0.1',
+    lanDiscoveryEnabled: false,
+    showSessionBorder: false,
+    transportPreference: 'auto',
+  });
+  clientStore.updateSettings({
+    listenPort: 0,
+    bindAddress: '127.0.0.1',
+    lanDiscoveryEnabled: false,
+    transportPreference: 'auto',
+  });
+
+  const hostUnattended = hostStore.getProfile('unattended')!;
+  hostUnattended.allowUnattended = true;
+  hostUnattended.requireTotp = false;
+  hostUnattended.passwordHash = hashPassword('mode-pass');
+  hostStore.upsertProfile(hostUnattended);
+
+  const waitUntil = (pred: () => boolean, label: string, timeoutMs = 4000) =>
+    new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + timeoutMs;
+      const poll = setInterval(() => {
+        if (pred()) {
+          clearInterval(poll);
+          resolve();
+        } else if (Date.now() > deadline) {
+          clearInterval(poll);
+          reject(new Error(`Timeout waiting for: ${label}`));
+        }
+      }, 25);
+    });
+
+  const hostMgr = new SessionManager(hostStore, createOsInputBridge(true), makeStubHooks({ text: '' }));
+  const clientMgr = new SessionManager(clientStore, createOsInputBridge(true), makeStubHooks({ text: '' }));
+  const hostPort = await hostMgr.startServer();
+
+  try {
+    const session = await clientMgr.connectOutgoing({
+      host: '127.0.0.1',
+      port: hostPort,
+      mode: 'desktop',
+      profileId: 'unattended',
+      unattendedPassword: 'mode-pass',
+    });
+
+    // 1. Direct connection in Auto mode proactively upgrades to UDP P2P (no relay required!)
+    await waitUntil(
+      () => clientMgr.getActiveSessions()[0]?.transportMode === 'udp-p2p',
+      'direct session upgrades to udp-p2p automatically'
+    );
+
+    // 2. Live switch to TCP + fixed 6000 kbps bitrate
+    clientMgr.sendQualityConfig(session.sessionId, 'balanced', 32, false, 'auto', 'auto', false, 6000, 'tcp');
+    await waitUntil(
+      () =>
+        clientMgr.getActiveSessions()[0]?.transportMode === 'tcp' &&
+        hostMgr.getActiveSessions()[0]?.transportMode === 'tcp',
+      'both ends switch live to tcp'
+    );
+    await waitUntil(
+      () => hostMgr.getHostCaptureDemand().targetBitrateKbps === 6000,
+      'host capture demand reflects manual 6000 kbps target bitrate'
+    );
+
+    // 3. Live switch back to UDP P2P + Auto bitrate
+    clientMgr.sendQualityConfig(session.sessionId, 'balanced', 32, false, 'auto', 'auto', true, 'auto', 'udp-p2p');
+    await waitUntil(
+      () => clientMgr.getActiveSessions()[0]?.transportMode === 'udp-p2p',
+      'session upgrades back to udp-p2p live'
+    );
+    await waitUntil(
+      () => hostMgr.getHostCaptureDemand().targetBitrateKbps === 'auto',
+      'host capture demand returns to auto bitrate'
+    );
+
+    clientMgr.disconnectSession(session.sessionId);
+  } finally {
+    await clientMgr.stopAll();
+    await hostMgr.stopAll();
+    fs.rmSync(hostDir, { recursive: true, force: true });
+    fs.rmSync(clientDir, { recursive: true, force: true });
+  }
+});
+
+

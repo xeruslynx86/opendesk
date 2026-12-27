@@ -4,7 +4,24 @@ export type SessionMode = 'desktop' | 'file-transfer' | 'terminal';
 
 export type QualityPreset = 'best' | 'balanced' | 'fast';
 export type TargetFps = 'auto' | 15 | 24 | 30 | 60;
+export type TargetBitrateKbps = 'auto' | 1000 | 2000 | 3500 | 6000 | 10000 | 15000;
+export type TransportPreference = 'auto' | 'udp-p2p' | 'tcp';
 export type NetworkSpeedTier = 'excellent' | 'good' | 'moderate' | 'constrained';
+
+export interface TelemetrySample {
+  ts: number;
+  fps: number;
+  hostCaptureFps: number;
+  targetFps: number;
+  rttMs: number;
+  bitrateKbps: number;
+  rxBitrateKbps: number;
+  socketQueueKb: number;
+  droppedFramesDelta: number;
+  transportMode: 'tcp' | 'udp-p2p';
+  networkTier: NetworkSpeedTier;
+  congested: boolean;
+}
 
 export type CodecMode = 'auto' | 'hevc' | 'h264-high' | 'h264' | 'av1' | 'vp9' | 'webp';
 
@@ -142,6 +159,8 @@ export interface AppSettings {
   theme: 'system' | 'dark' | 'light';
   qualityPreset: QualityPreset;
   targetFps?: TargetFps;
+  targetBitrateKbps?: TargetBitrateKbps;
+  transportPreference?: TransportPreference;
   autoBitrate?: boolean;
   codecMode: CodecMode;
   scalingMode: ScalingMode;

@@ -28,6 +28,11 @@ import { compareSemver } from '../src/domain/version';
 import {
   classifyNetworkTier,
   createInitialNetworkAdaptState,
+  formatBitrateKbps,
+  formatTransportModeLabel,
+  normalizeTargetBitrateKbps,
+  normalizeTransportPreference,
+  resolveTargetBitrateBps,
   stepNetworkAdaptation,
 } from '../src/domain/network-adapt';
 import { AudioJitterBuffer, AudioSilenceGate, buildAudioPlaybackWorkletSource } from '../src/domain/audio-jitter';
@@ -1254,6 +1259,50 @@ test('OTA staging survives Windows Defender EPERM rename locks via retry and cop
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('targetBitrateKbps, transportPreference normalization, bitrate resolution, and store persistence', () => {
+  assert.equal(normalizeTargetBitrateKbps('auto'), 'auto');
+  assert.equal(normalizeTargetBitrateKbps(undefined), 'auto');
+  assert.equal(normalizeTargetBitrateKbps(3500), 3500);
+  assert.equal(normalizeTargetBitrateKbps('10000'), 10000);
+  assert.equal(normalizeTargetBitrateKbps(9999), 'auto');
+
+  assert.equal(normalizeTransportPreference('auto'), 'auto');
+  assert.equal(normalizeTransportPreference('udp-p2p'), 'udp-p2p');
+  assert.equal(normalizeTransportPreference('tcp'), 'tcp');
+  assert.equal(normalizeTransportPreference('invalid'), 'auto');
+
+  assert.equal(formatBitrateKbps(0), '-- kbps');
+  assert.equal(formatBitrateKbps(840), '840 kbps');
+  assert.equal(formatBitrateKbps(3500), '3.5 Mbps');
+  assert.equal(formatTransportModeLabel('udp-p2p'), 'UDP P2P');
+  assert.equal(formatTransportModeLabel('tcp'), 'TCP');
+
+  // Fixed manual bitrate overrides preset and adaptive factor
+  assert.equal(resolveTargetBitrateBps('fast', 6000, true, 0.25), 6_000_000);
+  assert.equal(resolveTargetBitrateBps('best', 1000, true, 1.0), 1_000_000);
+
+  // Auto bitrate scales preset by adaptive factor with floor
+  assert.equal(resolveTargetBitrateBps('best', 'auto', true, 0.5), 3_000_000);
+  assert.equal(resolveTargetBitrateBps('balanced', 'auto', false, 0.25), 2_500_000);
+
+  // Store defaults and persistence
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opendesk-transport-pref-'));
+  try {
+    const store1 = new OpenDeskStore(dir);
+    assert.equal(store1.getSettings().targetBitrateKbps, 'auto');
+    assert.equal(store1.getSettings().transportPreference, 'auto');
+
+    store1.updateSettings({ targetBitrateKbps: 6000, transportPreference: 'udp-p2p' });
+
+    const store2 = new OpenDeskStore(dir);
+    assert.equal(store2.getSettings().targetBitrateKbps, 6000);
+    assert.equal(store2.getSettings().transportPreference, 'udp-p2p');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 
 

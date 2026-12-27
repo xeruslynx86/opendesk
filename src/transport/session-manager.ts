@@ -28,8 +28,10 @@ import {
   SpecialKeyAction,
   SwitchSidesConsentRequest,
   SystemInfoSnapshot,
+  TargetBitrateKbps,
   TargetFps,
   TcpTunnelRule,
+  TransportPreference,
   WhiteboardStroke,
 } from '../domain/types';
 import {
@@ -44,7 +46,10 @@ import { DecodedFrame, encodeFrame, FrameDecoder, MessageType } from '../domain/
 import {
   createInitialNetworkAdaptState,
   NetworkAdaptState,
+  normalizeTargetBitrateKbps,
+  normalizeTransportPreference,
   resolveNumericFps,
+  resolveTargetBitrateBps,
   stepNetworkAdaptation,
 } from '../domain/network-adapt';
 import {
@@ -106,6 +111,8 @@ interface ActiveSessionInternal {
   terminals: Map<string, PtyHostSession>;
   qualityPreset: QualityPreset;
   targetFps: TargetFps;
+  targetBitrateKbps: TargetBitrateKbps;
+  transportPreference: TransportPreference;
   autoBitrate: boolean;
   codecMode: CodecMode;
   colorDepth: number;
@@ -257,6 +264,7 @@ export class SessionManager extends EventEmitter {
     displayIndices: number[];
     qualityPreset: QualityPreset;
     targetFps: 15 | 24 | 30 | 60;
+    targetBitrateKbps: TargetBitrateKbps;
     codecMode: CodecMode;
     grayscale: boolean;
     audioNeeded: boolean;
@@ -271,6 +279,7 @@ export class SessionManager extends EventEmitter {
         displayIndices: [],
         qualityPreset: 'balanced',
         targetFps: resolveNumericFps(this.store.getSettings().targetFps, 30),
+        targetBitrateKbps: normalizeTargetBitrateKbps(this.store.getSettings().targetBitrateKbps),
         codecMode: this.store.getSettings().codecMode ?? 'auto',
         grayscale: false,
         audioNeeded: false,
@@ -280,6 +289,7 @@ export class SessionManager extends EventEmitter {
     const indices = new Set<number>();
     let bestPreset: QualityPreset = 'fast';
     let maxFps: 15 | 24 | 30 | 60 = 15;
+    let targetBitrateKbps: TargetBitrateKbps = hostSessions[0].targetBitrateKbps;
     let codecMode: CodecMode =
       hostSessions[0].codecMode === 'auto' ? hostSessions[0].networkAdapt.effectiveCodec : hostSessions[0].codecMode;
     let grayscale = true;
@@ -295,6 +305,12 @@ export class SessionManager extends EventEmitter {
       else if (s.qualityPreset === 'balanced' && bestPreset === 'fast') bestPreset = 'balanced';
       const sessionFps = s.targetFps === 'auto' ? s.networkAdapt.effectiveFps : resolveNumericFps(s.targetFps, 30);
       if (sessionFps > maxFps) maxFps = sessionFps;
+      if (typeof s.targetBitrateKbps === 'number') {
+        targetBitrateKbps =
+          typeof targetBitrateKbps === 'number'
+            ? (Math.min(targetBitrateKbps, s.targetBitrateKbps) as TargetBitrateKbps)
+            : s.targetBitrateKbps;
+      }
       const sessionCodec = s.codecMode === 'auto' ? s.networkAdapt.effectiveCodec : s.codecMode;
       if (sessionCodec === 'webp') codecMode = 'webp';
       if (!s.grayscale) grayscale = false;
@@ -306,6 +322,7 @@ export class SessionManager extends EventEmitter {
       displayIndices: Array.from(indices).sort((a, b) => a - b),
       qualityPreset: bestPreset,
       targetFps: maxFps,
+      targetBitrateKbps,
       codecMode,
       grayscale,
       audioNeeded,
@@ -687,7 +704,9 @@ export class SessionManager extends EventEmitter {
       this.toggleRecording(sessionId, true);
     }
 
-    // Send initial quality, codec, FPS, and auto-bitrate preference
+    // Send initial quality, codec, FPS, bitrate, and transport mode preference
+    const initialBitrate = normalizeTargetBitrateKbps(settings.targetBitrateKbps);
+    const initialTransport = normalizeTransportPreference(settings.transportPreference);
     this.sendQualityConfig(
       sessionId,
       settings.qualityPreset,
@@ -695,7 +714,9 @@ export class SessionManager extends EventEmitter {
       settings.grayscale,
       settings.codecMode ?? 'auto',
       settings.targetFps ?? 'auto',
-      settings.autoBitrate !== false
+      initialBitrate === 'auto' ? settings.autoBitrate !== false : false,
+      initialBitrate,
+      initialTransport
     );
     return { ...session.summary };
   }
@@ -1115,8 +1136,11 @@ export class SessionManager extends EventEmitter {
     }
     this.emit('capture-demand-changed', this.getHostCaptureDemand());
 
-    // Proactively initiate P2P UDP NAT hole-punching when session arrived via relay
-    if (remoteAddress.startsWith('relay://') && settings.relay.enabled && settings.relay.udpHolePunch !== false) {
+    // Proactively initiate direct P2P UDP media channel on both direct/Tailscale and relay desktop sessions
+    // whenever transport preference allows UDP ('auto' or 'udp-p2p'). Falls back cleanly to TLS TCP if blocked.
+    const isRelaySession = remoteAddress.startsWith('relay://');
+    const relayAllowsUdp = !isRelaySession || (settings.relay.enabled && settings.relay.udpHolePunch !== false);
+    if (summary.mode === 'desktop' && session.transportPreference !== 'tcp' && relayAllowsUdp) {
       void this.initiateUdpHolePunch(session);
     }
   }
@@ -1179,7 +1203,12 @@ export class SessionManager extends EventEmitter {
       terminals: new Map(),
       qualityPreset: this.store.getSettings().qualityPreset,
       targetFps: this.store.getSettings().targetFps ?? 'auto',
-      autoBitrate: this.store.getSettings().autoBitrate !== false,
+      targetBitrateKbps: normalizeTargetBitrateKbps(this.store.getSettings().targetBitrateKbps),
+      transportPreference: normalizeTransportPreference(this.store.getSettings().transportPreference),
+      autoBitrate:
+        normalizeTargetBitrateKbps(this.store.getSettings().targetBitrateKbps) === 'auto'
+          ? this.store.getSettings().autoBitrate !== false
+          : false,
       codecMode: this.store.getSettings().codecMode ?? 'auto',
       colorDepth: this.store.getSettings().colorDepth,
       grayscale: this.store.getSettings().grayscale,
@@ -1274,21 +1303,6 @@ export class SessionManager extends EventEmitter {
     });
   }
 
-  private baseBitrateForPreset(preset: QualityPreset): number {
-    switch (preset) {
-      case 'best':
-        return 6_000_000;
-      case 'balanced':
-        return 2_500_000;
-      case 'fast':
-        return 1_200_000;
-      default: {
-        const _exhaustive: never = preset;
-        return _exhaustive;
-      }
-    }
-  }
-
   private emitHostDiagEvent(
     session: ActiveSessionInternal,
     level: SessionDiagEntry['level'],
@@ -1352,6 +1366,7 @@ export class SessionManager extends EventEmitter {
     const wStats = session.writer.getStats();
     const prevState = session.networkAdapt;
     const effectiveRtt = typeof rttOverrideMs === 'number' ? rttOverrideMs : session.rttMs;
+    const effectiveAutoBitrate = session.targetBitrateKbps === 'auto' && session.autoBitrate;
     const result = stepNetworkAdaptation(prevState, {
       nowMs: now,
       rttMs: effectiveRtt,
@@ -1361,7 +1376,7 @@ export class SessionManager extends EventEmitter {
       qualityPreset: session.qualityPreset,
       targetFps: session.targetFps,
       codecMode: session.codecMode,
-      autoBitrate: session.autoBitrate,
+      autoBitrate: effectiveAutoBitrate,
     });
 
     session.networkAdapt = result.nextState;
@@ -1371,8 +1386,12 @@ export class SessionManager extends EventEmitter {
 
     if (!result.bitrateChanged && !result.demandChanged) return;
 
-    const base = this.baseBitrateForPreset(session.qualityPreset);
-    const targetBitrateBps = Math.round(base * result.nextState.bitrateFactor);
+    const targetBitrateBps = resolveTargetBitrateBps(
+      session.qualityPreset,
+      session.targetBitrateKbps,
+      effectiveAutoBitrate,
+      result.nextState.bitrateFactor
+    );
     session.summary.adaptiveBitrateKbps = Math.round(targetBitrateBps / 1000);
 
     if (result.demandChanged) {
@@ -1408,34 +1427,82 @@ export class SessionManager extends EventEmitter {
     );
   }
 
+  private closeSessionUdpChannel(session: ActiveSessionInternal): void {
+    if (!session.udpChannel) return;
+    const ch = session.udpChannel;
+    session.udpChannel = null;
+    try {
+      ch.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+
+  private applyTransportPreference(session: ActiveSessionInternal, pref: TransportPreference): void {
+    session.transportPreference = pref;
+    switch (pref) {
+      case 'tcp': {
+        const wasUdp = Boolean(session.udpChannel?.isConnected());
+        this.closeSessionUdpChannel(session);
+        session.summary.transportMode = 'tcp';
+        this.emit('session-updated', { ...session.summary });
+        this.emitSessionStats(session);
+        if (wasUdp) {
+          this.emitHostDiagEvent(session, 'info', 'network', 'Switched video/audio transport to TLS TCP (user selected TCP)');
+        }
+        break;
+      }
+      case 'udp-p2p':
+      case 'auto': {
+        if (session.summary.role === 'host' && session.summary.mode === 'desktop') {
+          if (!session.udpChannel?.isConnected()) {
+            this.closeSessionUdpChannel(session);
+            void this.initiateUdpHolePunch(session);
+          }
+        }
+        break;
+      }
+      default: {
+        const _exhaustive: never = pref;
+        return _exhaustive;
+      }
+    }
+  }
+
   private async initiateUdpHolePunch(session: ActiveSessionInternal): Promise<void> {
-    if (session.socket.destroyed || session.udpChannel) return;
+    if (session.socket.destroyed || session.udpChannel || session.transportPreference === 'tcp') return;
     const settings = this.store.getSettings();
     const sessionKey = crypto.randomBytes(32);
     const punchToken = crypto.randomBytes(16).toString('hex');
+    const useRelayStun = Boolean(settings.relay.enabled && settings.relay.host && settings.relay.port);
 
     const channel = new UdpMediaChannel({
       role: 'host',
       sessionKey,
       punchToken,
-      relayHost: settings.relay.host || undefined,
-      relayUdpPort: settings.relay.port || undefined,
-      relaySecret: settings.relay.sharedSecret || undefined,
+      relayHost: useRelayStun ? settings.relay.host : undefined,
+      relayUdpPort: useRelayStun ? settings.relay.port : undefined,
+      relaySecret: useRelayStun ? settings.relay.sharedSecret || undefined : undefined,
     });
     session.udpChannel = channel;
     this.wireUdpChannelEvents(session, channel);
 
     try {
       const { candidates } = await channel.start();
-      if (session.socket.destroyed) {
+      if (
+        session.socket.destroyed ||
+        session.udpChannel !== channel ||
+        (session.transportPreference as TransportPreference) === 'tcp'
+      ) {
         channel.close();
+        if (session.udpChannel === channel) session.udpChannel = null;
         return;
       }
       session.writer.enqueue(MessageType.UdpPunchOffer, {
         punchToken,
         keyBase64: sessionKey.toString('base64'),
-        relayHost: settings.relay.host,
-        relayUdpPort: settings.relay.port,
+        relayHost: useRelayStun ? settings.relay.host : '',
+        relayUdpPort: useRelayStun ? settings.relay.port : 0,
         candidates,
       });
     } catch {
@@ -1451,6 +1518,10 @@ export class SessionManager extends EventEmitter {
       }
     });
     channel.on('connected', () => {
+      if (session.udpChannel !== channel || session.transportPreference === 'tcp') {
+        channel.close();
+        return;
+      }
       session.summary.transportMode = 'udp-p2p';
       if (session.tcpStallPaused) {
         this.setTcpVideoStallPaused(session, false, 'switched to direct UDP P2P');
@@ -1459,23 +1530,53 @@ export class SessionManager extends EventEmitter {
       this.emitSessionStats(session);
       this.emitHostDiagEvent(session, 'info', 'network', 'Switched video/audio transport to direct UDP P2P');
     });
+    channel.on('punch-timeout', () => {
+      if (session.udpChannel === channel) {
+        this.closeSessionUdpChannel(session);
+      }
+      if (session.summary.role === 'host') {
+        this.emitHostDiagEvent(
+          session,
+          'info',
+          'network',
+          'Direct UDP P2P probe timed out — staying on TLS TCP transport'
+        );
+      }
+    });
     channel.on('fallback-tcp', () => {
+      if (session.udpChannel === channel) {
+        this.closeSessionUdpChannel(session);
+      }
       session.summary.transportMode = 'tcp';
       this.emit('session-updated', { ...session.summary });
       this.emitSessionStats(session);
       this.emitHostDiagEvent(session, 'warn', 'network', 'UDP P2P stalled — fell back to TLS TCP transport');
+      if (session.summary.role === 'host' && session.transportPreference === 'udp-p2p') {
+        setTimeout(() => {
+          const live = this.sessions.get(session.summary.sessionId);
+          if (live && !live.socket.destroyed && live.transportPreference === 'udp-p2p' && !live.udpChannel) {
+            void this.initiateUdpHolePunch(live);
+          }
+        }, 5000);
+      }
     });
   }
 
   private emitSessionStats(session: ActiveSessionInternal, rttOverrideMs?: number): void {
     const stats = session.writer.getStats();
-    const base = this.baseBitrateForPreset(session.qualityPreset);
+    const effectiveAutoBitrate = session.targetBitrateKbps === 'auto' && session.autoBitrate;
+    const effectiveBitrateBps = resolveTargetBitrateBps(
+      session.qualityPreset,
+      session.targetBitrateKbps,
+      effectiveAutoBitrate,
+      session.adaptiveBitrateFactor
+    );
     const effectiveRtt = Math.round(typeof rttOverrideMs === 'number' ? rttOverrideMs : session.rttMs);
     const payload: SessionStatsUpdate = {
       sessionId: session.summary.sessionId,
       rttMs: effectiveRtt,
       transportMode: session.udpChannel?.isConnected() ? 'udp-p2p' : 'tcp',
-      adaptiveBitrateKbps: Math.round((base * session.adaptiveBitrateFactor) / 1000),
+      adaptiveBitrateKbps: Math.round(effectiveBitrateBps / 1000),
       droppedVideoFrames: stats.droppedVideoFrames,
       socketQueueBytes: stats.queuedBytes,
       congested: stats.congested,
@@ -1555,17 +1656,27 @@ export class SessionManager extends EventEmitter {
               session.targetFps = tfps;
             }
           }
+          if (frame.meta.targetBitrateKbps !== undefined) {
+            session.targetBitrateKbps = normalizeTargetBitrateKbps(frame.meta.targetBitrateKbps);
+          }
           if (typeof frame.meta.autoBitrate === 'boolean') {
-            session.autoBitrate = frame.meta.autoBitrate;
+            session.autoBitrate = session.targetBitrateKbps === 'auto' ? frame.meta.autoBitrate : false;
+          } else if (frame.meta.targetBitrateKbps !== undefined) {
+            session.autoBitrate = session.targetBitrateKbps === 'auto';
           }
           session.colorDepth = Number(frame.meta.colorDepth) || 32;
           session.grayscale = Boolean(frame.meta.grayscale);
+          if (frame.meta.transportPreference !== undefined) {
+            const nextPref = normalizeTransportPreference(frame.meta.transportPreference);
+            this.applyTransportPreference(session, nextPref);
+          }
           // Recompute network-adaptive effective targets cleanly while preserving measured tier
           const now = Date.now();
           session.networkAdapt = {
             ...createInitialNetworkAdaptState(session.targetFps, session.codecMode, now),
             tier: session.networkAdapt.tier,
           };
+          const effectiveAutoBitrate = session.targetBitrateKbps === 'auto' && session.autoBitrate;
           const synced = stepNetworkAdaptation(session.networkAdapt, {
             nowMs: now,
             rttMs: session.rttMs,
@@ -1575,18 +1686,19 @@ export class SessionManager extends EventEmitter {
             qualityPreset: session.qualityPreset,
             targetFps: session.targetFps,
             codecMode: session.codecMode,
-            autoBitrate: session.autoBitrate,
+            autoBitrate: effectiveAutoBitrate,
           });
           session.networkAdapt = synced.nextState;
           session.adaptiveBitrateFactor = synced.nextState.bitrateFactor;
           session.congestionStreak = 0;
           session.lastAdaptiveStepMs = now;
           this.emit('capture-demand-changed', this.getHostCaptureDemand());
+          this.emitSessionStats(session);
           this.emitHostDiagEvent(
             session,
             'info',
             'encoder',
-            `Stream config updated: quality=${session.qualityPreset}, targetFps=${session.targetFps} (eff ${session.networkAdapt.effectiveFps}), codec=${session.codecMode} (eff ${session.networkAdapt.effectiveCodec}), autoBitrate=${session.autoBitrate}`
+            `Stream config updated: quality=${session.qualityPreset}, targetFps=${session.targetFps} (eff ${session.networkAdapt.effectiveFps}), bitrate=${session.targetBitrateKbps === 'auto' ? `auto(${session.autoBitrate})` : `${session.targetBitrateKbps}kbps`}, transport=${session.transportPreference}, codec=${session.codecMode} (eff ${session.networkAdapt.effectiveCodec})`
           );
         }
         break;
@@ -1693,7 +1805,13 @@ export class SessionManager extends EventEmitter {
 
       case MessageType.UdpPunchOffer: {
         const settings = this.store.getSettings();
-        if (settings.relay.udpHolePunch === false || session.udpChannel) break;
+        if (session.transportPreference === 'tcp') break;
+        const isRelayOffer = typeof frame.meta.relayHost === 'string' && frame.meta.relayHost.length > 0;
+        if (isRelayOffer && settings.relay.udpHolePunch === false && session.transportPreference !== 'udp-p2p') break;
+        if (session.udpChannel?.isConnected()) break;
+        if (session.udpChannel) {
+          this.closeSessionUdpChannel(session);
+        }
         const punchToken = typeof frame.meta.punchToken === 'string' ? frame.meta.punchToken : '';
         const keyB64 = typeof frame.meta.keyBase64 === 'string' ? frame.meta.keyBase64 : '';
         const peerCands = Array.isArray(frame.meta.candidates) ? (frame.meta.candidates as UdpCandidate[]) : [];
@@ -1704,11 +1822,11 @@ export class SessionManager extends EventEmitter {
         const relayHost =
           typeof frame.meta.relayHost === 'string' && frame.meta.relayHost
             ? frame.meta.relayHost
-            : settings.relay.host || undefined;
+            : undefined;
         const relayUdpPort =
-          typeof frame.meta.relayUdpPort === 'number' && frame.meta.relayUdpPort > 0
+          relayHost && typeof frame.meta.relayUdpPort === 'number' && frame.meta.relayUdpPort > 0
             ? frame.meta.relayUdpPort
-            : settings.relay.port || undefined;
+            : undefined;
 
         const channel = new UdpMediaChannel({
           role: 'controller',
@@ -1716,15 +1834,16 @@ export class SessionManager extends EventEmitter {
           punchToken,
           relayHost,
           relayUdpPort,
-          relaySecret: settings.relay.sharedSecret || undefined,
+          relaySecret: relayHost ? settings.relay.sharedSecret || undefined : undefined,
         });
         session.udpChannel = channel;
         this.wireUdpChannelEvents(session, channel);
         void channel
           .start()
           .then(({ candidates }) => {
-            if (session.socket.destroyed) {
+            if (session.socket.destroyed || session.udpChannel !== channel || session.transportPreference === 'tcp') {
               channel.close();
+              if (session.udpChannel === channel) session.udpChannel = null;
               return;
             }
             session.writer.enqueue(MessageType.UdpPunchAnswer, { punchToken, candidates });
@@ -2651,7 +2770,9 @@ export class SessionManager extends EventEmitter {
     grayscale: boolean,
     codecMode?: CodecMode,
     targetFps?: TargetFps,
-    autoBitrate?: boolean
+    autoBitrate?: boolean,
+    targetBitrateKbps?: TargetBitrateKbps,
+    transportPreference?: TransportPreference
   ): void {
     const s = this.sessions.get(sessionId);
     if (!s) return;
@@ -2660,7 +2781,18 @@ export class SessionManager extends EventEmitter {
     s.grayscale = grayscale;
     if (codecMode) s.codecMode = codecMode;
     if (targetFps) s.targetFps = targetFps;
-    if (typeof autoBitrate === 'boolean') s.autoBitrate = autoBitrate;
+    if (targetBitrateKbps !== undefined) {
+      s.targetBitrateKbps = normalizeTargetBitrateKbps(targetBitrateKbps);
+    }
+    if (typeof autoBitrate === 'boolean') {
+      s.autoBitrate = s.targetBitrateKbps === 'auto' ? autoBitrate : false;
+    } else if (targetBitrateKbps !== undefined) {
+      s.autoBitrate = s.targetBitrateKbps === 'auto';
+    }
+    if (transportPreference !== undefined) {
+      const nextPref = normalizeTransportPreference(transportPreference);
+      this.applyTransportPreference(s, nextPref);
+    }
     s.writer.enqueue(MessageType.QualityConfig, {
       qualityPreset,
       colorDepth,
@@ -2668,6 +2800,8 @@ export class SessionManager extends EventEmitter {
       codecMode: s.codecMode,
       targetFps: s.targetFps,
       autoBitrate: s.autoBitrate,
+      targetBitrateKbps: s.targetBitrateKbps,
+      transportPreference: s.transportPreference,
     });
   }
 

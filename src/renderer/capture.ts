@@ -1,11 +1,20 @@
 import { AudioSilenceGate } from '../domain/audio-jitter';
-import { CodecMode, FrameHeader, QualityPreset, SessionDiagEntry, TargetFps } from '../domain/types';
+import { resolveTargetBitrateBps } from '../domain/network-adapt';
+import {
+  CodecMode,
+  FrameHeader,
+  QualityPreset,
+  SessionDiagEntry,
+  TargetBitrateKbps,
+  TargetFps,
+} from '../domain/types';
 
 interface CaptureDemand {
   needed: boolean;
   displayIndices: number[];
   qualityPreset: QualityPreset;
   targetFps?: TargetFps;
+  targetBitrateKbps?: TargetBitrateKbps;
   codecMode?: CodecMode;
   grayscale: boolean;
   audioNeeded: boolean;
@@ -1145,8 +1154,13 @@ async function encodeCanvasBytes(
 async function captureDisplayWebCodecs(p: DisplayPipeline): Promise<boolean> {
   if (!p.videoEl || p.videoEl.readyState < 2 || p.videoEl.videoWidth <= 0) return false;
   const fps = effectiveTargetFps();
-  const { bitrate: baseBitrate, maxWidth } = videoPresetParams(activeDemand.qualityPreset);
-  const effectiveBitrate = Math.max(300_000, Math.round(baseBitrate * adaptiveBitrateFactor));
+  const { maxWidth } = videoPresetParams(activeDemand.qualityPreset);
+  const effectiveBitrate = resolveTargetBitrateBps(
+    activeDemand.qualityPreset,
+    activeDemand.targetBitrateKbps,
+    true,
+    adaptiveBitrateFactor
+  );
   const scale = Math.min(1, maxWidth / p.videoEl.videoWidth);
   // H.264 / VP9 YUV420 requires even dimensions
   const w = Math.max(2, Math.round(p.videoEl.videoWidth * scale) & ~1);

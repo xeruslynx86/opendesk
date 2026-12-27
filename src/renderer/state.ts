@@ -20,8 +20,11 @@ import {
   SessionDiagEntry,
   SystemInfoSnapshot,
   TailscaleStatusSnapshot,
+  TargetBitrateKbps,
   TargetFps,
   TcpTunnelRule,
+  TelemetrySample,
+  TransportPreference,
   TrustedPeer,
   UpdateStatus,
   WhiteboardStroke,
@@ -44,6 +47,8 @@ export interface SessionUiState {
   autoAdaptResolution: boolean;
   qualityPreset: 'best' | 'balanced' | 'fast';
   targetFps: TargetFps;
+  targetBitrateKbps: TargetBitrateKbps;
+  transportPreference: TransportPreference;
   autoBitrate: boolean;
   codecMode: CodecMode;
   activeCodecLabel: string;
@@ -81,16 +86,24 @@ export interface SessionUiState {
   rttMs: number;
   transportMode: 'tcp' | 'udp-p2p';
   adaptiveBitrateKbps?: number;
+  rxBytesWindow: number;
+  rxBitrateKbps: number;
   droppedVideoFrames: number;
+  lastSampleDroppedFrames: number;
   socketQueueBytes: number;
   congested: boolean;
   hostDiag?: HostDiagStats;
   diagLogs: SessionDiagEntry[];
   diagFilter: 'all' | 'local' | 'remote' | 'input' | 'warn';
+  diagTab: 'graphs' | 'logs';
+  diagExpanded: boolean;
+  diagHistory: TelemetrySample[];
   lastFpsDropLogMs: number;
   lastRttWarnLogMs: number;
   canvasWidth: number;
   canvasHeight: number;
+  streamWidth: number;
+  streamHeight: number;
 }
 
 export interface AppState {

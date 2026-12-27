@@ -1,4 +1,85 @@
-import { CodecMode, NetworkSpeedTier, QualityPreset, TargetFps } from './types';
+import {
+  CodecMode,
+  NetworkSpeedTier,
+  QualityPreset,
+  TargetBitrateKbps,
+  TargetFps,
+  TransportPreference,
+} from './types';
+
+export const VALID_TARGET_BITRATES_KBPS: ReadonlyArray<TargetBitrateKbps> = [
+  'auto',
+  1000,
+  2000,
+  3500,
+  6000,
+  10000,
+  15000,
+] as const;
+
+export function normalizeTargetBitrateKbps(raw: unknown): TargetBitrateKbps {
+  if (raw === 'auto' || raw === undefined || raw === null) return 'auto';
+  const num = Number(raw);
+  if (num === 1000 || num === 2000 || num === 3500 || num === 6000 || num === 10000 || num === 15000) {
+    return num;
+  }
+  return 'auto';
+}
+
+export function normalizeTransportPreference(raw: unknown): TransportPreference {
+  if (raw === 'auto' || raw === 'udp-p2p' || raw === 'tcp') return raw;
+  return 'auto';
+}
+
+export function baseBitrateForPresetBps(preset: QualityPreset): number {
+  switch (preset) {
+    case 'best':
+      return 6_000_000;
+    case 'balanced':
+      return 2_500_000;
+    case 'fast':
+      return 1_200_000;
+    default: {
+      const _exhaustive: never = preset;
+      return _exhaustive;
+    }
+  }
+}
+
+export function resolveTargetBitrateBps(
+  preset: QualityPreset,
+  targetBitrateKbps: TargetBitrateKbps | undefined,
+  autoBitrate: boolean,
+  bitrateFactor: number
+): number {
+  if (typeof targetBitrateKbps === 'number' && targetBitrateKbps > 0) {
+    return targetBitrateKbps * 1000;
+  }
+  const base = baseBitrateForPresetBps(preset);
+  if (!autoBitrate) return base;
+  return Math.max(300_000, Math.round(base * Math.max(0.12, Math.min(1, bitrateFactor))));
+}
+
+export function formatBitrateKbps(kbps: number | undefined): string {
+  if (!kbps || kbps <= 0 || !Number.isFinite(kbps)) return '-- kbps';
+  if (kbps >= 1000) {
+    return `${(kbps / 1000).toFixed(1)} Mbps`;
+  }
+  return `${Math.round(kbps)} kbps`;
+}
+
+export function formatTransportModeLabel(mode: 'tcp' | 'udp-p2p'): string {
+  switch (mode) {
+    case 'udp-p2p':
+      return 'UDP P2P';
+    case 'tcp':
+      return 'TCP';
+    default: {
+      const _exhaustive: never = mode;
+      return _exhaustive;
+    }
+  }
+}
 
 export interface NetworkAdaptState {
   tier: NetworkSpeedTier;

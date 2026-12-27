@@ -12,7 +12,9 @@ import {
   PermissionProfile,
   QualityPreset,
   SpecialKeyAction,
+  TargetBitrateKbps,
   TargetFps,
+  TransportPreference,
   WhiteboardStroke,
 } from '../domain/types';
 
@@ -106,7 +108,9 @@ const api = {
     grayscale: boolean,
     codecMode?: CodecMode,
     targetFps?: TargetFps,
-    autoBitrate?: boolean
+    autoBitrate?: boolean,
+    targetBitrateKbps?: TargetBitrateKbps,
+    transportPreference?: TransportPreference
   ) =>
     ipcRenderer.invoke(
       'opendesk:set-quality',
@@ -116,7 +120,9 @@ const api = {
       grayscale,
       codecMode,
       targetFps,
-      autoBitrate
+      autoBitrate,
+      targetBitrateKbps,
+      transportPreference
     ),
   setAudioEnabled: (sessionId: string, enabled: boolean) =>
     ipcRenderer.invoke('opendesk:set-audio', sessionId, enabled),

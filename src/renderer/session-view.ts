@@ -1,5 +1,11 @@
 import { buildAudioPlaybackWorkletSource } from '../domain/audio-jitter';
 import {
+  formatBitrateKbps,
+  formatTransportModeLabel,
+  normalizeTargetBitrateKbps,
+  normalizeTransportPreference,
+} from '../domain/network-adapt';
+import {
   ALL_CAPABILITY_KEYS,
   AudioChunkHeader,
   CapabilityFlags,
@@ -8,9 +14,12 @@ import {
   HostDiagStats,
   SessionDiagEntry,
   SpecialKeyAction,
+  TargetBitrateKbps,
   TargetFps,
+  TransportPreference,
   WhiteboardStroke,
 } from '../domain/types';
+import { renderDiagGraphsHtml } from './diag-graphs';
 import { icon, monitorIcon } from './icons';
 import { AppState, CAPABILITY_LABELS, SessionUiState } from './state';
 import { encodeTerminalKeyEvent, renderAnsiToHtml } from './terminal-renderer';
@@ -242,6 +251,11 @@ export function applyRemoteDiagTelemetry(
     session.droppedVideoFrames = hostStats.droppedVideoFrames;
     session.socketQueueBytes = hostStats.socketQueueBytes;
     session.congested = hostStats.congested;
+    if (hostStats.width > 0 && hostStats.height > 0) {
+      session.streamWidth = hostStats.width;
+      session.streamHeight = hostStats.height;
+    }
+    updateTelemetryDom(session, hostStats.width, hostStats.height);
   }
   if (events && events.length > 0) {
     for (const ev of events) {
@@ -312,13 +326,55 @@ function renderDiagLogRowsHtml(session: SessionUiState): string {
     .join('');
 }
 
+export function recordTelemetrySample(session: SessionUiState): void {
+  const now = Date.now();
+  const prev = session.diagHistory[session.diagHistory.length - 1];
+  // Avoid double-sampling faster than 750ms
+  if (prev && now - prev.ts < 750) return;
+
+  const host = session.hostDiag;
+  const totalDrops = host ? host.droppedVideoFrames : session.droppedVideoFrames;
+  const droppedDelta = Math.max(0, totalDrops - session.lastSampleDroppedFrames);
+  session.lastSampleDroppedFrames = totalDrops;
+
+  const bitrateKbps =
+    host?.bitrateKbps ||
+    session.adaptiveBitrateKbps ||
+    session.rxBitrateKbps ||
+    0;
+
+  session.diagHistory.push({
+    ts: now,
+    fps: session.fps,
+    hostCaptureFps: host?.captureFps ?? 0,
+    targetFps: effectiveSessionTargetFps(session),
+    rttMs: Math.max(0, Math.round(session.rttMs)),
+    bitrateKbps: Math.max(0, Math.round(bitrateKbps)),
+    rxBitrateKbps: Math.max(0, Math.round(session.rxBitrateKbps)),
+    socketQueueKb: Math.round(((host?.socketQueueBytes ?? session.socketQueueBytes) || 0) / 1024),
+    droppedFramesDelta: droppedDelta,
+    transportMode: session.transportMode,
+    networkTier: host?.networkTier ?? (session.congested || session.rttMs > 180 ? 'constrained' : session.rttMs > 95 ? 'moderate' : session.rttMs > 45 ? 'good' : 'excellent'),
+    congested: Boolean(session.congested || host?.congested),
+  });
+  if (session.diagHistory.length > 180) {
+    session.diagHistory.splice(0, session.diagHistory.length - 180);
+  }
+}
+
 export function updateDiagDrawerDom(session: SessionUiState): void {
   if (session.drawer !== 'diag') return;
   const sid = session.summary.sessionId;
   const metricsEl = document.getElementById(`diag-metrics-${sid}`);
   if (metricsEl) metricsEl.innerHTML = renderDiagMetricsInnerHtml(session);
+  const graphsEl = document.getElementById(`diag-graphs-${sid}`);
+  if (graphsEl && session.diagTab === 'graphs') {
+    graphsEl.innerHTML = renderDiagGraphsHtml(session);
+  }
   const logsEl = document.getElementById(`diag-logs-${sid}`);
-  if (logsEl) logsEl.innerHTML = renderDiagLogRowsHtml(session);
+  if (logsEl && session.diagTab === 'logs') {
+    logsEl.innerHTML = renderDiagLogRowsHtml(session);
+  }
 }
 
 function installGlobalSessionListeners(): void {
@@ -814,23 +870,89 @@ function formatCodecModeShort(mode: CodecMode): string {
   }
 }
 
+function resolveSessionDisplayResolution(
+  session: SessionUiState,
+  width?: number,
+  height?: number
+): { width: number; height: number } {
+  const w =
+    (width && width > 0 ? width : 0) ||
+    session.streamWidth ||
+    session.hostDiag?.width ||
+    session.canvasWidth ||
+    session.summary.displays[session.summary.activeDisplayIndex]?.width ||
+    0;
+  const h =
+    (height && height > 0 ? height : 0) ||
+    session.streamHeight ||
+    session.hostDiag?.height ||
+    session.canvasHeight ||
+    session.summary.displays[session.summary.activeDisplayIndex]?.height ||
+    0;
+  return { width: w, height: h };
+}
+
+function resolveDisplayBitrateKbps(session: SessionUiState): number {
+  if (session.hostDiag?.bitrateKbps && session.hostDiag.bitrateKbps > 0) {
+    return session.hostDiag.bitrateKbps;
+  }
+  if (session.rxBitrateKbps > 0) {
+    return session.rxBitrateKbps;
+  }
+  if (session.adaptiveBitrateKbps && session.adaptiveBitrateKbps > 0) {
+    return session.adaptiveBitrateKbps;
+  }
+  return 0;
+}
+
 export function formatTelemetryLabel(session: SessionUiState, width?: number, height?: number): string {
-  const parts = [`${session.fps} FPS`];
-  if (session.activeCodecLabel) parts.push(session.activeCodecLabel);
-  if (width && height) parts.push(`${width}×${height}`);
-  parts.push(session.transportMode === 'udp-p2p' ? 'UDP' : 'TCP');
-  if (session.rttMs > 0) parts.push(`${session.rttMs} ms`);
-  return parts.join(' · ');
+  const res = resolveSessionDisplayResolution(session, width, height);
+  const resText = res.width > 0 && res.height > 0 ? `${res.width}×${res.height}` : '—×—';
+  const codecText = session.activeCodecLabel || formatCodecModeShort(session.codecMode);
+  const bitrateText = formatBitrateKbps(resolveDisplayBitrateKbps(session));
+  const modeText = formatTransportModeLabel(session.transportMode);
+  const rttText = session.rttMs > 0 ? `${session.rttMs} ms` : '-- ms';
+  return `${session.fps} FPS · ${codecText} · ${resText} · ${bitrateText} · ${modeText} · ${rttText}`;
+}
+
+function renderTelemetrySlotsHtml(session: SessionUiState, width?: number, height?: number): string {
+  const res = resolveSessionDisplayResolution(session, width, height);
+  const resText = res.width > 0 && res.height > 0 ? `${res.width}×${res.height}` : '—×—';
+  const codecText = session.activeCodecLabel || formatCodecModeShort(session.codecMode);
+  const bitrateText = formatBitrateKbps(resolveDisplayBitrateKbps(session));
+  const modeText = formatTransportModeLabel(session.transportMode);
+  const rttText = session.rttMs > 0 ? `${session.rttMs} ms` : '-- ms';
+  const rttClass = session.rttMs > 150 ? 'is-rtt-bad' : session.rttMs > 75 ? 'is-rtt-warn' : '';
+  const modeClass = session.transportMode === 'udp-p2p' ? 'is-mode-udp' : 'is-mode-tcp';
+
+  return `
+    <span class="hud-stat hud-stat--fps">${session.fps} FPS</span>
+    <span class="hud-stat-dot">·</span>
+    <span class="hud-stat hud-stat--codec">${escapeHtml(codecText)}</span>
+    <span class="hud-stat-dot">·</span>
+    <span class="hud-stat hud-stat--res">${escapeHtml(resText)}</span>
+    <span class="hud-stat-dot">·</span>
+    <span class="hud-stat hud-stat--br">${escapeHtml(bitrateText)}</span>
+    <span class="hud-stat-dot">·</span>
+    <span class="hud-stat hud-stat--mode ${modeClass}">${escapeHtml(modeText)}</span>
+    <span class="hud-stat-dot">·</span>
+    <span class="hud-stat hud-stat--rtt ${rttClass}">${escapeHtml(rttText)}</span>
+  `;
 }
 
 export function updateTelemetryDom(session: SessionUiState, width?: number, height?: number): void {
+  if (width && width > 0 && height && height > 0) {
+    session.streamWidth = width;
+    session.streamHeight = height;
+  }
   const sid = session.summary.sessionId;
-  const label = formatTelemetryLabel(session, width, height);
   const fpsEl = document.getElementById(`fps-${sid}`);
-  if (fpsEl) fpsEl.textContent = label;
+  if (fpsEl) fpsEl.innerHTML = renderTelemetrySlotsHtml(session, width, height);
   const pillEl = document.getElementById(`fps-pill-${sid}`);
   if (pillEl) {
-    pillEl.textContent = `${session.fps} FPS${session.rttMs > 0 ? ` · ${session.rttMs} ms` : ''}`;
+    const br = formatBitrateKbps(resolveDisplayBitrateKbps(session));
+    const rtt = session.rttMs > 0 ? `${session.rttMs} ms` : '-- ms';
+    pillEl.textContent = `${session.fps} FPS · ${br} · ${formatTransportModeLabel(session.transportMode)} · ${rtt}`;
   }
   updateDiagDrawerDom(session);
 }
@@ -840,6 +962,11 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
   const canvas = liveCanvases.get(sid);
   const now = performance.now();
   session.activeCodecLabel = formatIncomingCodecLabel(header);
+  if (header.width > 0 && header.height > 0) {
+    session.streamWidth = header.width;
+    session.streamHeight = header.height;
+  }
+  session.rxBytesWindow += bytes.byteLength;
 
   // Measure inter-frame arrival gap to diagnose network stalls vs local/host lag
   if (session.lastFrameRecvMs > 0) {
@@ -865,9 +992,12 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
   session.lastFrameRecvMs = now;
 
   session.frameCountWindow++;
-  if (now - session.lastFpsSampleMs >= 1000) {
+  const sampleElapsedMs = now - session.lastFpsSampleMs;
+  if (sampleElapsedMs >= 1000) {
     session.fps = session.frameCountWindow;
+    session.rxBitrateKbps = Math.round((session.rxBytesWindow * 8) / (sampleElapsedMs / 1000) / 1000);
     session.frameCountWindow = 0;
+    session.rxBytesWindow = 0;
     session.lastFpsSampleMs = now;
     const expectedFps = effectiveSessionTargetFps(session);
     const dropThreshold = Math.max(8, Math.round(expectedFps * 0.6));
@@ -967,7 +1097,9 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
             session.grayscale,
             'h264-high',
             session.targetFps,
-            session.autoBitrate
+            session.autoBitrate,
+            session.targetBitrateKbps,
+            session.transportPreference
           );
         }
         return;
@@ -1251,34 +1383,50 @@ function renderDrawerContent(session: SessionUiState, state: AppState, rerender:
   }
 
   if (session.drawer === 'diag') {
+    const drawerWidth = session.diagExpanded ? '720px' : '490px';
     return `
-      <div class="side-drawer wide" style="width:460px;">
+      <div class="side-drawer wide" style="width:${drawerWidth};max-width:85vw;">
         <div class="drawer-header">
-          <span>${icon('activity', 14)} Live Dual-End Diagnostics</span>
+          <span>${icon('activity', 14)} Live Diagnostics</span>
           <div style="display:flex;gap:4px;align-items:center;">
+            <button tabindex="-1" id="diag-expand-${sid}" class="iconbtn" title="${session.diagExpanded ? 'Compact width' : 'Expand graphs panel'}">${icon(session.diagExpanded ? 'minimize' : 'maximize', 13)}</button>
             <button tabindex="-1" id="diag-open-logs-${sid}" class="btn-sm" title="Open opendesk-diag.log folder">Log File</button>
-            <button tabindex="-1" id="diag-copy-${sid}" class="btn-sm btn-primary" title="Autonomously pull &amp; copy logs from both controller and remote device">${icon('copy', 12)} Copy E2E Logs</button>
-            <button tabindex="-1" id="diag-clear-${sid}" class="btn-sm" title="Clear log">Clear</button>
+            <button tabindex="-1" id="diag-copy-${sid}" class="btn-sm btn-primary" title="Autonomously pull &amp; copy logs from both controller and remote device">${icon('copy', 12)} Copy E2E</button>
+            <button tabindex="-1" id="diag-clear-${sid}" class="btn-sm" title="Clear log and graph history">Clear</button>
             <button tabindex="-1" class="iconbtn drawer-close" title="Close">${icon('close', 14)}</button>
           </div>
         </div>
         <div class="drawer-body" style="gap:10px;">
+          <div class="diag-tab-bar">
+            <button tabindex="-1" id="diag-tab-graphs-${sid}" class="diag-tab-btn ${session.diagTab === 'graphs' ? 'is-on' : ''}">
+              ${icon('activity', 13)} Live Graphs
+            </button>
+            <button tabindex="-1" id="diag-tab-logs-${sid}" class="diag-tab-btn ${session.diagTab === 'logs' ? 'is-on' : ''}">
+              Raw Logs (${session.diagLogs.length})
+            </button>
+          </div>
           <div id="diag-metrics-${sid}" style="display:flex;flex-direction:column;gap:8px;">
             ${renderDiagMetricsInnerHtml(session)}
           </div>
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-            <span class="eyebrow">Event Log (Both Ends)</span>
-            <div style="display:flex;gap:4px;flex-wrap:wrap;">
-              <button tabindex="-1" class="chip diag-filter-chip ${session.diagFilter === 'all' ? 'is-on' : ''}" data-filter="all">All</button>
-              <button tabindex="-1" class="chip diag-filter-chip ${session.diagFilter === 'input' ? 'is-on' : ''}" data-filter="input">Input</button>
-              <button tabindex="-1" class="chip diag-filter-chip ${session.diagFilter === 'local' ? 'is-on' : ''}" data-filter="local">Local</button>
-              <button tabindex="-1" class="chip diag-filter-chip ${session.diagFilter === 'remote' ? 'is-on' : ''}" data-filter="remote">Host</button>
-              <button tabindex="-1" class="chip diag-filter-chip ${session.diagFilter === 'warn' ? 'is-on' : ''}" data-filter="warn">Warn</button>
-            </div>
-          </div>
-          <div id="diag-logs-${sid}" class="diag-log-list">
-            ${renderDiagLogRowsHtml(session)}
-          </div>
+          ${
+            session.diagTab === 'graphs'
+              ? `<div id="diag-graphs-${sid}" class="diag-graphs-wrap">
+                  ${renderDiagGraphsHtml(session)}
+                </div>`
+              : `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                  <span class="eyebrow">Event Log (Both Ends)</span>
+                  <div style="display:flex;gap:4px;flex-wrap:wrap;">
+                    <button tabindex="-1" class="chip diag-filter-chip ${session.diagFilter === 'all' ? 'is-on' : ''}" data-filter="all">All</button>
+                    <button tabindex="-1" class="chip diag-filter-chip ${session.diagFilter === 'input' ? 'is-on' : ''}" data-filter="input">Input</button>
+                    <button tabindex="-1" class="chip diag-filter-chip ${session.diagFilter === 'local' ? 'is-on' : ''}" data-filter="local">Local</button>
+                    <button tabindex="-1" class="chip diag-filter-chip ${session.diagFilter === 'remote' ? 'is-on' : ''}" data-filter="remote">Host</button>
+                    <button tabindex="-1" class="chip diag-filter-chip ${session.diagFilter === 'warn' ? 'is-on' : ''}" data-filter="warn">Warn</button>
+                  </div>
+                </div>
+                <div id="diag-logs-${sid}" class="diag-log-list">
+                  ${renderDiagLogRowsHtml(session)}
+                </div>`
+          }
         </div>
       </div>
     `;
@@ -1685,7 +1833,7 @@ export function renderSessionView(
         >
           <span class="tab-dot"></span>
           <strong>${escapeHtml(s.peerAlias || s.peerId)}</strong>
-          <span id="fps-pill-${sid}" class="mono">${session.fps} FPS${session.rttMs > 0 ? ` · ${session.rttMs} ms` : ''}</span>
+          <span id="fps-pill-${sid}" class="mono">${session.fps} FPS · ${escapeHtml(formatBitrateKbps(resolveDisplayBitrateKbps(session)))} · ${escapeHtml(formatTransportModeLabel(session.transportMode))} · ${session.rttMs > 0 ? `${session.rttMs} ms` : '-- ms'}</span>
           ${icon('chevron-down', 12)}
         </button>
 
@@ -1762,6 +1910,26 @@ export function renderSessionView(
                         <button tabindex="-1" class="chip fps-chip ${session.targetFps === 24 ? 'is-on' : ''}" data-fps="24">24 FPS</button>
                         <button tabindex="-1" class="chip fps-chip ${session.targetFps === 30 ? 'is-on' : ''}" data-fps="30">30 FPS</button>
                         <button tabindex="-1" class="chip fps-chip ${session.targetFps === 60 ? 'is-on' : ''}" data-fps="60">60 FPS</button>
+                      </div>
+                    </div>
+                    <div class="popcard__sec">
+                      <span class="popcard__lbl">Target Bitrate</span>
+                      <div class="popcard__chips">
+                        <button tabindex="-1" class="chip bitrate-chip ${session.targetBitrateKbps === 'auto' ? 'is-on' : ''}" data-bitrate="auto" title="Auto: dynamically adapts bitrate to live internet speed">Auto</button>
+                        <button tabindex="-1" class="chip bitrate-chip ${session.targetBitrateKbps === 1000 ? 'is-on' : ''}" data-bitrate="1000">1M</button>
+                        <button tabindex="-1" class="chip bitrate-chip ${session.targetBitrateKbps === 2000 ? 'is-on' : ''}" data-bitrate="2000">2M</button>
+                        <button tabindex="-1" class="chip bitrate-chip ${session.targetBitrateKbps === 3500 ? 'is-on' : ''}" data-bitrate="3500">3.5M</button>
+                        <button tabindex="-1" class="chip bitrate-chip ${session.targetBitrateKbps === 6000 ? 'is-on' : ''}" data-bitrate="6000">6M</button>
+                        <button tabindex="-1" class="chip bitrate-chip ${session.targetBitrateKbps === 10000 ? 'is-on' : ''}" data-bitrate="10000">10M</button>
+                        <button tabindex="-1" class="chip bitrate-chip ${session.targetBitrateKbps === 15000 ? 'is-on' : ''}" data-bitrate="15000">15M</button>
+                      </div>
+                    </div>
+                    <div class="popcard__sec">
+                      <span class="popcard__lbl">Connection Mode (Transport)</span>
+                      <div class="popcard__chips">
+                        <button tabindex="-1" class="chip transport-chip ${session.transportPreference === 'auto' ? 'is-on' : ''}" data-transport="auto" title="Auto: negotiates encrypted UDP P2P directly or via relay, falling back seamlessly to TCP if blocked">Auto</button>
+                        <button tabindex="-1" class="chip transport-chip ${session.transportPreference === 'udp-p2p' ? 'is-on' : ''}" data-transport="udp-p2p" title="Encrypted UDP P2P: avoids TCP head-of-line stalls on lossy Wi-Fi / Tailscale / WAN links">UDP P2P</button>
+                        <button tabindex="-1" class="chip transport-chip ${session.transportPreference === 'tcp' ? 'is-on' : ''}" data-transport="tcp" title="Pure TLS 1.3 over TCP (reliable ordered stream)">TCP</button>
                       </div>
                     </div>
                     <div class="popcard__sec">
@@ -1867,16 +2035,16 @@ export function renderSessionView(
               <span class="hud-reveal-btn__ico">${icon('sysinfo', 14)}</span>
               <span class="hud-reveal-btn__lbl">Info</span>
             </button>
-            <button tabindex="-1" id="btn-diag-${sid}" class="hud-reveal-btn ${session.drawer === 'diag' ? 'is-on' : ''}" title="Live Dual-End Performance & Network Diagnostics Log">
+            <button tabindex="-1" id="btn-diag-${sid}" class="hud-reveal-btn ${session.drawer === 'diag' ? 'is-on' : ''}" title="Live Performance Graphs &amp; Dual-End Diagnostics Logs">
               <span class="hud-reveal-btn__ico">${icon('activity', 14)}</span>
-              <span class="hud-reveal-btn__lbl">Logs</span>
+              <span class="hud-reveal-btn__lbl">Graphs</span>
             </button>
           </div>
 
           <div style="flex:1;"></div>
 
-          <!-- Telemetry + Pin (Icon-Only) + Collapse + Disconnect -->
-          <button tabindex="-1" id="fps-${sid}" class="fps-diag-btn ${session.drawer === 'diag' ? 'is-on' : ''}" title="Click to inspect live dual-end FPS & network diagnostics">${escapeHtml(formatTelemetryLabel(session))}</button>
+          <!-- Fixed-Slot Telemetry + Pin (Icon-Only) + Collapse + Disconnect -->
+          <button tabindex="-1" id="fps-${sid}" class="fps-diag-btn ${session.drawer === 'diag' ? 'is-on' : ''}" title="Click to open live FPS, Bitrate, RTT &amp; Connection Graphs">${renderTelemetrySlotsHtml(session)}</button>
           <button tabindex="-1" id="hud-pin-${sid}" class="iconbtn hud-pin-btn ${isPinnedNow ? 'is-on' : ''}" title="${isPinnedNow ? 'Top bar pinned (click for Auto-Hide)' : 'Top bar Auto-Hide active (click to pin)'}">${icon('pin', 14)}</button>
           <button tabindex="-1" id="hud-collapse-${sid}" class="iconbtn" title="Hide Top Controls">${icon('chevron-up', 15)}</button>
           <button tabindex="-1" id="sess-disconnect-${sid}" class="btn-sm btn-danger">Disconnect</button>
@@ -2286,7 +2454,7 @@ function wireToolbarHandlers(
     focusCanvas();
   });
 
-  // Scaling, Image Quality, Target FPS, Codec, Keyboard chips inside popcards (persisted automatically!)
+  // Scaling, Image Quality, Target FPS, Bitrate, Transport Mode, Codec, Keyboard chips inside popcards (persisted automatically!)
   const syncLocalQualitySettings = () => {
     if (!state.settings) return;
     state.settings = {
@@ -2294,10 +2462,27 @@ function wireToolbarHandlers(
       scalingMode: session.scalingMode,
       qualityPreset: session.qualityPreset,
       targetFps: session.targetFps,
+      targetBitrateKbps: session.targetBitrateKbps,
+      transportPreference: session.transportPreference,
       codecMode: session.codecMode,
       autoBitrate: session.autoBitrate,
       grayscale: session.grayscale,
     };
+  };
+
+  const pushQualityToHost = () => {
+    syncLocalQualitySettings();
+    void window.opendesk.setQuality(
+      sid,
+      session.qualityPreset,
+      32,
+      session.grayscale,
+      session.codecMode,
+      session.targetFps,
+      session.autoBitrate,
+      session.targetBitrateKbps,
+      session.transportPreference
+    );
   };
 
   container.querySelectorAll<HTMLButtonElement>('.scale-chip').forEach((btn) => {
@@ -2314,16 +2499,7 @@ function wireToolbarHandlers(
   container.querySelectorAll<HTMLButtonElement>('.qual-chip').forEach((btn) => {
     btn.addEventListener('click', () => {
       session.qualityPreset = btn.dataset.qual as SessionUiState['qualityPreset'];
-      syncLocalQualitySettings();
-      void window.opendesk.setQuality(
-        sid,
-        session.qualityPreset,
-        32,
-        session.grayscale,
-        session.codecMode,
-        session.targetFps,
-        session.autoBitrate
-      );
+      pushQualityToHost();
       appendSessionDiag(session, {
         side: 'local',
         level: 'info',
@@ -2340,16 +2516,7 @@ function wireToolbarHandlers(
       const raw = btn.dataset.fps;
       const fps: TargetFps = raw === 'auto' ? 'auto' : ((Number(raw) || 30) as 15 | 24 | 30 | 60);
       session.targetFps = fps;
-      syncLocalQualitySettings();
-      void window.opendesk.setQuality(
-        sid,
-        session.qualityPreset,
-        32,
-        session.grayscale,
-        session.codecMode,
-        session.targetFps,
-        session.autoBitrate
-      );
+      pushQualityToHost();
       appendSessionDiag(session, {
         side: 'local',
         level: 'info',
@@ -2361,19 +2528,45 @@ function wireToolbarHandlers(
     });
   });
 
+  container.querySelectorAll<HTMLButtonElement>('.bitrate-chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const br: TargetBitrateKbps = normalizeTargetBitrateKbps(btn.dataset.bitrate);
+      session.targetBitrateKbps = br;
+      session.autoBitrate = br === 'auto';
+      pushQualityToHost();
+      appendSessionDiag(session, {
+        side: 'local',
+        level: 'info',
+        category: 'network',
+        message: `Target bitrate changed to ${br === 'auto' ? 'Auto (adaptive)' : formatBitrateKbps(br)} (saved as default)`,
+      });
+      rerender();
+      focusCanvas();
+    });
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('.transport-chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const pref: TransportPreference = normalizeTransportPreference(btn.dataset.transport);
+      session.transportPreference = pref;
+      pushQualityToHost();
+      const label = pref === 'auto' ? 'Auto (UDP P2P with TCP fallback)' : pref === 'udp-p2p' ? 'UDP P2P' : 'TCP';
+      appendSessionDiag(session, {
+        side: 'local',
+        level: 'info',
+        category: 'network',
+        message: `Connection mode set to ${label} (saved as default)`,
+      });
+      showToast(`Connection mode: ${label}`, 'info');
+      rerender();
+      focusCanvas();
+    });
+  });
+
   container.querySelectorAll<HTMLButtonElement>('.codec-chip').forEach((btn) => {
     btn.addEventListener('click', () => {
       session.codecMode = btn.dataset.codec as CodecMode;
-      syncLocalQualitySettings();
-      void window.opendesk.setQuality(
-        sid,
-        session.qualityPreset,
-        32,
-        session.grayscale,
-        session.codecMode,
-        session.targetFps,
-        session.autoBitrate
-      );
+      pushQualityToHost();
       appendSessionDiag(session, {
         side: 'local',
         level: 'info',
@@ -2387,21 +2580,15 @@ function wireToolbarHandlers(
 
   container.querySelector(`#sw-autobitrate-${sid}`)?.addEventListener('click', () => {
     session.autoBitrate = !session.autoBitrate;
-    syncLocalQualitySettings();
-    void window.opendesk.setQuality(
-      sid,
-      session.qualityPreset,
-      32,
-      session.grayscale,
-      session.codecMode,
-      session.targetFps,
-      session.autoBitrate
-    );
+    if (session.autoBitrate) {
+      session.targetBitrateKbps = 'auto';
+    }
+    pushQualityToHost();
     appendSessionDiag(session, {
       side: 'local',
       level: 'info',
       category: 'network',
-      message: `Auto Bitrate ${session.autoBitrate ? 'enabled (adapts to internet speed)' : 'disabled (fixed 100% preset bitrate)'} (saved as default)`,
+      message: `Auto Bitrate ${session.autoBitrate ? 'enabled (adapts to internet speed)' : 'disabled (fixed bitrate)'} (saved as default)`,
     });
     rerender();
     focusCanvas();
@@ -2612,7 +2799,22 @@ function wireDrawerEvents(container: HTMLElement, session: SessionUiState, reren
     void window.opendesk.requestSysInfo(sid);
   });
 
-  // Live Diagnostics drawer controls
+  // Live Diagnostics drawer controls (Live Graphs / Raw Logs tabs + Expand)
+  container.querySelector(`#diag-tab-graphs-${sid}`)?.addEventListener('click', () => {
+    session.diagTab = 'graphs';
+    rerender();
+  });
+
+  container.querySelector(`#diag-tab-logs-${sid}`)?.addEventListener('click', () => {
+    session.diagTab = 'logs';
+    rerender();
+  });
+
+  container.querySelector(`#diag-expand-${sid}`)?.addEventListener('click', () => {
+    session.diagExpanded = !session.diagExpanded;
+    rerender();
+  });
+
   container.querySelectorAll<HTMLButtonElement>('.diag-filter-chip').forEach((btn) => {
     btn.addEventListener('click', () => {
       session.diagFilter = (btn.dataset.filter || 'all') as SessionUiState['diagFilter'];
@@ -2627,6 +2829,7 @@ function wireDrawerEvents(container: HTMLElement, session: SessionUiState, reren
 
   container.querySelector(`#diag-clear-${sid}`)?.addEventListener('click', () => {
     session.diagLogs = [];
+    session.diagHistory = [];
     updateDiagDrawerDom(session);
   });
 
