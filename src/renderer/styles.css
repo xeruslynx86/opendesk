@@ -1481,25 +1481,25 @@ body.in-session-fullscreen .sess-hud {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  border: 1px solid var(--line);
-  background: var(--surface-2);
+  border: none;
+  background: transparent;
   color: var(--muted);
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
   font-size: 11px;
-  padding: 3px 8px;
+  padding: 2px 4px;
   border-radius: var(--radius-sm);
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
-  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+  transition: color 0.15s ease, opacity 0.15s ease;
 }
 
 .fps-diag-btn:hover,
 .fps-diag-btn.is-on {
   color: var(--text);
-  border-color: var(--accent);
-  background: var(--surface-2);
+  border: none;
+  background: transparent;
 }
 
 .hud-stat {

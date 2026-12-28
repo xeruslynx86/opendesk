@@ -31,8 +31,13 @@ interface SessionVideoDecoder {
   width: number;
   height: number;
   waitingForKey: boolean;
+  waitingKeyStartedMs: number;
   lastSeq: number;
   lastKeyframeReqMs: number;
+  droppedWhileWaitingKey: number;
+  lastWaitingLogMs: number;
+  lastOutOfOrderLogMs: number;
+  lastDecodeQueueLogMs: number;
 }
 
 interface SessionAudioDecoder {
@@ -248,7 +253,6 @@ export function applyRemoteDiagTelemetry(
 ): void {
   if (hostStats) {
     session.hostDiag = hostStats;
-    session.droppedVideoFrames = hostStats.droppedVideoFrames;
     session.socketQueueBytes = hostStats.socketQueueBytes;
     session.congested = hostStats.congested;
     if (hostStats.width > 0 && hostStats.height > 0) {
@@ -294,7 +298,7 @@ function renderDiagMetricsInnerHtml(session: SessionUiState): string {
         <div class="diag-kv"><span class="muted">Bitrate (${session.autoBitrate ? 'Auto' : 'Fixed'})</span><span class="mono">${host ? `${host.bitrateKbps} kbps (${Math.round(host.adaptiveFactor * 100)}%)` : `${session.adaptiveBitrateKbps ?? '—'} kbps`}</span></div>
         <div class="diag-kv"><span class="muted">Encode Queue</span><span class="mono">${host ? `${host.encodeQueueSize} (${host.encoderDroppedFrames} skip)` : '—'}</span></div>
         <div class="diag-kv"><span class="muted">Socket Queue</span><span class="mono">${host ? `${Math.round(host.socketQueueBytes / 1024)} KB${host.congested ? ' (BUSY)' : ''}` : `${Math.round(session.socketQueueBytes / 1024)} KB`}</span></div>
-        <div class="diag-kv"><span class="muted">Net Drops</span><span class="mono">${host ? host.droppedVideoFrames : session.droppedVideoFrames} frames</span></div>
+        <div class="diag-kv"><span class="muted">Net Drops</span><span class="mono">${(host?.droppedVideoFrames ?? 0) + session.droppedVideoFrames} frames</span></div>
       </div>
     </div>
   `;
@@ -333,7 +337,7 @@ export function recordTelemetrySample(session: SessionUiState): void {
   if (prev && now - prev.ts < 750) return;
 
   const host = session.hostDiag;
-  const totalDrops = host ? host.droppedVideoFrames : session.droppedVideoFrames;
+  const totalDrops = (host?.droppedVideoFrames ?? 0) + session.droppedVideoFrames;
   const droppedDelta = Math.max(0, totalDrops - session.lastSampleDroppedFrames);
   session.lastSampleDroppedFrames = totalDrops;
 
@@ -991,7 +995,6 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
   }
   session.lastFrameRecvMs = now;
 
-  session.frameCountWindow++;
   const sampleElapsedMs = now - session.lastFpsSampleMs;
   if (sampleElapsedMs >= 1000) {
     session.fps = session.frameCountWindow;
@@ -1001,7 +1004,7 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
     session.lastFpsSampleMs = now;
     const expectedFps = effectiveSessionTargetFps(session);
     const dropThreshold = Math.max(8, Math.round(expectedFps * 0.6));
-    if (session.fps > 0 && session.fps < dropThreshold && now - session.lastFpsDropLogMs >= 5000) {
+    if (session.fps < dropThreshold && now - session.lastFpsDropLogMs >= 5000) {
       session.lastFpsDropLogMs = now;
       const host = session.hostDiag;
       const cause =
@@ -1009,12 +1012,12 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
           ? `network congestion (RTT ${session.rttMs} ms, drops ${host?.droppedVideoFrames ?? session.droppedVideoFrames})`
           : host && host.captureFps < dropThreshold
             ? `host capture slow (${host.captureFps}/${expectedFps} FPS, encQueue ${host.encodeQueueSize})`
-            : `local decode/pacing (Host ${host ? host.captureFps : '?'} FPS, RTT ${session.rttMs} ms, decQueue ${session.decodeQueueSize})`;
+            : `packet loss / decode wait (Host ${host ? host.captureFps : '?'} FPS, RTT ${session.rttMs} ms, decQueue ${session.decodeQueueSize})`;
       appendSessionDiag(session, {
         side: 'local',
         level: 'warn',
         category: 'fps',
-        message: `FPS dropped to ${session.fps}/${expectedFps} — ${cause}`,
+        message: `Rendered FPS dropped to ${session.fps}/${expectedFps} — ${cause}`,
       });
     }
     updateTelemetryDom(session, header.width, header.height);
@@ -1057,12 +1060,20 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
             const ctx = targetCanvas.getContext('2d');
             if (ctx) {
               ctx.drawImage(videoFrame, 0, 0, targetCanvas.width, targetCanvas.height);
+              // Count actual rendered frames so HUD FPS & Graphs always reflect true smoothness
+              session.frameCountWindow++;
             }
           } finally {
             videoFrame.close();
           }
         },
-        error: () => {
+        error: (err) => {
+          appendSessionDiag(session, {
+            side: 'local',
+            level: 'warn',
+            category: 'encoder',
+            message: `WebCodecs ${formatIncomingCodecLabel(header)} decoder error (${err?.message || 'decode failure'}) — resetting decoder & requesting keyframe`,
+          });
           closeSessionDecoder(sid);
           window.opendesk.requestKeyframe(sid, header.displayIndex);
         },
@@ -1110,33 +1121,77 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
         width: header.width,
         height: header.height,
         waitingForKey: true,
+        waitingKeyStartedMs: now,
         lastSeq: 0,
         lastKeyframeReqMs: 0,
+        droppedWhileWaitingKey: 0,
+        lastWaitingLogMs: 0,
+        lastOutOfOrderLogMs: 0,
+        lastDecodeQueueLogMs: 0,
       };
       liveDecoders.set(sid, entry);
     }
 
     const requestKeyIfNeeded = () => {
       if (!entry) return;
-      if (now - entry.lastKeyframeReqMs > 900) {
+      if (now - entry.lastKeyframeReqMs > 250) {
         entry.lastKeyframeReqMs = now;
         window.opendesk.requestKeyframe(sid, header.displayIndex);
       }
     };
 
+    const transportTag = session.transportMode === 'udp-p2p' ? 'UDP' : 'TCP';
     const isKey = Boolean(header.keyframe || header.isFullFrame);
+    // Ignore stale out-of-order delta arriving after a newer frame was already decoded
+    if (!isKey && entry.lastSeq > 0 && header.seq <= entry.lastSeq) {
+      if (now - entry.lastOutOfOrderLogMs >= 5000) {
+        entry.lastOutOfOrderLogMs = now;
+        appendSessionDiag(session, {
+          side: 'local',
+          level: 'warn',
+          category: 'network',
+          message: `Ignored out-of-order video frame (seq ${header.seq} <= ${entry.lastSeq} on ${transportTag})`,
+        });
+      }
+      return;
+    }
     if (!isKey && entry.lastSeq > 0 && header.seq > entry.lastSeq + 1) {
+      const gap = header.seq - entry.lastSeq - 1;
+      if (!entry.waitingForKey) {
+        entry.waitingKeyStartedMs = now;
+      }
       entry.waitingForKey = true;
+      entry.droppedWhileWaitingKey += gap;
+      if (now - entry.lastWaitingLogMs >= 4000) {
+        entry.lastWaitingLogMs = now;
+        appendSessionDiag(session, {
+          side: 'local',
+          level: 'warn',
+          category: 'network',
+          message: `Video seq gap ${entry.lastSeq}→${header.seq} (${gap} missing frame${gap > 1 ? 's' : ''} on ${transportTag}) — pausing decode & requesting fast keyframe`,
+        });
+      }
       requestKeyIfNeeded();
       return;
     }
 
     if (entry.waitingForKey) {
       if (!isKey) {
+        entry.droppedWhileWaitingKey++;
         requestKeyIfNeeded();
         return;
       }
+      if (entry.droppedWhileWaitingKey > 0 && entry.lastSeq > 0) {
+        const stallMs = Math.max(0, Math.round(now - entry.waitingKeyStartedMs));
+        appendSessionDiag(session, {
+          side: 'local',
+          level: 'info',
+          category: 'network',
+          message: `Keyframe arrived after ${stallMs} ms decode pause (${entry.droppedWhileWaitingKey} delta frame${entry.droppedWhileWaitingKey > 1 ? 's' : ''} skipped on ${transportTag}) — playback resumed`,
+        });
+      }
       entry.waitingForKey = false;
+      entry.droppedWhileWaitingKey = 0;
     }
 
     entry.lastSeq = header.seq;
@@ -1150,9 +1205,31 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
           data: bytes,
         });
         entry.decoder.decode(chunk);
-      } catch {
+      } catch (err) {
+        if (!entry.waitingForKey) {
+          entry.waitingKeyStartedMs = now;
+        }
         entry.waitingForKey = true;
+        if (now - entry.lastWaitingLogMs >= 4000) {
+          entry.lastWaitingLogMs = now;
+          appendSessionDiag(session, {
+            side: 'local',
+            level: 'warn',
+            category: 'encoder',
+            message: `WebCodecs decode() failed (${err instanceof Error ? err.message : String(err)}) — waiting for next keyframe`,
+          });
+        }
         requestKeyIfNeeded();
+      }
+    } else if (entry.decoder.state === 'configured' && entry.decoder.decodeQueueSize > 6) {
+      if (now - entry.lastDecodeQueueLogMs >= 4000) {
+        entry.lastDecodeQueueLogMs = now;
+        appendSessionDiag(session, {
+          side: 'local',
+          level: 'warn',
+          category: 'fps',
+          message: `Local decoder queue full (${entry.decoder.decodeQueueSize}) — skipped frame to keep latency low`,
+        });
       }
     }
     return;
@@ -1180,6 +1257,7 @@ export function drawIncomingScreenFrame(session: SessionUiState, header: FrameHe
       const ctx = canvas.getContext('2d');
       if (ctx) {
         ctx.drawImage(bmp, header.tileX, header.tileY, header.tileWidth, header.tileHeight);
+        session.frameCountWindow++;
       }
       bmp.close();
     })

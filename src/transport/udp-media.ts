@@ -5,17 +5,42 @@ import { EventEmitter } from 'node:events';
 import { DecodedFrame, encodeFrame, FrameDecoder, MessageType } from '../domain/protocol';
 
 const MAGIC = Buffer.from('ODU1', 'ascii');
-const MAX_UDP_PAYLOAD = 1180; // Safe below standard 1280-1500 WAN MTU after IP+UDP+GCM overhead
-const MAX_FRAGMENTS = 64;     // Up to ~75 KB per UDP frame; larger keyframes fall back to TCP
+const MAX_UDP_PAYLOAD = 1180; // Safe below standard 1280-1500 WAN/Tailscale MTU after IP+UDP+GCM overhead
+const MAX_FRAGMENTS = 220;    // Up to ~253 KB per UDP frame so 1080p keyframes stay on the same UDP lane as deltas
 
 const PKT_KIND_PROBE = 0x01;
 const PKT_KIND_PROBE_ACK = 0x02;
 const PKT_KIND_FRAME = 0x03;
 const PKT_KIND_KEEPALIVE = 0x04;
+const PKT_KIND_NACK = 0x05;
+
+// Micro-pace large multi-fragment bursts (e.g. keyframes) so Wi-Fi/WireGuard NIC queues don't drop datagrams.
+const PACING_BURST_THRESHOLD = 12;
+const PACING_BATCH_SIZE = 10;
+const PACING_INTERVAL_MS = 1;
+
+// Selective NACK + short in-order video hold parameters
+const TX_HISTORY_MAX_ENTRIES = 28;
+const TX_HISTORY_TTL_MS = 700;
+const NACK_INITIAL_DELAY_MS = 6;
+const NACK_RETRY_INTERVAL_MS = 28;
+const NACK_MAX_RETRIES = 3;
+const REASSEMBLY_TIMEOUT_MS = 110;
+const REORDER_MAX_HOLD_MS = 90;
+const REORDER_MAX_QUEUED_FRAMES = 5;
 
 export interface UdpCandidate {
   ip: string;
   port: number;
+}
+
+export interface UdpChannelStats {
+  droppedFrames: number;
+  recoveredFrames: number;
+  nacksSent: number;
+  nacksReceived: number;
+  txFrames: number;
+  rxFrames: number;
 }
 
 export interface UdpMediaChannelOptions {
@@ -28,10 +53,36 @@ export interface UdpMediaChannelOptions {
 }
 
 interface ReassemblyEntry {
+  msgId: number;
   totalFragments: number;
   receivedCount: number;
+  highestFragIdx: number;
   parts: Array<Buffer | undefined>;
   createdAt: number;
+  nackCount: number;
+  lastNackAt: number;
+  recoveredViaNack: boolean;
+}
+
+interface TxHistoryEntry {
+  fragments: Buffer[];
+  createdAt: number;
+}
+
+interface QueuedVideoFrame {
+  msgId: number;
+  frame: DecodedFrame;
+  queuedAt: number;
+}
+
+function isOlderMsgId(a: number, b: number): boolean {
+  if (a === b) return false;
+  return ((b - a) >>> 0) < 0x80000000;
+}
+
+function compareMsgId(a: number, b: number): number {
+  if (a === b) return 0;
+  return isOlderMsgId(a, b) ? -1 : 1;
 }
 
 /**
@@ -63,11 +114,23 @@ export class UdpMediaChannel extends EventEmitter {
 
   private txMsgId = 1;
   private txNonceCounter = 1;
+  private txHistory = new Map<number, TxHistoryEntry>();
   private reassembly = new Map<number, ReassemblyEntry>();
+  private orderedVideoQueue = new Map<number, QueuedVideoFrame>();
+  private highestRxMsgId: number | null = null;
   private lastRxMs = 0;
   private punchTimer: NodeJS.Timeout | null = null;
   private punchDeadlineTimer: NodeJS.Timeout | null = null;
   private keepaliveTimer: NodeJS.Timeout | null = null;
+  private reassemblySweepTimer: NodeJS.Timeout | null = null;
+  private pendingPacingTimers = new Set<NodeJS.Timeout>();
+
+  private droppedFrames = 0;
+  private recoveredFrames = 0;
+  private nacksSent = 0;
+  private nacksReceived = 0;
+  private txFrames = 0;
+  private rxFrames = 0;
 
   constructor(options: UdpMediaChannelOptions) {
     super();
@@ -87,6 +150,17 @@ export class UdpMediaChannel extends EventEmitter {
     return this.activePeer ? { ...this.activePeer } : null;
   }
 
+  getStats(): UdpChannelStats {
+    return {
+      droppedFrames: this.droppedFrames,
+      recoveredFrames: this.recoveredFrames,
+      nacksSent: this.nacksSent,
+      nacksReceived: this.nacksReceived,
+      txFrames: this.txFrames,
+      rxFrames: this.rxFrames,
+    };
+  }
+
   async start(): Promise<{ localPort: number; candidates: UdpCandidate[] }> {
     if (this.closed) throw new Error('UDP media channel already closed');
 
@@ -101,6 +175,7 @@ export class UdpMediaChannel extends EventEmitter {
       this.socket!.bind(0, '0.0.0.0', () => {
         this.socket!.off('error', reject);
         this.localPort = this.socket!.address().port;
+        this.configureSocketBuffers();
         resolve();
       });
     });
@@ -222,6 +297,28 @@ export class UdpMediaChannel extends EventEmitter {
     }
   }
 
+  private configureSocketBuffers(): void {
+    if (!this.socket) return;
+    // Windows defaults UDP SO_RCVBUF to 64 KB and macOS to ~42-196 KB, which overflows during
+    // multi-fragment video bursts. Try 2 MB and gracefully step down if OS maxsockbuf is capped.
+    for (const bytes of [2 * 1024 * 1024, 1024 * 1024, 512 * 1024, 256 * 1024]) {
+      try {
+        this.socket.setRecvBufferSize(bytes);
+        break;
+      } catch {
+        // try next smaller size
+      }
+    }
+    for (const bytes of [2 * 1024 * 1024, 1024 * 1024, 512 * 1024, 256 * 1024]) {
+      try {
+        this.socket.setSendBufferSize(bytes);
+        break;
+      } catch {
+        // try next smaller size
+      }
+    }
+  }
+
   /**
    * Attempts to transmit a framed OpenDesk message over the direct P2P UDP tunnel.
    * Returns `true` if sent over UDP, or `false` if the frame is too large or UDP is not active
@@ -239,14 +336,73 @@ export class UdpMediaChannel extends EventEmitter {
     if (totalFragments === 0 || totalFragments > MAX_FRAGMENTS) {
       return false;
     }
-    const msgId = (this.txMsgId = (this.txMsgId + 1) & 0xffffffff);
+    const peer = this.activePeer;
+    const msgId = (this.txMsgId = (this.txMsgId + 1) >>> 0);
+    const fragments: Buffer[] = new Array(totalFragments);
     for (let i = 0; i < totalFragments; i++) {
       const start = i * MAX_UDP_PAYLOAD;
       const end = Math.min(encoded.length, start + MAX_UDP_PAYLOAD);
-      const slice = encoded.subarray(start, end);
-      this.sendEncryptedDatagram(PKT_KIND_FRAME, msgId, i, totalFragments, slice, this.activePeer);
+      // Copy slice if multi-fragment so caller buffer mutations never corrupt NACK history
+      fragments[i] = totalFragments > 1 ? Buffer.from(encoded.subarray(start, end)) : encoded.subarray(start, end);
     }
+
+    if (totalFragments > 1) {
+      this.storeTxHistory(msgId, fragments);
+    }
+    this.txFrames++;
+
+    if (totalFragments <= PACING_BURST_THRESHOLD) {
+      for (let i = 0; i < totalFragments; i++) {
+        this.sendEncryptedDatagram(PKT_KIND_FRAME, msgId, i, totalFragments, fragments[i], peer);
+      }
+      return true;
+    }
+
+    // Micro-pace larger frames (e.g. high-detail deltas & keyframes) in smooth batches so
+    // Wi-Fi AP / WireGuard / Tailscale NIC TX queues don't drop back-to-back datagrams.
+    const firstBatchEnd = Math.min(totalFragments, PACING_BATCH_SIZE);
+    for (let i = 0; i < firstBatchEnd; i++) {
+      this.sendEncryptedDatagram(PKT_KIND_FRAME, msgId, i, totalFragments, fragments[i], peer);
+    }
+
+    let nextIdx = firstBatchEnd;
+    const sendNextBatch = () => {
+      if (this.closed || !this.connected || !this.activePeer) return;
+      const batchEnd = Math.min(totalFragments, nextIdx + PACING_BATCH_SIZE);
+      for (let i = nextIdx; i < batchEnd; i++) {
+        this.sendEncryptedDatagram(PKT_KIND_FRAME, msgId, i, totalFragments, fragments[i], this.activePeer);
+      }
+      nextIdx = batchEnd;
+      if (nextIdx < totalFragments) {
+        const t = setTimeout(() => {
+          this.pendingPacingTimers.delete(t);
+          sendNextBatch();
+        }, PACING_INTERVAL_MS);
+        t.unref();
+        this.pendingPacingTimers.add(t);
+      }
+    };
+
+    const t = setTimeout(() => {
+      this.pendingPacingTimers.delete(t);
+      sendNextBatch();
+    }, PACING_INTERVAL_MS);
+    t.unref();
+    this.pendingPacingTimers.add(t);
     return true;
+  }
+
+  private storeTxHistory(msgId: number, fragments: Buffer[]): void {
+    const now = Date.now();
+    this.txHistory.set(msgId, { fragments, createdAt: now });
+    if (this.txHistory.size > TX_HISTORY_MAX_ENTRIES) {
+      for (const [id, entry] of this.txHistory.entries()) {
+        if (this.txHistory.size <= TX_HISTORY_MAX_ENTRIES && now - entry.createdAt <= TX_HISTORY_TTL_MS) {
+          break;
+        }
+        this.txHistory.delete(id);
+      }
+    }
   }
 
   private sendEncryptedDatagram(
@@ -350,55 +506,211 @@ export class UdpMediaChannel extends EventEmitter {
       return;
     }
 
+    if (kind === PKT_KIND_NACK) {
+      this.handleNackPacket(msgId, payload, sender);
+      return;
+    }
+
     if (kind === PKT_KIND_FRAME) {
       if (!this.connected) {
         this.markConnected(sender);
       }
+      if (this.highestRxMsgId === null || isOlderMsgId(this.highestRxMsgId, msgId)) {
+        this.highestRxMsgId = msgId;
+      }
+
       if (fragTotal <= 1) {
-        this.decodeAndEmitFrame(payload);
+        this.rxFrames++;
+        this.decodeAndDeliverFrame(msgId, payload);
+        this.triggerNacksForOlderEntries(msgId, Date.now());
         return;
       }
       if (fragTotal > MAX_FRAGMENTS || fragIdx >= fragTotal) return;
 
+      const now = Date.now();
       let entry = this.reassembly.get(msgId);
       if (!entry) {
         entry = {
+          msgId,
           totalFragments: fragTotal,
           receivedCount: 0,
+          highestFragIdx: fragIdx,
           parts: new Array(fragTotal),
-          createdAt: Date.now(),
+          createdAt: now,
+          nackCount: 0,
+          lastNackAt: 0,
+          recoveredViaNack: false,
         };
         this.reassembly.set(msgId, entry);
+        this.ensureReassemblySweepTimer();
+        // A newer message started arriving — immediately check if older incomplete frames need a NACK
+        this.triggerNacksForOlderEntries(msgId, now);
       }
       if (!entry.parts[fragIdx]) {
         entry.parts[fragIdx] = Buffer.from(payload);
         entry.receivedCount++;
-      }
-      if (entry.receivedCount === entry.totalFragments) {
-        this.reassembly.delete(msgId);
-        const full = Buffer.concat(entry.parts as Buffer[]);
-        this.decodeAndEmitFrame(full);
+        if (fragIdx > entry.highestFragIdx) {
+          entry.highestFragIdx = fragIdx;
+        }
+        if (entry.nackCount > 0) {
+          entry.recoveredViaNack = true;
+        }
       }
 
-      // Sweep stale partial frames older than 1.5s
-      if (this.reassembly.size > 32) {
-        const cutoff = Date.now() - 1500;
-        for (const [k, v] of this.reassembly.entries()) {
-          if (v.createdAt < cutoff) this.reassembly.delete(k);
+      if (entry.receivedCount === entry.totalFragments) {
+        this.reassembly.delete(msgId);
+        this.rxFrames++;
+        if (entry.recoveredViaNack) {
+          this.recoveredFrames++;
         }
+        const full = Buffer.concat(entry.parts as Buffer[]);
+        this.decodeAndDeliverFrame(msgId, full);
+        this.flushOrderedVideoQueue(now);
+      } else if (
+        fragIdx === fragTotal - 1 &&
+        entry.nackCount === 0 &&
+        now - entry.createdAt >= NACK_INITIAL_DELAY_MS
+      ) {
+        // Tail fragment arrived while earlier fragments are still missing -> request missing fragments right away
+        this.sendNackForEntry(entry, now);
       }
     }
   }
 
-  private decodeAndEmitFrame(buf: Buffer): void {
+  private handleNackPacket(missingMsgId: number, payload: Buffer, sender: UdpCandidate): void {
+    this.nacksReceived++;
+    const hist = this.txHistory.get(missingMsgId);
+    if (!hist) return;
+    const total = hist.fragments.length;
+    const target = this.activePeer ?? sender;
+    const count = Math.min(payload.length, 48);
+    for (let i = 0; i < count; i++) {
+      const idx = payload.readUInt8(i);
+      if (idx < total) {
+        this.sendEncryptedDatagram(PKT_KIND_FRAME, missingMsgId, idx, total, hist.fragments[idx], target);
+      }
+    }
+  }
+
+  private sendNackForEntry(entry: ReassemblyEntry, now: number): void {
+    if (!this.activePeer || this.closed) return;
+    if (entry.nackCount >= NACK_MAX_RETRIES) return;
+    if (entry.lastNackAt > 0 && now - entry.lastNackAt < NACK_RETRY_INTERVAL_MS) return;
+
+    const missing: number[] = [];
+    for (let i = 0; i < entry.totalFragments; i++) {
+      if (!entry.parts[i]) {
+        missing.push(i);
+        if (missing.length >= 48) break;
+      }
+    }
+    if (missing.length === 0) return;
+
+    entry.nackCount++;
+    entry.lastNackAt = now;
+    this.nacksSent++;
+    this.sendEncryptedDatagram(PKT_KIND_NACK, entry.msgId, 0, 1, Buffer.from(missing), this.activePeer);
+  }
+
+  private triggerNacksForOlderEntries(newerMsgId: number, now: number): void {
+    if (this.reassembly.size === 0) return;
+    for (const entry of this.reassembly.values()) {
+      if (!isOlderMsgId(entry.msgId, newerMsgId)) continue;
+      if (now - entry.createdAt >= NACK_INITIAL_DELAY_MS) {
+        this.sendNackForEntry(entry, now);
+      }
+    }
+  }
+
+  private hasOlderIncompleteReassembly(msgId: number): boolean {
+    for (const entry of this.reassembly.values()) {
+      if (isOlderMsgId(entry.msgId, msgId)) return true;
+    }
+    return false;
+  }
+
+  private decodeAndDeliverFrame(msgId: number, buf: Buffer): void {
     try {
       const dec = new FrameDecoder();
       const frames: DecodedFrame[] = dec.push(buf);
+      const now = Date.now();
       for (const f of frames) {
-        this.emit('frame', f);
+        // Audio and input packets never block on video reassembly — deliver with 0 ms extra latency.
+        if (f.type !== MessageType.ScreenFrame) {
+          this.emit('frame', f);
+          continue;
+        }
+        // Video frames: if there is an older incomplete frame currently recovering via NACK,
+        // hold briefly so frames reach WebCodecs in strict chronological seq order with zero freeze.
+        if (this.hasOlderIncompleteReassembly(msgId) && this.orderedVideoQueue.size < REORDER_MAX_QUEUED_FRAMES) {
+          this.orderedVideoQueue.set(msgId, { msgId, frame: f, queuedAt: now });
+          this.ensureReassemblySweepTimer();
+        } else {
+          if (this.orderedVideoQueue.size > 0) {
+            this.orderedVideoQueue.set(msgId, { msgId, frame: f, queuedAt: now });
+            this.flushOrderedVideoQueue(now);
+          } else {
+            this.emit('frame', f);
+          }
+        }
       }
     } catch {
       // ignore malformed datagram frame
+    }
+  }
+
+  private flushOrderedVideoQueue(now: number): void {
+    if (this.orderedVideoQueue.size === 0) return;
+    const sorted = Array.from(this.orderedVideoQueue.values()).sort((a, b) => compareMsgId(a.msgId, b.msgId));
+    for (const item of sorted) {
+      const heldTooLong = now - item.queuedAt >= REORDER_MAX_HOLD_MS;
+      const queueFull = this.orderedVideoQueue.size >= REORDER_MAX_QUEUED_FRAMES;
+      if (!this.hasOlderIncompleteReassembly(item.msgId) || heldTooLong || queueFull) {
+        this.orderedVideoQueue.delete(item.msgId);
+        this.emit('frame', item.frame);
+      } else {
+        break;
+      }
+    }
+  }
+
+  private ensureReassemblySweepTimer(): void {
+    if (this.reassemblySweepTimer || this.closed) return;
+    this.reassemblySweepTimer = setInterval(() => {
+      if (this.closed) {
+        this.stopReassemblySweepTimer();
+        return;
+      }
+      const now = Date.now();
+      for (const [id, entry] of this.reassembly.entries()) {
+        if (now - entry.createdAt >= REASSEMBLY_TIMEOUT_MS) {
+          this.reassembly.delete(id);
+          this.droppedFrames++;
+          continue;
+        }
+        const hasGap = entry.highestFragIdx + 1 > entry.receivedCount;
+        const hasNewer = this.highestRxMsgId !== null && isOlderMsgId(entry.msgId, this.highestRxMsgId);
+        if (
+          (hasGap || hasNewer || entry.highestFragIdx === entry.totalFragments - 1) &&
+          now - entry.createdAt >= NACK_INITIAL_DELAY_MS
+        ) {
+          this.sendNackForEntry(entry, now);
+        }
+      }
+
+      this.flushOrderedVideoQueue(now);
+
+      if (this.reassembly.size === 0 && this.orderedVideoQueue.size === 0) {
+        this.stopReassemblySweepTimer();
+      }
+    }, 15);
+    this.reassemblySweepTimer.unref();
+  }
+
+  private stopReassemblySweepTimer(): void {
+    if (this.reassemblySweepTimer) {
+      clearInterval(this.reassemblySweepTimer);
+      this.reassemblySweepTimer = null;
     }
   }
 
@@ -435,11 +747,18 @@ export class UdpMediaChannel extends EventEmitter {
     this.closed = true;
     this.connected = false;
     this.stopHolePunching();
+    this.stopReassemblySweepTimer();
     if (this.keepaliveTimer) {
       clearInterval(this.keepaliveTimer);
       this.keepaliveTimer = null;
     }
+    for (const t of this.pendingPacingTimers) {
+      clearTimeout(t);
+    }
+    this.pendingPacingTimers.clear();
     this.reassembly.clear();
+    this.orderedVideoQueue.clear();
+    this.txHistory.clear();
     if (this.socket) {
       try {
         this.socket.close();

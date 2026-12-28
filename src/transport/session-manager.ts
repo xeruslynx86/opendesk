@@ -124,11 +124,16 @@ interface ActiveSessionInternal {
   congestionStreak: number;
   networkAdapt: NetworkAdaptState;
   lastReportedDroppedFrames: number;
+  lastReportedUdpDropped: number;
+  lastReportedUdpRecovered: number;
+  lastUdpRecoveryLogMs: number;
+  lastUdpTcpFallbackLogMs: number;
   pingTimer: NodeJS.Timeout | null;
   pendingPingTs: number[];
   lastPongSentTs: number;
   tcpStallPaused: boolean;
   tcpStallStartedMs: number;
+  tcpVideoFenceUntilMs: number;
   displayModeAdapted: boolean;
 }
 
@@ -350,6 +355,8 @@ export class SessionManager extends EventEmitter {
     for (const session of this.sessions.values()) {
       if (session.summary.role !== 'host' || session.summary.mode !== 'desktop') continue;
       const wStats = session.writer.getStats();
+      const udpStats = session.udpChannel?.getStats();
+      const totalDroppedFrames = wStats.droppedVideoFrames + (udpStats?.droppedFrames ?? 0);
       const hostStats: HostDiagStats = {
         captureFps: payload.captureFps,
         targetFps: payload.targetFps,
@@ -360,7 +367,7 @@ export class SessionManager extends EventEmitter {
         width: payload.width,
         height: payload.height,
         codec: payload.codec,
-        droppedVideoFrames: wStats.droppedVideoFrames,
+        droppedVideoFrames: totalDroppedFrames,
         socketQueueBytes: wStats.queuedBytes,
         congested: wStats.congested,
         rttMs: Math.round(session.rttMs),
@@ -375,15 +382,17 @@ export class SessionManager extends EventEmitter {
         events.push({ ts: now, side: 'remote', ...payload.event });
         this.hooks.onDiagLog?.('main', payload.event.level, payload.event.category, `[capture] ${payload.event.message}`);
       }
-      if (wStats.droppedVideoFrames > session.lastReportedDroppedFrames) {
-        const delta = wStats.droppedVideoFrames - session.lastReportedDroppedFrames;
-        session.lastReportedDroppedFrames = wStats.droppedVideoFrames;
+      if (totalDroppedFrames > session.lastReportedDroppedFrames) {
+        const delta = totalDroppedFrames - session.lastReportedDroppedFrames;
+        session.lastReportedDroppedFrames = totalDroppedFrames;
         events.push({
           ts: now,
           side: 'remote',
           level: 'warn',
           category: 'network',
-          message: `Host socket dropped ${delta} stale video frame${delta > 1 ? 's' : ''} (queue ${(wStats.queuedBytes / 1024).toFixed(0)} KB, RTT ${Math.round(session.rttMs)} ms)`,
+          message: session.udpChannel?.isConnected()
+            ? `UDP dropped ${delta} video frame${delta > 1 ? 's' : ''} after NACK retries (recovered ${udpStats?.recoveredFrames ?? 0}, RTT ${Math.round(session.rttMs)} ms)`
+            : `Host socket dropped ${delta} stale video frame${delta > 1 ? 's' : ''} (queue ${(wStats.queuedBytes / 1024).toFixed(0)} KB, RTT ${Math.round(session.rttMs)} ms)`,
         });
       }
 
@@ -412,13 +421,31 @@ export class SessionManager extends EventEmitter {
   broadcastCapturedFrame(header: FrameHeader, imageBytes: Buffer): void {
     const encoded = encodeFrame(MessageType.ScreenFrame, header, imageBytes);
     const isKeyframe = Boolean(header.keyframe || header.isFullFrame);
+    const now = Date.now();
     for (const session of this.sessions.values()) {
       if (session.summary.role !== 'host' || session.summary.mode !== 'desktop') continue;
       if (!session.subscribedDisplays.has(header.displayIndex)) continue;
 
       let sentUdp = false;
-      if (session.udpChannel?.isConnected()) {
-        sentUdp = session.udpChannel.sendEncodedFrame(encoded);
+      const udpReady = Boolean(session.udpChannel?.isConnected());
+      // Avoid UDP deltas overtaking an oversized TCP keyframe that just fell back to TCP
+      const fencedToTcp = now < session.tcpVideoFenceUntilMs && !isKeyframe;
+      if (udpReady && !fencedToTcp) {
+        sentUdp = session.udpChannel!.sendEncodedFrame(encoded);
+        if (!sentUdp) {
+          // Oversized frame (>253 KB) had to use TCP; keep immediate trailing deltas on TCP briefly
+          // so they arrive in strict seq order behind this frame instead of racing over UDP.
+          session.tcpVideoFenceUntilMs = now + 140;
+          if (now - session.lastUdpTcpFallbackLogMs >= 5000) {
+            session.lastUdpTcpFallbackLogMs = now;
+            this.emitHostDiagEvent(
+              session,
+              'info',
+              'network',
+              `Oversized ${isKeyframe ? 'keyframe' : 'delta'} (${Math.round(encoded.length / 1024)} KB) exceeded UDP cap — routed over TCP with 140 ms order fence`
+            );
+          }
+        }
       }
       if (!sentUdp && !session.socket.destroyed) {
         session.writer.enqueueEncoded(MessageType.ScreenFrame, encoded, {
@@ -1222,11 +1249,16 @@ export class SessionManager extends EventEmitter {
         this.store.getSettings().codecMode ?? 'auto'
       ),
       lastReportedDroppedFrames: 0,
+      lastReportedUdpDropped: 0,
+      lastReportedUdpRecovered: 0,
+      lastUdpRecoveryLogMs: 0,
+      lastUdpTcpFallbackLogMs: 0,
       pingTimer: null,
       pendingPingTs: [],
       lastPongSentTs: 0,
       tcpStallPaused: false,
       tcpStallStartedMs: 0,
+      tcpVideoFenceUntilMs: 0,
       displayModeAdapted: false,
     };
 
@@ -1517,7 +1549,7 @@ export class SessionManager extends EventEmitter {
         this.dispatchFrame(session, frame);
       }
     });
-    channel.on('connected', () => {
+    channel.on('connected', (peer: { ip: string; port: number }) => {
       if (session.udpChannel !== channel || session.transportPreference === 'tcp') {
         channel.close();
         return;
@@ -1528,7 +1560,12 @@ export class SessionManager extends EventEmitter {
       }
       this.emit('session-updated', { ...session.summary });
       this.emitSessionStats(session);
-      this.emitHostDiagEvent(session, 'info', 'network', 'Switched video/audio transport to direct UDP P2P');
+      this.emitHostDiagEvent(
+        session,
+        'info',
+        'network',
+        `Switched video/audio transport to direct UDP P2P (${peer.ip}:${peer.port}, 2 MB buffers, Selective NACK enabled)`
+      );
     });
     channel.on('punch-timeout', () => {
       if (session.udpChannel === channel) {
@@ -1564,6 +1601,8 @@ export class SessionManager extends EventEmitter {
 
   private emitSessionStats(session: ActiveSessionInternal, rttOverrideMs?: number): void {
     const stats = session.writer.getStats();
+    const udpStats = session.udpChannel?.getStats();
+    const udpDropped = udpStats?.droppedFrames ?? 0;
     const effectiveAutoBitrate = session.targetBitrateKbps === 'auto' && session.autoBitrate;
     const effectiveBitrateBps = resolveTargetBitrateBps(
       session.qualityPreset,
@@ -1572,12 +1611,42 @@ export class SessionManager extends EventEmitter {
       session.adaptiveBitrateFactor
     );
     const effectiveRtt = Math.round(typeof rttOverrideMs === 'number' ? rttOverrideMs : session.rttMs);
+
+    // Surface UDP NACK recoveries and permanent UDP frame losses directly in local/file logs
+    if (udpStats) {
+      const now = Date.now();
+      if (udpStats.droppedFrames > session.lastReportedUdpDropped) {
+        const dropDelta = udpStats.droppedFrames - session.lastReportedUdpDropped;
+        session.lastReportedUdpDropped = udpStats.droppedFrames;
+        this.emitHostDiagEvent(
+          session,
+          'warn',
+          'network',
+          `UDP lost ${dropDelta} video frame${dropDelta > 1 ? 's' : ''} after NACK retries (total lost ${udpStats.droppedFrames}, NACK recovered ${udpStats.recoveredFrames}, NACKs sent ${udpStats.nacksSent}, RTT ${effectiveRtt} ms)`
+        );
+      }
+      if (
+        udpStats.recoveredFrames > session.lastReportedUdpRecovered &&
+        now - session.lastUdpRecoveryLogMs >= 5000
+      ) {
+        const recDelta = udpStats.recoveredFrames - session.lastReportedUdpRecovered;
+        session.lastReportedUdpRecovered = udpStats.recoveredFrames;
+        session.lastUdpRecoveryLogMs = now;
+        this.emitHostDiagEvent(
+          session,
+          'info',
+          'network',
+          `UDP Selective NACK recovered ${recDelta} packet-loss frame${recDelta > 1 ? 's' : ''} seamlessly (total ${udpStats.recoveredFrames}, NACKs ${udpStats.nacksSent}, RTT ${effectiveRtt} ms)`
+        );
+      }
+    }
+
     const payload: SessionStatsUpdate = {
       sessionId: session.summary.sessionId,
       rttMs: effectiveRtt,
       transportMode: session.udpChannel?.isConnected() ? 'udp-p2p' : 'tcp',
       adaptiveBitrateKbps: Math.round(effectiveBitrateBps / 1000),
-      droppedVideoFrames: stats.droppedVideoFrames,
+      droppedVideoFrames: stats.droppedVideoFrames + udpDropped,
       socketQueueBytes: stats.queuedBytes,
       congested: stats.congested,
     };
